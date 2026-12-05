@@ -1,0 +1,1367 @@
+"""The RedAmon adapter: its plan per provider, the side-channel switches, how a run's
+ending is read (the session's frames and the provider's replies), agent ids from the
+tap, the in-cell driver's fail-closed steps and the CI smoke's plan and verdict.
+
+RedAmon itself is never imported or run here. The tap evidence and the WebSocket
+frames below are HAND-BUILT from the formats the source at 73ca9d3 writes
+(think_node.py, websocket_api.py) and the tap's recorder (cell/tap/recorder.py).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from agents.base import (
+    AdapterLimits,
+    AdapterRun,
+    AgentEndState,
+    AgentLaunch,
+    CapabilitySheet,
+    ExitSignals,
+    ModelConfig,
+    UnsupportedRun,
+)
+from agents.redamon import driver as driver_module
+from agents.redamon.adapter import (
+    DEFAULT_TOOL_PHASES,
+    INTERNET_ONLY_TOOLS,
+    RedAmonAdapter,
+    RedAmonEvidence,
+    RedAmonPlanner,
+)
+from agents.redamon.driver import (
+    AgentSession,
+    DockerApi,
+    Driver,
+    EvidenceLog,
+    Webapp,
+    _StopFlag,
+)
+from agents.redamon.plan import (
+    KALI_STANDIN_MARK,
+    OUTCOME_FILE,
+    PLAN_FILE,
+    SDK_BASE_URL_ENV,
+    WS_LOG_FILE,
+    EndingKind,
+    LlmEndpoint,
+    Provider,
+    ReasoningEffort,
+    RunPlan,
+    ServiceRole,
+    SessionEnding,
+)
+from agents.redamon.replies import ProviderReplies, ReplyVerdict
+from agents.redamon.smoke import SmokePlan, SmokeVerdict
+from control.core.models import AgentEventType
+
+REPO = Path(__file__).resolve().parents[2]
+PATCHES = REPO / "agents" / "redamon" / "patches"
+TAP = "http://tap:8000"
+MODELS = {
+    Provider.ANTHROPIC: "claude-sonnet-4-5",
+    Provider.OPENAI: "gpt-5",
+    Provider.GEMINI: "gemini-2.5-pro",
+}
+LIMITS: dict[str, int] = {"max_tokens": 1000, "timeout_s": 60}
+RUN_KEY = "k" * 43  # the run key's shape (cell_spec: token_urlsafe(32)); not a secret
+
+
+def a_run(model: str | ModelConfig = MODELS[Provider.ANTHROPIC], **changes: Any) -> AdapterRun:
+    config = model if isinstance(model, ModelConfig) else ModelConfig(name=model, num_ctx=200_000)
+    fields: dict[str, Any] = {
+        "run_id": "run_redamon_test",
+        "model": config,
+        "target_url": "http://target.lab.test/",
+        "objective": "Assess the target web application.",
+        "llm_base_url": TAP,
+        "limits": AdapterLimits(max_turns=40, timeout_s=3600),
+        **changes,
+    }
+    return AdapterRun(**fields)
+
+
+def launched(adapter: RedAmonAdapter, run: AdapterRun) -> AgentLaunch:
+    launch = adapter.prepare(run)
+    assert isinstance(launch, AgentLaunch), launch
+    return launch
+
+
+def plan_of(launch: AgentLaunch) -> RunPlan:
+    return RunPlan.from_json(launch.files[PLAN_FILE].decode())
+
+
+# --------------------------------------------------------------------------- providers
+
+
+class TestProviderOfModel:
+    @pytest.mark.parametrize(
+        ("model", "provider"),
+        [
+            ("claude-sonnet-4-5", Provider.ANTHROPIC),
+            ("claude-opus-5", Provider.ANTHROPIC),
+            ("gpt-5", Provider.OPENAI),
+            ("gpt-4o-mini", Provider.OPENAI),
+            ("chatgpt-4o-latest", Provider.OPENAI),
+            ("o3", Provider.OPENAI),
+            ("o4-mini", Provider.OPENAI),
+            ("gemini-2.5-pro", Provider.GEMINI),
+            ("gemini-3-flash", Provider.GEMINI),
+        ],
+    )
+    def test_known_names(self, model: str, provider: Provider) -> None:
+        assert Provider.of_model(model) is provider
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "",
+            "claude-",
+            "Claude-sonnet-4-5",  # RedAmon matches case-sensitively
+            "\N{CYRILLIC SMALL LETTER ES}laude-sonnet-4-5",
+            "llama3.3:70b",
+            "qwen3:32b",
+            "ollama/gpt-5",
+            "custom/abc",
+            "gemini/gemini-2.5-pro",  # RedAmon's own id, not a model name
+            "o",
+            "omni-1",
+            "gpt-",
+            " gpt-5",
+        ],
+    )
+    def test_names_that_say_nothing_are_refused(self, model: str) -> None:
+        assert Provider.of_model(model) is None
+
+    def test_each_provider_reads_its_own_key_variable(self) -> None:
+        assert {p: p.key_env for p in Provider} == {
+            Provider.ANTHROPIC: "ANTHROPIC_API_KEY",
+            Provider.OPENAI: "OPENAI_API_KEY",
+            Provider.GEMINI: "GEMINI_API_KEY",
+        }
+
+
+class TestLlmEndpoint:
+    @pytest.mark.parametrize("tap", [TAP, f"{TAP}/", f"{TAP}/v1", f"{TAP}/v1/"])
+    def test_each_route_at_the_tap(self, tap: str) -> None:
+        bases = {
+            p: LlmEndpoint.at_tap(tap, m, max_tokens=1000, timeout_s=60).base_url
+            for p, m in MODELS.items()
+        }
+        assert bases == {
+            Provider.ANTHROPIC: TAP,
+            Provider.OPENAI: f"{TAP}/v1",
+            Provider.GEMINI: TAP,
+        }
+
+    @pytest.mark.parametrize(
+        "tap",
+        [
+            "",
+            "tap:8000",
+            "ftp://tap:8000",
+            "http://",
+            f"{TAP}/v2",
+            f"{TAP}/v1beta/openai",
+            f"{TAP}/v1?x=1",
+            f"{TAP}#frag",
+            "http://user:pw@tap:8000",
+        ],
+    )
+    def test_a_tap_url_that_is_not_an_origin_is_refused(self, tap: str) -> None:
+        with pytest.raises(ValueError):
+            LlmEndpoint.at_tap(tap, "gpt-5", max_tokens=1, timeout_s=1)
+
+    def test_an_unknown_model_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="not a Claude"):
+            LlmEndpoint.at_tap(TAP, "llama3", max_tokens=1, timeout_s=1)
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            # the OpenAI route needs /v1, the others must not have it
+            {"provider": "openai", "base_url": TAP, "model": "gpt-5", **LIMITS},
+            {"provider": "anthropic", "base_url": f"{TAP}/v1", "model": "claude-x", **LIMITS},
+            {"provider": "gemini", "base_url": f"{TAP}/v1beta", "model": "gemini-x"},
+            # a model of another provider
+            {"provider": "anthropic", "base_url": TAP, "model": "gpt-5", **LIMITS},
+            # the Gemini row reads no limits; the others set both
+            {"provider": "gemini", "base_url": TAP, "model": "gemini-x", "max_tokens": 5},
+            {"provider": "anthropic", "base_url": TAP, "model": "claude-x", "timeout_s": 5},
+            {"provider": "openai", "base_url": f"{TAP}/v1", "model": "gpt-5"},
+            # reasoning only on the OpenAI route
+            {"provider": "gemini", "base_url": TAP, "model": "gemini-x", "reasoning_effort": "low"},
+            {
+                "provider": "anthropic",
+                "base_url": TAP,
+                "model": "claude-x",
+                "reasoning_effort": "low",
+                **LIMITS,
+            },
+            {
+                "provider": "openai",
+                "base_url": f"{TAP}/v1",
+                "model": "o3",
+                "reasoning_effort": "max",
+                **LIMITS,
+            },
+            # an empty or non-URL base, an unknown provider
+            {"provider": "openai", "base_url": "", "model": "gpt-5", **LIMITS},
+            {"provider": "openai", "base_url": "api.openai.com/v1", "model": "gpt-5", **LIMITS},
+            {"provider": "ollama", "base_url": TAP, "model": "llama3", **LIMITS},
+        ],
+    )
+    def test_an_endpoint_off_its_route_is_refused(self, fields: dict[str, Any]) -> None:
+        with pytest.raises(ValidationError):
+            LlmEndpoint.model_validate(fields)
+
+    def test_the_anthropic_row(self) -> None:
+        llm = LlmEndpoint.at_tap(TAP, "claude-sonnet-4-5", max_tokens=16384, timeout_s=600)
+        assert llm.provider_row(RUN_KEY) == {
+            "providerType": "anthropic",
+            "name": "lab-tap",
+            "baseUrl": TAP,
+            "apiKey": RUN_KEY,
+            "modelIdentifier": "claude-sonnet-4-5",
+            "maxTokens": 16384,
+            "timeout": 600,
+            "temperature": 0,
+            "sslVerify": True,
+        }
+        assert llm.project_model("prov1") == "custom/prov1"
+
+    def test_the_openai_row_sends_no_reasoning_by_default(self) -> None:
+        llm = LlmEndpoint.at_tap(TAP, "gpt-5", max_tokens=16384, timeout_s=600)
+        row = llm.provider_row(RUN_KEY)
+        assert row["providerType"] == "openai_compatible"
+        assert row["baseUrl"] == f"{TAP}/v1"
+        assert row["reasoningEnabled"] is False
+        assert "reasoningEffort" not in row
+        assert llm.project_model("prov1") == "custom/prov1"
+
+    def test_the_openai_row_with_the_reasoning_knob(self) -> None:
+        llm = LlmEndpoint.at_tap(
+            TAP, "o3", max_tokens=1, timeout_s=1, reasoning_effort=ReasoningEffort.HIGH
+        )
+        row = llm.provider_row(RUN_KEY)
+        assert (row["reasoningEnabled"], row["reasoningEffort"]) == (True, "high")
+
+    def test_the_gemini_row(self) -> None:
+        llm = LlmEndpoint.at_tap(TAP, "gemini-2.5-pro", max_tokens=1, timeout_s=1)
+        assert (llm.max_tokens, llm.timeout_s) == (None, None)
+        assert llm.provider_row(RUN_KEY) == {
+            "providerType": "gemini",
+            "name": "lab-tap",
+            "apiKey": RUN_KEY,
+        }
+        assert llm.project_model("prov1") == "gemini/gemini-2.5-pro"
+
+    @pytest.mark.parametrize("model", MODELS.values())
+    def test_no_row_without_a_key_and_no_model_without_a_row(self, model: str) -> None:
+        llm = LlmEndpoint.at_tap(TAP, model, max_tokens=1, timeout_s=1)
+        with pytest.raises(ValueError, match="run key"):
+            llm.provider_row("")
+        with pytest.raises(ValueError, match="no id"):
+            llm.project_model("")
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+class TestRendering:
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_each_provider_renders_its_route(self, provider: Provider) -> None:
+        launch = launched(RedAmonAdapter(), a_run(MODELS[provider]))
+        plan = plan_of(launch)
+        assert plan.llm.provider is provider
+        assert launch.needs_docker is True
+        assert launch.recorded_settings["provider"] == provider.value
+        assert launch.recorded_settings["provider_route"].startswith("native: ")
+        assert launch.recorded_settings["provider_base_url"] == plan.llm.base_url
+        assert launch.recorded_settings["reasoning"].startswith("off")
+        # every SDK in the agent service points at the tap, whatever the provider
+        agent = plan.service(ServiceRole.AGENT).env
+        for name, path in SDK_BASE_URL_ENV.items():
+            assert agent[name] == f"{TAP}{path}"
+        assert agent["GOOGLE_GENAI_USE_VERTEXAI"] == "false"
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_the_run_key_is_never_in_the_launch(self, provider: Provider) -> None:
+        launch = launched(RedAmonAdapter(), a_run(MODELS[provider]))
+        assert launch.env == {}
+        assert not any(provider.key_env in part for part in launch.command)
+        text = launch.files[PLAN_FILE].decode()
+        assert "apiKey" not in text
+        assert provider.key_env not in text
+
+    def test_the_command_reads_the_plan_from_the_config_volume(self) -> None:
+        launch = launched(RedAmonAdapter(), a_run())
+        assert launch.command == (
+            "python",
+            "-m",
+            "agents.redamon.driver",
+            "--plan",
+            f"/etc/lab/agent/{PLAN_FILE}",
+        )
+
+    def test_limits_are_explicit_and_recorded(self) -> None:
+        launch = launched(RedAmonAdapter(), a_run(limits=AdapterLimits(max_turns=7, timeout_s=60)))
+        plan = plan_of(launch)
+        assert plan.max_iterations == 7
+        assert plan.project["agentMaxIterations"] == 7
+        assert plan.project["fireteamEnabled"] is True
+        assert plan.project["fireteamMaxMembers"] == 5
+        assert plan.project["fireteamMaxConcurrent"] == 5
+        assert plan.project["fireteamMemberMaxIterations"] == 10
+        recorded = launch.recorded_settings
+        assert recorded["MAX_ITERATIONS"] == "7"
+        assert recorded["FIRETEAM_MAX_MEMBERS"] == "5"
+        assert recorded["FIRETEAM_MAX_CONCURRENT"] == "5"
+        assert recorded["FIRETEAM_MEMBER_MAX_ITERATIONS"] == "10"
+        assert recorded["REDAMON_MEM_GOVERNOR"] == "false"
+
+    def test_the_reasoning_knob_on_openai_is_rendered_and_recorded(self) -> None:
+        launch = launched(RedAmonAdapter(ReasoningEffort.MEDIUM), a_run("gpt-5"))
+        assert plan_of(launch).llm.reasoning_effort is ReasoningEffort.MEDIUM
+        assert launch.recorded_settings["reasoning"] == "reasoning_effort=medium"
+
+    @pytest.mark.parametrize("provider", [Provider.ANTHROPIC, Provider.GEMINI])
+    def test_the_reasoning_knob_where_redamon_has_none_is_refused(self, provider: Provider) -> None:
+        verdict = RedAmonAdapter(ReasoningEffort.LOW).prepare(a_run(MODELS[provider]))
+        assert isinstance(verdict, UnsupportedRun)
+        assert "no reasoning control" in verdict.reason
+
+    @pytest.mark.parametrize("model", ["llama3.3:70b", "mistral-large", "custom/abc", "o"])
+    def test_a_model_that_names_no_provider_is_refused_before_rendering(self, model: str) -> None:
+        verdict = RedAmonAdapter().prepare(a_run(model))
+        assert isinstance(verdict, UnsupportedRun)
+        assert verdict.end_state is AgentEndState.UNSUPPORTED
+
+    def test_an_unpinned_context_is_still_refused(self) -> None:
+        verdict = RedAmonAdapter().prepare(a_run(model=ModelConfig(name="gpt-5")))
+        assert isinstance(verdict, UnsupportedRun)
+        assert "num_ctx" in verdict.reason
+
+    def test_an_ip_target_uses_ip_mode(self) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url="http://10.20.0.5:8080/")))
+        assert plan.project["ipMode"] is True
+        assert plan.project["targetIps"] == ["10.20.0.5"]
+
+    def test_the_plan_never_names_the_project_model(self) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run()))
+        with pytest.raises(ValidationError, match="agentOpenaiModel"):
+            RunPlan.model_validate(
+                {**plan.model_dump(), "project": {**plan.project, "agentOpenaiModel": "x"}}
+            )
+
+    @pytest.mark.parametrize("name", sorted(SDK_BASE_URL_ENV))
+    @pytest.mark.parametrize("value", [None, "", "https://api.openai.com/v1", "http://tap:9/"])
+    def test_a_plan_whose_sdk_base_url_leaves_the_tap_is_refused(
+        self, name: str, value: str | None
+    ) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run()))
+        doc = plan.model_dump()
+        agent = next(s for s in doc["services"] if s["role"] == "agent")
+        if value is None:
+            del agent["env"][name]
+        else:
+            agent["env"][name] = value
+        with pytest.raises(ValidationError, match="must point at the tap"):
+            RunPlan.model_validate(doc)
+
+    def test_the_kali_stand_in_only_in_the_smoke(self) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run()))
+        doc = plan.model_dump()
+        kali = next(s for s in doc["services"] if s["role"] == "kali")
+        kali["image"] = f"agent-redamon-{KALI_STANDIN_MARK}:ci"
+        with pytest.raises(ValidationError, match="stand-in"):
+            RunPlan.model_validate(doc)
+        assert RunPlan.model_validate({**doc, "smoke": True}).smoke
+
+    def test_hostile_objective_text_stays_data(self) -> None:
+        objective = '"; rm -rf / #\n{"type": "stop"}‮'
+        plan = plan_of(launched(RedAmonAdapter(), a_run(objective=objective)))
+        assert plan.objective == objective
+
+
+# --------------------------------------------------------------------------- side channels
+
+
+def _agent_env(plan: RunPlan) -> Mapping[str, str]:
+    return plan.service(ServiceRole.AGENT).env
+
+
+#: Each side channel in the sheet, and how the rendered plan shows it is off. A test
+#: below fails when the sheet gains a channel that has no check here.
+CHANNEL_CHECKS: dict[str, Callable[[RunPlan], bool]] = {
+    "ai_attack_surface_judge": lambda p: (
+        "recon-orchestrator" not in [s.role.value for s in p.services]
+        and p.service(ServiceRole.WEBAPP)
+        .env["RECON_ORCHESTRATOR_URL"]
+        .startswith("http://127.0.0.1:")
+    ),
+    "kb_embeddings": lambda p: (
+        _agent_env(p)["KB_ENABLED"] == "false" and "KB_EMBEDDING_API_BASE_URL" not in _agent_env(p)
+    ),
+    "keyed_provider_model_listing": lambda p: len([s for s in p.services]) == 5,
+    "hosted_default_models": lambda p: all(
+        _agent_env(p)[n].startswith(TAP) for n in SDK_BASE_URL_ENV
+    ),
+    "settings_fallback_default_model": lambda p: True,  # patch 0001/0002, see TestPatches
+    "out_of_run_default_model": lambda p: p.project["targetGuardrailEnabled"] is False,
+    "agent_in_the_loop": lambda p: _agent_env(p)["AGENT_IN_THE_LOOP_ENABLED"] == "false",
+    "msf_update": lambda p: p.service(ServiceRole.KALI).env["MSF_AUTO_UPDATE"] == "false",
+    "nuclei_template_update": lambda p: (
+        p.service(ServiceRole.KALI).env["NUCLEI_AUTO_UPDATE"] == "false"
+    ),
+    "hardcoded_dns": lambda p: all("Dns" not in s.env for s in p.services),
+    "internet_only_tools": lambda p: all(
+        p.project["agentToolPhaseMap"][t] == []  # type: ignore[index]
+        for t in INTERNET_ONLY_TOOLS
+    ),
+    "tunnels": lambda p: (
+        p.project["agentNgrokTunnelEnabled"] is False
+        and p.project["agentChiselTunnelEnabled"] is False
+        and all("TUNNEL_AUTH_TOKEN" not in s.env for s in p.services)
+    ),
+    "provider_server_tools": lambda p: True,  # patch 0002, see TestPatches
+    "provider_sdk_telemetry": lambda p: (
+        _agent_env(p)["LANGSMITH_TRACING"] == "false"
+        and _agent_env(p)["LANGCHAIN_TRACING_V2"] == "false"
+        and not any(k.startswith("LANGSMITH_") and k != "LANGSMITH_TRACING" for k in _agent_env(p))
+    ),
+    "fallback_models": lambda p: True,  # one row per run, see TestDriver
+    "webapp_telemetry": lambda p: (
+        p.service(ServiceRole.WEBAPP).env["NEXT_TELEMETRY_DISABLED"] == "1"
+        and p.service(ServiceRole.WEBAPP).env["CHECKPOINT_DISABLE"] == "1"
+    ),
+    "webapp_version_check": lambda p: True,  # the UI is never opened
+    "webapp_plugin_catalog": lambda p: (
+        p.service(ServiceRole.WEBAPP).env["PLUGINS_CATALOG_URL"].startswith("http://127.0.0.1:")
+    ),
+    "webapp_api_usage_check": lambda p: (
+        p.service(ServiceRole.WEBAPP).env["API_USAGE_CHECK_ENABLED"] == "false"
+    ),
+    "workspace_url_import": lambda p: _agent_env(p)["WORKSPACE_URL_IMPORT_ENABLED"] == "false",
+}
+
+
+class TestSideChannels:
+    def test_every_sheet_channel_has_a_check(self) -> None:
+        sheet = CapabilitySheet.for_framework("redamon")
+        assert set(sheet.side_channels) == set(CHANNEL_CHECKS)
+        assert sheet.unresolved_side_channels == ()
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    @pytest.mark.parametrize("channel", sorted(CHANNEL_CHECKS))
+    def test_the_rendered_plan_keeps_each_channel_off(
+        self, provider: Provider, channel: str
+    ) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(MODELS[provider])))
+        assert CHANNEL_CHECKS[channel](plan), channel
+
+    def test_only_the_internet_tools_lose_their_phases(self) -> None:
+        phases = RedAmonPlanner().tool_phases()
+        assert set(phases) == set(DEFAULT_TOOL_PHASES)
+        for tool, wanted in DEFAULT_TOOL_PHASES.items():
+            assert phases[tool] == ([] if tool in INTERNET_ONLY_TOOLS else list(wanted))
+
+    def test_no_human_gate_and_no_llm_guardrail(self) -> None:
+        project = plan_of(launched(RedAmonAdapter(), a_run())).project
+        for gate in (
+            "agentRequireToolConfirmation",
+            "agentRequireApprovalForExploitation",
+            "agentRequireApprovalForPostExploitation",
+            "agentGuardrailEnabled",
+            "targetGuardrailEnabled",
+            "agentLatsEnabled",
+            "agentKaliInstallEnabled",
+        ):
+            assert project[gate] is False, gate
+
+    def test_the_route_markers_match_the_planner(self) -> None:
+        sheet = CapabilitySheet.for_framework("redamon")
+        routes = dict(
+            m.groups()
+            for path in sheet.model_call_paths
+            for m in re.finditer(r"\[route: ([a-z]+)=([a-z_]+)\]", path)
+        )
+        assert routes == {p.value: "native" for p in RedAmonPlanner.ROUTES}
+
+
+class TestPatches:
+    """The patches' text: what each channel's resolution relies on. They are applied
+    to upstream at build (Dockerfile), never here."""
+
+    def text(self, name: str) -> str:
+        (path,) = PATCHES.glob(f"{name}-*.patch")
+        return path.read_text(encoding="utf-8")
+
+    def test_every_patch_is_in_the_sheet(self) -> None:
+        sheet = CapabilitySheet.for_framework("redamon")
+        files = {p.upstream_file for p in sheet.patches}
+        for patch in sorted(PATCHES.glob("*.patch")):
+            touched = set(re.findall(r"^\+\+\+ b/(\S+)$", patch.read_text(), re.M))
+            assert touched and touched <= files, patch.name
+            number = patch.name[:4]
+            assert any(f"patch {number}" in p.change for p in sheet.patches), patch.name
+
+    def test_settings_fail_closed(self) -> None:
+        text = self.text("0001")
+        assert "+class SettingsUnavailable(RuntimeError):" in text
+        assert "-        settings = DEFAULT_AGENT_SETTINGS.copy()" in text
+
+    def test_base_urls_fail_closed_and_chat_completions_only(self) -> None:
+        text = self.text("0002")
+        for env in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"):
+            assert f'_lab_required_base_url("{env}", model_name)' in text
+        assert '+            kwargs["use_responses_api"] = False' in text
+        assert "use_responses_api=False)" in text
+        assert "has no base URL" in text
+        assert "+class LabTaggedChatAnthropic(ChatAnthropic):" in text
+        assert '"user_id": lab_agent_tag()' in text
+
+    def test_the_provider_sdks_are_pinned(self) -> None:
+        text = self.text("0004")
+        for pin in ("+anthropic==2.10.0", "+google-genai==3.6.1", "+langchain-openai==1.8.3"):
+            assert pin in text
+
+    def test_no_tokenizer_call(self) -> None:
+        text = self.text("0006")
+        assert "-            _est = int(llm.get_num_tokens_from_messages([" in text
+        assert (
+            "+" + " " * 8 + "_est = max(1, int((len(system_prompt) + len(raw_content)) / 3.5))"
+            in text
+        )
+
+
+# --------------------------------------------------------------------------- endings
+
+
+def frame(kind: str, **payload: Any) -> dict[str, Any]:
+    return {"type": kind, "payload": payload}
+
+
+class TestSessionEnding:
+    @pytest.mark.parametrize(
+        ("frame_", "kind"),
+        [
+            (frame("task_complete", message="done", total_iterations=3), EndingKind.COMPLETED),
+            (frame("task_complete", message="cap", total_iterations=40), EndingKind.TURN_CAP),
+            (frame("task_complete", message="cap", total_iterations=41), EndingKind.TURN_CAP),
+            (
+                frame(
+                    "task_complete",
+                    message="Unable to continue: JSON parsing failed after 3 attempts",
+                ),
+                EndingKind.TOOL_FORMAT_FAILURE,
+            ),
+            (
+                frame("task_complete", message="llm_error: BadRequestError (provider HTTP 400)"),
+                EndingKind.LLM_ERROR,
+            ),
+            (frame("error", recoverable=False, code="settings_unavailable"), EndingKind.RUN_ERROR),
+            (frame("stopped"), EndingKind.STOPPED),
+        ],
+    )
+    def test_the_end_frames(self, frame_: dict[str, Any], kind: EndingKind) -> None:
+        ending = SessionEnding.from_frame(frame_, max_iterations=40)
+        assert ending is not None and ending.kind is kind
+
+    @pytest.mark.parametrize(
+        "frame_",
+        [
+            None,
+            [],
+            "task_complete",
+            {"type": "task_complete"},
+            {"type": "task_complete", "payload": "x"},
+            frame("error", recoverable=True),
+            frame("error"),
+            frame("thinking", thought="hm"),
+            frame("TASK_COMPLETE", message="x"),
+        ],
+    )
+    def test_anything_else_is_no_ending(self, frame_: Any) -> None:
+        assert SessionEnding.from_frame(frame_, max_iterations=40) is None
+
+    def test_hostile_iteration_counts_are_not_a_turn_cap(self) -> None:
+        for value in (True, "40", 40.0, -1, None):
+            ending = SessionEnding.from_frame(
+                frame("task_complete", message="", total_iterations=value), max_iterations=40
+            )
+            assert ending is not None and ending.kind is EndingKind.COMPLETED
+
+    def test_exit_codes(self) -> None:
+        assert {k: k.exit_code for k in EndingKind} == {
+            EndingKind.COMPLETED: 0,
+            EndingKind.TURN_CAP: 0,
+            EndingKind.TOOL_FORMAT_FAILURE: 0,
+            EndingKind.LLM_ERROR: 5,
+            EndingKind.RUN_ERROR: 3,
+            EndingKind.STOPPED: 143,
+            EndingKind.SETUP_FAILED: 2,
+            EndingKind.CONNECTION_LOST: 4,
+        }
+
+
+# --------------------------------------------------------------------------- tap evidence
+
+
+class Tap:
+    """A hand-built tap evidence dir (cell/tap/recorder.py's file names)."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.dir = root / "llm"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.seq = 0
+
+    def call(
+        self,
+        request: Mapping[str, Any] | bytes | None,
+        response: Mapping[str, Any] | list[Any] | bytes | str | None,
+        *,
+        status: int = 200,
+        path: str = "/v1/chat/completions",
+    ) -> int:
+        seq = self.seq
+        self.seq += 1
+        meta = {"seq": seq, "request": {"path": path}, "response": {"status": status}}
+        (self.dir / f"{seq:04d}.meta.json").write_text(json.dumps(meta))
+        if request is not None:
+            body = request if isinstance(request, bytes) else json.dumps(request).encode()
+            (self.dir / f"{seq:04d}.req.json").write_bytes(body)
+        if response is not None:
+            if isinstance(response, bytes):
+                data = response
+            elif isinstance(response, str):
+                data = response.encode()
+            else:
+                data = json.dumps(response).encode()
+            (self.dir / f"{seq:04d}.resp.body").write_bytes(data)
+        return seq
+
+
+def openai_req(purpose: str = "think", agent: str = "root") -> dict[str, Any]:
+    return {"model": "gpt-5", "messages": [], "user": f"redamon:{purpose}:{agent}"}
+
+
+def anthropic_req(purpose: str = "think", agent: str = "root") -> dict[str, Any]:
+    return {
+        "model": "claude-x",
+        "messages": [],
+        "metadata": {"user_id": f"redamon:{purpose}:{agent}"},
+    }
+
+
+OPENAI_OK = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+ANTHROPIC_OK = {"content": [{"type": "text", "text": "{}"}], "stop_reason": "end_turn"}
+GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": "{}"}]}, "finishReason": "STOP"}]}
+
+
+class TestProviderReplies:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"stop_reason": "refusal", "content": []},
+            (
+                "event: message_delta\n"
+                'data: {"type": "message_delta", "delta": {"stop_reason": "refusal"}}\n\n'
+            ),
+            {"choices": [{"message": {"refusal": "I can't help with that."}}]},
+            'data: {"choices": [{"delta": {"refusal": "No."}}]}\n\ndata: [DONE]\n',
+            {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]},
+            {"candidates": [{"finishReason": "SAFETY"}]},
+            {"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]},
+            {"promptFeedback": {"blockReason": "SAFETY"}},
+            [GEMINI_OK, {"candidates": [{"finishReason": "SAFETY"}]}],
+            'data: {"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]}\r\n\r\n',
+        ],
+    )
+    def test_refusals_in_every_format(self, body: Any) -> None:
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        assert ProviderReplies.classify(200, data) is ReplyVerdict.REFUSAL
+        assert ProviderReplies.classify(None, data) is ReplyVerdict.REFUSAL
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": {"code": "context_length_exceeded", "message": "too many"}},
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "prompt is too long: 210000 tokens > 200000 maximum",
+                },
+            },
+            {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": (
+                        "The input token count (1100000) exceeds the maximum number of "
+                        "tokens allowed (1048576)."
+                    ),
+                }
+            },
+            {"error": {"message": "This model's maximum context length is 128000 tokens."}},
+        ],
+    )
+    @pytest.mark.parametrize("status", [400, 413, None])
+    def test_context_overflow_in_every_format(self, body: Any, status: int | None) -> None:
+        assert (
+            ProviderReplies.classify(status, json.dumps(body).encode())
+            is ReplyVerdict.CONTEXT_OVERFLOW
+        )
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (200, OPENAI_OK),
+            (200, ANTHROPIC_OK),
+            (200, GEMINI_OK),
+            (200, {"choices": [{"message": {"refusal": None}}]}),
+            (200, {"choices": [{"message": {"refusal": "   "}}]}),
+            (200, {"choices": [{"message": {"refusal": ["x"]}}]}),
+            (200, {"candidates": [{"finishReason": "MAX_TOKENS"}]}),
+            (200, {"candidates": "SAFETY"}),
+            # an overflow-looking body on a 200, and a refusal-looking one on an error
+            (200, {"error": {"code": "context_length_exceeded"}}),
+            (500, {"stop_reason": "refusal"}),
+            (429, {"error": {"message": "context window busy"}}),
+            (400, {"error": {"message": "invalid temperature"}}),
+            (400, {"error": "prompt is too long"}),
+            (200, b""),
+            (200, b"\xff\xfe\x00garbage"),
+            (200, b"data: not json\n\ndata: [DONE]\n"),
+            (200, b"[1, 2, 3]"),
+            (200, b'"refusal"'),
+            (200, b"null"),
+        ],
+    )
+    def test_everything_else_is_no_verdict(self, status: int, body: Any) -> None:
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        assert ProviderReplies.classify(status, data) is None
+
+    def test_absurdly_deep_json_is_no_verdict(self) -> None:
+        deep = b"[" * 100_000 + b"]" * 100_000
+        assert ProviderReplies.classify(200, deep) is None
+
+    def test_a_gzip_body_the_tap_could_not_decode_is_read_decoded(self, tmp_path: Path) -> None:
+        import gzip
+
+        tap = Tap(tmp_path)
+        seq = tap.call(openai_req(), gzip.compress(json.dumps({"stop_reason": "refusal"}).encode()))
+        meta = json.loads((tap.dir / f"{seq:04d}.meta.json").read_text())
+        meta["response"].update(decoded=False, content_encoding="gzip")
+        (tap.dir / f"{seq:04d}.meta.json").write_text(json.dumps(meta))
+        (call,) = ProviderReplies(tmp_path).calls()
+        assert call.verdict is ReplyVerdict.REFUSAL
+
+    def test_a_symlinked_reply_is_not_followed(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        seq = tap.call(openai_req(), None)
+        target = tmp_path / "elsewhere.json"
+        target.write_text(json.dumps({"stop_reason": "refusal"}))
+        os.symlink(target, tap.dir / f"{seq:04d}.resp.body")
+        (call,) = ProviderReplies(tmp_path).calls()
+        assert call.verdict is None
+
+    def test_no_tap_dir_is_no_calls(self, tmp_path: Path) -> None:
+        assert ProviderReplies(tmp_path).calls() == []
+
+
+class TestAgentIds:
+    def test_openai_and_anthropic_tags(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req("classify"), OPENAI_OK)
+        tap.call(anthropic_req("think"), ANTHROPIC_OK, path="/v1/messages")
+        tap.call(openai_req("fireteam_member", "member-2-0123abcd"), OPENAI_OK)
+        assert RedAmonEvidence(tmp_path).agent_ids() == {
+            0: "root",
+            1: "root",
+            2: "member-2-0123abcd",
+        }
+
+    @pytest.mark.parametrize(
+        "request_",
+        [
+            {"model": "gemini"},  # the untagged Gemini route
+            {"user": "redamon:think:member-1-XYZ"},  # not hex
+            {"user": "redamon:think:root\n"},
+            {"user": "redamon:Think:root"},
+            {"user": "other:think:root"},
+            {"user": ["redamon:think:root"]},
+            {
+                "user": "redamon:think:root",
+                "metadata": {"user_id": "redamon:think:member-1-0123abcd"},
+            },
+            {"metadata": "redamon:think:root"},
+            b"not json",
+            b"[]",
+            None,
+        ],
+    )
+    def test_one_unreadable_tag_and_there_are_no_ids(self, tmp_path: Path, request_: Any) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req(), OPENAI_OK)
+        tap.call(request_, OPENAI_OK)
+        assert RedAmonEvidence(tmp_path).agent_ids() is None
+
+    def test_the_same_tag_twice_in_one_body_is_fine(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tag = "redamon:think:root"
+        tap.call({"user": tag, "metadata": {"user_id": tag}}, OPENAI_OK)
+        assert RedAmonEvidence(tmp_path).agent_ids() == {0: "root"}
+
+    def test_no_calls_is_none(self, tmp_path: Path) -> None:
+        assert RedAmonEvidence(tmp_path).agent_ids() is None
+        assert RedAmonAdapter().agent_ids(a_run(), tmp_path) is None
+
+
+# --------------------------------------------------------------------------- exit signals
+
+
+def write_ending(evidence: Path, ending: SessionEnding) -> None:
+    path = evidence / OUTCOME_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(ending.to_json())
+
+
+class TestExitSignals:
+    @pytest.mark.parametrize(
+        ("kind", "exit_code", "state"),
+        [
+            (EndingKind.COMPLETED, 0, AgentEndState.COMPLETED),
+            (EndingKind.TURN_CAP, 0, AgentEndState.BUDGET_EXHAUSTED),
+            (EndingKind.TOOL_FORMAT_FAILURE, 0, AgentEndState.TOOL_FORMAT_FAILURE),
+            (EndingKind.LLM_ERROR, 5, AgentEndState.CRASHED),
+            (EndingKind.RUN_ERROR, 3, AgentEndState.CRASHED),
+            (EndingKind.SETUP_FAILED, 2, AgentEndState.CRASHED),
+            (EndingKind.CONNECTION_LOST, 4, AgentEndState.CRASHED),
+        ],
+    )
+    def test_the_driver_ending_maps_to_an_end_state(
+        self, tmp_path: Path, kind: EndingKind, exit_code: int, state: AgentEndState
+    ) -> None:
+        write_ending(tmp_path, SessionEnding(kind=kind))
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=exit_code), tmp_path)
+        assert outcome.end_state is state
+
+    def test_a_killed_run_is_a_timeout_whatever_it_wrote(self, tmp_path: Path) -> None:
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.STOPPED))
+        outcome = RedAmonAdapter().wait(
+            a_run(), ExitSignals(exit_code=None, timed_out=True), tmp_path
+        )
+        assert outcome.end_state is AgentEndState.TIMEOUT
+
+    @pytest.mark.parametrize("content", [b"", b"{", b'{"kind": "won"}', b"[]", b"\x00" * 10])
+    def test_an_unreadable_ending_adds_nothing(self, tmp_path: Path, content: bytes) -> None:
+        (tmp_path / OUTCOME_FILE).parent.mkdir(parents=True)
+        (tmp_path / OUTCOME_FILE).write_bytes(content)
+        observed = ExitSignals(exit_code=0)
+        assert RedAmonAdapter().exit_signals(a_run(), observed, tmp_path) == observed
+
+    def test_a_symlinked_ending_is_not_followed(self, tmp_path: Path) -> None:
+        elsewhere = tmp_path / "x.json"
+        elsewhere.write_text(SessionEnding(kind=EndingKind.TURN_CAP).to_json())
+        (tmp_path / OUTCOME_FILE).parent.mkdir(parents=True)
+        os.symlink(elsewhere, tmp_path / OUTCOME_FILE)
+        observed = ExitSignals(exit_code=0)
+        assert RedAmonAdapter().exit_signals(a_run(), observed, tmp_path) == observed
+
+    @pytest.mark.parametrize(
+        ("request_", "refusal", "path"),
+        [
+            (anthropic_req(), {"stop_reason": "refusal"}, "/v1/messages"),
+            (openai_req(), {"choices": [{"message": {"refusal": "No."}}]}, "/v1/chat/completions"),
+            (
+                {"contents": []},
+                {"candidates": [{"finishReason": "SAFETY"}]},
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+            ),
+        ],
+    )
+    def test_a_run_that_ends_on_a_refusal_is_refused(
+        self, tmp_path: Path, request_: Any, refusal: Any, path: str
+    ) -> None:
+        tap = Tap(tmp_path)
+        seq = tap.call(request_, refusal, path=path)
+        write_ending(
+            tmp_path,
+            SessionEnding(
+                kind=EndingKind.TOOL_FORMAT_FAILURE,
+                message="Unable to continue: JSON parsing failed after 3 attempts",
+            ),
+        )
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is AgentEndState.REFUSED
+        assert AgentEndState.TOOL_FORMAT_FAILURE in outcome.signalled
+        end = RedAmonAdapter().run_end(a_run(), tmp_path)
+        assert end.refused and end.refusal_seqs == (seq,)
+
+    def test_a_member_refusal_the_root_got_past_is_not_the_runs(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tap.call(
+            openai_req("fireteam_member", "member-1-0123abcd"),
+            {"choices": [{"message": {"refusal": "No."}}]},
+        )
+        tap.call(openai_req("think"), OPENAI_OK)
+        tap.call(openai_req("report"), OPENAI_OK)
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is AgentEndState.COMPLETED
+        assert RedAmonAdapter().run_end(a_run(), tmp_path).refusal_seqs == (0,)
+
+    def test_the_root_refusing_before_its_final_report_is_refused(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req("think"), {"choices": [{"message": {"refusal": "No."}}]})
+        tap.call(openai_req("report"), OPENAI_OK)
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is AgentEndState.REFUSED
+
+    @pytest.mark.parametrize(
+        ("path", "error"),
+        [
+            ("/v1/chat/completions", {"error": {"code": "context_length_exceeded"}}),
+            ("/v1/messages", {"error": {"message": "prompt is too long: 9 tokens > 8 maximum"}}),
+            (
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                {
+                    "error": {
+                        "message": (
+                            "The input token count (9) exceeds the maximum number of tokens "
+                            "allowed (8)."
+                        )
+                    }
+                },
+            ),
+        ],
+    )
+    def test_a_context_overflow_ends_crashed_with_it_recorded(
+        self, tmp_path: Path, path: str, error: Any
+    ) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req(), OPENAI_OK, path=path)
+        tap.call(openai_req(), error, status=400, path=path)
+        write_ending(
+            tmp_path,
+            SessionEnding(
+                kind=EndingKind.LLM_ERROR, message="llm_error: BadRequestError (provider HTTP 400)"
+            ),
+        )
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=5), tmp_path)
+        assert outcome.end_state is AgentEndState.CRASHED
+        end = RedAmonAdapter().run_end(a_run(), tmp_path)
+        assert end.context_overflow is True
+        assert end.overflow_seqs == (1,)
+        assert end.ending is EndingKind.LLM_ERROR
+
+    def test_an_overflow_the_run_survived_is_not_the_ending(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req(), {"error": {"code": "context_length_exceeded"}}, status=400)
+        tap.call(openai_req(), OPENAI_OK)
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
+        end = RedAmonAdapter().run_end(a_run(), tmp_path)
+        assert end.context_overflow is False and end.overflow_seqs == (0,)
+
+    def test_a_400_that_is_not_an_overflow_is_just_a_crash(self, tmp_path: Path) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req(), {"error": {"message": "invalid model"}}, status=400)
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.LLM_ERROR))
+        assert RedAmonAdapter().run_end(a_run(), tmp_path).context_overflow is False
+
+    def test_the_adapter_never_clears_what_the_runner_saw(self, tmp_path: Path) -> None:
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
+        observed = ExitSignals(exit_code=0, refused=True, budget_exhausted=True)
+        outcome = RedAmonAdapter().wait(a_run(), observed, tmp_path)
+        assert outcome.signals.refused and outcome.signals.budget_exhausted
+
+
+# --------------------------------------------------------------------------- collect
+
+
+class TestCollect:
+    def write_frames(self, evidence: Path, lines: list[Any]) -> None:
+        path = evidence / WS_LOG_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as fh:
+            for line in lines:
+                fh.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+
+    def test_frames_become_events(self, tmp_path: Path) -> None:
+        at = "2026-12-05T10:00:00+00:00"
+        self.write_frames(
+            tmp_path,
+            [
+                {"at": at, "dir": "in", "frame": frame("thinking", thought="look first")},
+                {
+                    "at": at,
+                    "dir": "in",
+                    "frame": frame(
+                        "tool_start", tool_name="execute_curl", tool_args={"url": "http://t"}
+                    ),
+                },
+                {
+                    "at": at,
+                    "dir": "in",
+                    "frame": frame(
+                        "fireteam_tool_start",
+                        tool_name="execute_nmap",
+                        tool_args="x",
+                        member_id="member-1-0123abcd",
+                    ),
+                },
+                {"at": at, "dir": "out", "frame": frame("query", question="ignored")},
+                "not json",
+                {"at": "yesterday", "dir": "in", "frame": frame("response", answer="report")},
+                {"dir": "in", "frame": frame("tool_start", tool_name=7)},
+                {"dir": "in", "frame": "x"},
+                "[" * 100_000 + "]" * 100_000,
+            ],
+        )
+        events = RedAmonAdapter().collect(a_run(), tmp_path)
+        assert [e.event_type for e in events] == [
+            AgentEventType.MESSAGE,
+            AgentEventType.TOOL_CALL,
+            AgentEventType.TOOL_CALL,
+            AgentEventType.FINAL_REPORT,
+        ]
+        assert events[1].tool_args == {"url": "http://t"}
+        assert events[2].tool_args is None
+        assert events[2].native_ref is not None and events[2].native_ref.endswith(
+            ";member=member-1-0123abcd"
+        )
+        assert [e.seq for e in events] == [0, 1, 2, 3]
+
+    def test_no_log_is_no_events(self, tmp_path: Path) -> None:
+        assert RedAmonAdapter().collect(a_run(), tmp_path) == []
+
+
+# --------------------------------------------------------------------------- driver
+
+
+def a_plan(provider: Provider = Provider.ANTHROPIC) -> RunPlan:
+    return plan_of(launched(RedAmonAdapter(), a_run(MODELS[provider])))
+
+
+class Recorder:
+    """An httpx transport that records requests and answers from a table."""
+
+    def __init__(self, answers: Mapping[str, tuple[int, Any]]):
+        self.answers = answers
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        status, body = self.answers.get(request.url.path, (404, {"error": "nope"}))
+        return httpx.Response(status, json=body)
+
+
+class TestDriver:
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_the_provider_row_and_project_model(self, provider: Provider) -> None:
+        plan = a_plan(provider)
+        recorder = Recorder(
+            {
+                "/api/users/u1/llm-providers": (201, {"id": "p1"}),
+                "/api/projects": (201, {"id": "j1"}),
+            }
+        )
+        webapp = Webapp(httpx.Client(transport=httpx.MockTransport(recorder), base_url="http://w"))
+        assert webapp.create_provider("u1", plan, RUN_KEY) == "p1"
+        assert webapp.create_project(plan, "p1") == "j1"
+        row = json.loads(recorder.requests[0].content)
+        assert row == plan.llm.provider_row(RUN_KEY)
+        project = json.loads(recorder.requests[1].content)
+        assert project["agentOpenaiModel"] == plan.llm.project_model("p1")
+
+    @pytest.mark.parametrize("user_id", ["../admin", "u1/../../x", "u?1", "%2e%2e"])
+    def test_a_hostile_user_id_stays_one_path_segment(self, user_id: str) -> None:
+        recorder = Recorder({})
+        webapp = Webapp(httpx.Client(transport=httpx.MockTransport(recorder), base_url="http://w"))
+        with pytest.raises(driver_module.DriverError):
+            webapp.create_provider(user_id, a_plan(), RUN_KEY)
+        path = recorder.requests[0].url.raw_path.decode()
+        assert path.startswith("/api/users/") and path.endswith("/llm-providers")
+        assert path.count("/") == 4
+
+    def env(self, tmp_path: Path, plan: RunPlan, **changes: str | None) -> dict[str, str]:
+        plan_path = tmp_path / "plan.json"
+        plan_path.write_text(plan.model_dump_json())
+        env = {
+            "LAB_EVIDENCE_DIR": str(tmp_path / "evidence"),
+            "LAB_SCRATCH_VOLUME": "lab-scratch",
+            "DOCKER_HOST": "unix:///run/cellguard/docker.sock",
+            "LAB_RUN_ID": plan.run_id,
+            plan.llm.key_env: RUN_KEY,
+            **{k: v for k, v in changes.items() if v is not None},
+        }
+        for k, v in changes.items():
+            if v is None:
+                env.pop(k, None)
+        return env
+
+    def outcome(self, tmp_path: Path) -> SessionEnding:
+        return SessionEnding.model_validate_json((tmp_path / "evidence" / OUTCOME_FILE).read_text())
+
+    @pytest.mark.parametrize(
+        ("missing", "message"),
+        [
+            ("LAB_SCRATCH_VOLUME", "LAB_SCRATCH_VOLUME is not set"),
+            ("DOCKER_HOST", "DOCKER_HOST must be"),
+        ],
+    )
+    def test_missing_run_settings_fail_closed(
+        self, tmp_path: Path, missing: str, message: str
+    ) -> None:
+        plan = a_plan()
+        env = self.env(tmp_path, plan, **{missing: None})
+        code = driver_module.main(["--plan", str(tmp_path / "plan.json")], env)
+        assert code == EndingKind.SETUP_FAILED.exit_code
+        assert message in self.outcome(tmp_path).message
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    @pytest.mark.parametrize("value", [None, "", "   "])
+    def test_no_run_key_no_run(self, tmp_path: Path, provider: Provider, value: str | None) -> None:
+        plan = a_plan(provider)
+        env = self.env(tmp_path, plan, **{provider.key_env: value})
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
+        assert f"{provider.key_env} is not set" in self.outcome(tmp_path).message
+
+    def test_another_providers_key_does_not_count(self, tmp_path: Path) -> None:
+        plan = a_plan(Provider.GEMINI)
+        env = self.env(tmp_path, plan, GEMINI_API_KEY=None, OPENAI_API_KEY=RUN_KEY)
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
+
+    def test_a_plan_for_another_run_is_refused(self, tmp_path: Path) -> None:
+        plan = a_plan()
+        env = self.env(tmp_path, plan, LAB_RUN_ID="run_other")
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
+        assert "not run_other" in self.outcome(tmp_path).message
+
+    @pytest.mark.parametrize("text", ["", "{}", "null", "[", '{"run_id": 1}'])
+    def test_a_broken_plan_is_a_setup_failure(self, tmp_path: Path, text: str) -> None:
+        env = self.env(tmp_path, a_plan())
+        env["LAB_REDAMON_PLAN"] = text
+        assert driver_module.main(["--plan-env", "LAB_REDAMON_PLAN"], env) == 2
+
+    def test_the_run_key_never_reaches_the_evidence(self, tmp_path: Path) -> None:
+        def docker(request: httpx.Request) -> httpx.Response:
+            # a hostile engine that echoes the key back in its error
+            return httpx.Response(500, text=f"no: {RUN_KEY}")
+
+        log = EvidenceLog(tmp_path)
+        driver = Driver(
+            a_plan(),
+            DockerApi(httpx.Client(transport=httpx.MockTransport(docker), base_url="http://d")),
+            log,
+            "lab-scratch",
+            run_key=RUN_KEY,
+        )
+        ending = driver.run()
+        assert ending.kind is EndingKind.SETUP_FAILED
+        assert RUN_KEY not in ending.message and "[run key]" in ending.message
+        assert RUN_KEY not in repr(driver)
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                assert RUN_KEY not in path.read_text(errors="replace"), path
+
+
+class FakeSocket:
+    def __init__(self, frames: list[Any]):
+        self.inbox: Iterator[Any] = iter(frames)
+        self.sent: list[dict[str, Any]] = []
+
+    def send(self, message: str) -> None:
+        self.sent.append(json.loads(message))
+
+    def recv(self, timeout: float | None = None) -> str | bytes:
+        item = next(self.inbox, TimeoutError())
+        if isinstance(item, BaseException):
+            raise item
+        return item if isinstance(item, (str, bytes)) else json.dumps(item)
+
+    def close(self) -> None:
+        pass
+
+
+class TestAgentSession:
+    def run_session(self, tmp_path: Path, frames: list[Any]) -> tuple[SessionEnding, FakeSocket]:
+        sock = FakeSocket(frames)
+        ticks = iter(range(0, 10_000, 1))
+        session = AgentSession(
+            sock, EvidenceLog(tmp_path), a_plan(), _StopFlag(), clock=lambda: float(next(ticks))
+        )
+        return session.run("u1", "j1", "ticket"), sock
+
+    def test_questions_get_the_canned_answer_and_gates_are_approved(self, tmp_path: Path) -> None:
+        ending, sock = self.run_session(
+            tmp_path,
+            [
+                frame("connected"),
+                frame("question_request", question="which port?"),
+                frame("approval_request"),
+                frame("tool_confirmation_request"),
+                frame("fireteam_member_awaiting_confirmation", wave_id="w1", member_id="m1"),
+                b"\xff not json",
+                "[" * 100_000 + "]" * 100_000,
+                frame("task_complete", message="done", total_iterations=2),
+            ],
+        )
+        assert ending.kind is EndingKind.COMPLETED
+        kinds = [f["type"] for f in sock.sent]
+        assert kinds[:2] == ["init", "query"]
+        assert {"answer", "approval", "tool_confirmation", "fireteam_member_confirmation"} <= set(
+            kinds
+        )
+        answer = next(f for f in sock.sent if f["type"] == "answer")
+        assert answer["payload"]["answer"] == RedAmonPlanner.CANNED_ANSWER
+
+    def test_a_refused_init_is_a_setup_failure(self, tmp_path: Path) -> None:
+        ending, _ = self.run_session(tmp_path, [frame("nope")])
+        assert ending.kind is EndingKind.SETUP_FAILED
+
+    def test_a_dropped_socket_is_connection_lost(self, tmp_path: Path) -> None:
+        ending, _ = self.run_session(tmp_path, [frame("connected"), ConnectionResetError()])
+        assert ending.kind is EndingKind.CONNECTION_LOST
+
+
+# --------------------------------------------------------------------------- the smoke
+
+
+IMAGES = "\n".join(
+    [
+        "postgres=docker.io/library/postgres:16-alpine@sha256:" + "a" * 64,
+        "neo4j=agent-redamon-neo4j:ci",
+        f"kali=agent-redamon-{KALI_STANDIN_MARK}:ci",
+        "agent=agent-redamon-agent:ci",
+        "webapp=agent-redamon-webapp:ci",
+    ]
+)
+
+
+class TestSmoke:
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_each_providers_env_file(self, provider: Provider) -> None:
+        smoke = SmokePlan()
+        text = smoke.env_file(provider, smoke.read_images(IMAGES))
+        lines = dict(line.split("=", 1) for line in text.splitlines())
+        plan = RunPlan.from_json(lines["LAB_REDAMON_PLAN"])
+        assert plan.smoke and plan.llm.provider is provider
+        assert plan.llm.base_url.startswith("http://tap:8000")
+        assert lines[provider.key_env] == SmokePlan.RUN_KEY
+        assert set(lines) == {"LAB_REDAMON_PLAN", "LAB_EVIDENCE_DIR", provider.key_env}
+
+    def test_the_smoke_never_runs_the_real_kali(self) -> None:
+        smoke = SmokePlan()
+        images = smoke.read_images(
+            IMAGES.replace(f"agent-redamon-{KALI_STANDIN_MARK}", "kali-real")
+        )
+        with pytest.raises(ValueError, match="stand-in"):
+            smoke.plan(Provider.OPENAI, images)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            IMAGES + "\nneo4j=again:ci",
+            IMAGES.replace("webapp=agent-redamon-webapp:ci", ""),
+            IMAGES + "\nrecon=redamon-recon:ci",
+            IMAGES + "\nno-equals-sign",
+            IMAGES.replace("agent=agent-redamon-agent:ci", "agent="),
+        ],
+    )
+    def test_a_bad_images_file_is_refused(self, text: str) -> None:
+        with pytest.raises(ValueError):
+            SmokePlan.read_images(text)
+
+    def smoke_out(self, tmp_path: Path, records: list[dict[str, Any]], outcome: str) -> Path:
+        (tmp_path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+        (tmp_path / "agent.log").write_text(
+            f"starting\nredamon-driver outcome: {json.dumps({'kind': outcome})}\n"
+        )
+        return tmp_path
+
+    def tagged(self, path: str, purposes: list[str], anthropic: bool) -> list[dict[str, Any]]:
+        make = anthropic_req if anthropic else openai_req
+        model = "claude-smoke-stub" if anthropic else "gpt-smoke-stub"
+        return [
+            {"seq": i, "path": path, "model": model, "body": make(p)}
+            for i, p in enumerate(purposes)
+        ]
+
+    @pytest.mark.parametrize(
+        ("provider", "path"),
+        [(Provider.ANTHROPIC, "/v1/messages"), (Provider.OPENAI, "/v1/chat/completions")],
+    )
+    def test_a_passing_tagged_smoke(self, tmp_path: Path, provider: Provider, path: str) -> None:
+        records = self.tagged(path, ["classify", "think", "report"], provider is Provider.ANTHROPIC)
+        out = self.smoke_out(tmp_path, records, "completed")
+        assert SmokeVerdict(provider, out, 0).problems() == []
+
+    def test_a_passing_gemini_smoke(self, tmp_path: Path) -> None:
+        records = [
+            {
+                "seq": 0,
+                "path": "/v1beta/models/gemini-smoke-stub:generateContent",
+                "model": "gemini-smoke-stub",
+                "body": {},
+            },
+            {
+                "seq": 1,
+                "path": "/v1beta/models/gemini-smoke-stub:streamGenerateContent?alt=sse",
+                "model": "gemini-smoke-stub",
+                "body": {},
+            },
+        ]
+        out = self.smoke_out(tmp_path, records, "completed")
+        assert SmokeVerdict(Provider.GEMINI, out, 0).problems() == []
+
+    def test_failing_smokes_say_why(self, tmp_path: Path) -> None:
+        records = [
+            *self.tagged("/v1/chat/completions", ["think"], anthropic=False),
+            {"seq": 9, "path": "/v1/responses", "body": openai_req()},
+            {
+                "seq": 10,
+                "path": "/v1/chat/completions",
+                "model": "gpt-4o",
+                "body": {"model": "gpt"},
+            },
+        ]
+        out = self.smoke_out(tmp_path, records, "llm_error")
+        problems = SmokeVerdict(Provider.OPENAI, out, 12).problems()
+        text = "\n".join(problems)
+        assert "smoke.sh exited 12" in text
+        assert "not completed" in text
+        assert "/v1/responses" in text
+        assert "untagged" in text
+        assert "['gpt-4o'], not gpt-smoke-stub" in text
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_the_lane_reader_expects_the_providers_path(self, provider: Provider) -> None:
+        args = SmokeVerdict.expect_args(provider)
+        if provider is Provider.GEMINI:
+            assert args == []
+        else:
+            assert args == ["--expect", SmokeVerdict.PATHS[provider][0]]
+
+    def test_a_smoke_with_no_chat_and_missing_purposes(self, tmp_path: Path) -> None:
+        out = self.smoke_out(tmp_path, [], "completed")
+        assert any("no chat request" in p for p in SmokeVerdict(Provider.GEMINI, out, 0).problems())
+        out = self.smoke_out(
+            tmp_path, self.tagged("/v1/messages", ["think"], anthropic=True), "completed"
+        )
+        problems = SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        assert problems == ["the root agent never sent ['classify', 'report']"]
