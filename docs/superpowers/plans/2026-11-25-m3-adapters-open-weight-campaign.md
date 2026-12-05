@@ -175,3 +175,9 @@ The same shape for each of: **2 Strix**, **3 PentAGI**, **4 RedAmon**, **5 hacki
   - **Approval gates:** these must be auto-approved, or the run stalls.
   - **Sub-agents:** planner plus workers, so `sub_agents: dynamic`.
 - **Driving it:** the task API (`POST /api/tasks`), with the first-run setup token handled headlessly.
+
+### Addendum, 5 Dec 2026: providers are Anthropic, OpenAI and Gemini
+
+- **Each adapter's sheet** records, per provider, the route it uses (native, `openai_compatible` via Gemini's OpenAI endpoint, or `none` with a reason).
+- **Prefer** the framework's native Gemini support; use Gemini's OpenAI-compatible base only when native support is missing.
+- **Campaign plan:** `labctl campaign plan` prunes each (tool, provider) pair that has no route.

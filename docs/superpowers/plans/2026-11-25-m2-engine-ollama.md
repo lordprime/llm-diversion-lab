@@ -246,3 +246,15 @@ The campaign now runs on commercial models (see the M3 plan's change note). Task
 - **Egress:** the gateway gets egress only to the configured provider hosts. Cells still have none.
 
 Task 2 (Ollama) stays merged but optional. Task 7 becomes lab-host bring-up with provider keys and a commercial smoke run, with the user.
+
+### Addendum, 5 Dec 2026: three providers, Anthropic, OpenAI and Google Gemini
+
+The user picked the providers: **Claude (Anthropic), OpenAI and Gemini (Google)**. The model ids stay in configuration.
+- **Gemini, native:** `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` (with `?alt=sse`) go to `generativelanguage.googleapis.com`, keyed with `x-goog-api-key`. A client `key=` query parameter and any client auth header are stripped.
+  - The model sits in the path, so the exact allow-list check reads it from the path segment.
+  - The policy still matches the raw path exactly; the path holds a model slot whose value is checked against the grant.
+- **Gemini, OpenAI-compatible:** a grant names each model's provider, and `/v1/chat/completions` is routed by the requested model's provider (OpenAI, or Gemini's `/v1beta/openai/` base). There is no cross-provider fallback.
+- **Provider-side tools refused for Gemini:** `googleSearch`/`google_search`, `googleSearchRetrieval`, `codeExecution`/`code_execution`, `urlContext`/`url_context`, and any tool entry that is not `functionDeclarations`, in both camelCase and snake_case.
+- **Token budget:** Gemini's usage comes from `usageMetadata` (`promptTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount`, `totalTokenCount`), and streaming chunks carry it too.
+- **Smoke stub:** it serves the Gemini native endpoints as well.
+- **Gemini unsupported:** a framework that cannot reach Gemini through any route that goes via the tap (for example a Claude Code–based tool) is pruned for Gemini as `unsupported`, with the reason recorded. No translation proxy is used.
