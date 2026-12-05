@@ -4,9 +4,11 @@ set -Eeuo pipefail
 
 usage() {
 	cat <<'EOF'
-Usage: deploy/release.sh <host> --tag vX.Y.Z[-suffix] [--allow-build] [--quick-selftest | --skip-selftest]
+Usage: deploy/release.sh <host> --tag vX.Y.Z[-suffix] [--local] [--allow-build] [--quick-selftest | --skip-selftest]
+       deploy/release.sh --bundle --tag vX.Y.Z[-suffix] [--out DIR]
 
-Deploys the git tag to /srv/lab/releases/<tag> on <host> and makes it current:
+Deploys the git tag to /srv/lab/releases/<tag> on <host> and makes it current
+(over SSH, or with --local on the host itself, from a checkout there):
  1. refuse if this git tree is dirty or the tag does not exist, or if its
     images.lock does not pin every image the chosen self-test starts;
  2. refuse if run cells are in flight (containers labelled lab.run_id);
@@ -29,8 +31,17 @@ Deploys the git tag to /srv/lab/releases/<tag> on <host> and makes it current:
 Re-deploying a tag that is already on the host reuses it; a tag that now points
 at a different commit is refused.
 
+--bundle makes no deployment: after the same checks as step 1 it writes the tag as
+a git bundle, lab-<tag>.bundle, and its SHA-256 (lab-<tag>.bundle.sha256), for a
+host that cannot reach GitHub. Copy both to the host, check the sum, then
+`git clone --branch <tag> lab-<tag>.bundle lab` gives a checkout to run
+bootstrap.sh, secrets.sh and release.sh --local from.
+
 Options:
   --tag TAG        the release tag (required)
+  --local          run on the host itself, as root (sudo deploy/release.sh <host> --local ...)
+  --bundle         write lab-<tag>.bundle instead of deploying (no <host>)
+  --out DIR        where --bundle writes (default: the current directory)
   --allow-build    let compose build images on the host (fallback only: images
                    are normally built in CI and pulled)
   --quick-selftest run the quick self-test (DVGA pair only) instead of the full
@@ -42,7 +53,7 @@ Options:
 EOF
 }
 
-host="" tag="" allow_build=0 selftest=1 selftest_mode=full
+host="" tag="" local=0 bundle=0 out_dir=. allow_build=0 selftest=1 selftest_mode=full
 while (($#)); do
 	case $1 in
 	-h | --help)
@@ -55,6 +66,16 @@ while (($#)); do
 			exit 2
 		}
 		tag=$2
+		shift
+		;;
+	--local) local=1 ;;
+	--bundle) bundle=1 ;;
+	--out)
+		[[ $# -ge 2 ]] || {
+			printf 'ERROR: --out needs a directory (try --help)\n' >&2
+			exit 2
+		}
+		out_dir=$2
 		shift
 		;;
 	--allow-build) allow_build=1 ;;
@@ -81,13 +102,22 @@ done
 
 # shellcheck source=lib.sh source-path=SCRIPTDIR
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
-LAB_RUNBOOK="docs/DEPLOYMENT.md §4.2 (release.sh), §5 (operating rules)"
-[[ -n $host ]] || lab_usage_error "missing <host>"
+LAB_RUNBOOK="docs/DEPLOYMENT.md §4.2 (release.sh), §0.6 (CISPA VM), §5 (operating rules)"
+if ((bundle)); then
+	[[ -z $host ]] || lab_usage_error "--bundle deploys nothing: drop <host>"
+	((! local)) || lab_usage_error "--bundle and --local do not go together"
+	[[ -d $out_dir && -w $out_dir ]] || lab_usage_error "--out $out_dir is not a writable directory"
+else
+	[[ -n $host ]] || lab_usage_error "missing <host>"
+fi
 [[ -n $tag ]] || lab_usage_error "missing --tag vX.Y.Z"
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
 	lab_usage_error "'$tag' is not a release tag (vX.Y.Z or vX.Y.Z-suffix)"
+((local)) && lab_local_mode
 
-git_() { git -C "$LAB_REPO_ROOT" "$@"; }
+# With --local, root (sudo) reads a checkout its sudo user owns: safe.directory lets
+# it, and --no-optional-locks keeps `git status` from rewriting the index as root.
+git_() { git --no-optional-locks -c safe.directory="$LAB_REPO_ROOT" -C "$LAB_REPO_ROOT" "$@"; }
 
 lab_step "Check the git tree"
 [[ -z $(git_ status --porcelain) ]] ||
@@ -98,6 +128,10 @@ for path in deploy/compose/control-plane.yml deploy/images.lock; do
 	git_ cat-file -e "$commit:$path" 2>/dev/null || lab_fail "$tag has no $path"
 done
 who=$(git_ config user.name 2>/dev/null || id -un)
+# On the host itself (sudo), the person is the sudo user, not root.
+if ((local)) && [[ -n ${SUDO_USER:-} ]]; then
+	who=$SUDO_USER@$(hostname -s 2>/dev/null || echo host)
+fi
 who=${who//[^A-Za-z0-9._@-]/_}
 
 # images.lock -> image@sha256:digest refs (validated; the host checks them again).
@@ -134,7 +168,9 @@ repo, commit, mode = sys.argv[1:4]
 
 def show(path):
     done = subprocess.run(
-        ["git", "-C", repo, "show", f"{commit}:{path}"], capture_output=True, text=True
+        ["git", "-c", f"safe.directory={repo}", "-C", repo, "show", f"{commit}:{path}"],
+        capture_output=True,
+        text=True,
     )
     if done.returncode != 0:
         sys.exit(f"{path} is missing from the release")
@@ -163,6 +199,17 @@ if ((selftest)); then
 		lab_fail "cannot check the images the $selftest_mode self-test needs in $tag"
 	[[ -z $missing ]] || lab_fail "the $selftest_mode self-test needs $missing pinned in deploy/images.lock of $tag; \
 pin them (build-images workflow, then images.lock) or deploy with --quick-selftest (DVGA only)"
+fi
+
+if ((bundle)); then
+	lab_step "Write the bundle for $tag"
+	file=$out_dir/lab-$tag.bundle
+	git_ bundle create --quiet "$file" "refs/tags/$tag"
+	git_ bundle verify --quiet "$file" >/dev/null
+	(cd "$out_dir" && sha256sum "lab-$tag.bundle" >"lab-$tag.bundle.sha256")
+	lab_info "OK: $file (${commit:0:12}) and its .sha256. On the host:"
+	lab_info "  sha256sum --check lab-$tag.bundle.sha256 && git clone --branch $tag lab-$tag.bundle lab"
+	exit 0
 fi
 
 lab_load_host "$host"

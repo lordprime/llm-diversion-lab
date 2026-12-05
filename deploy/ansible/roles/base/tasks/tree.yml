@@ -10,8 +10,9 @@
   loop_control:
     label: "{{ lab_root }}/{{ item.path }}"
 
-# Provider API keys, one file each, read by the model gateway alone, which mounts
-# this directory and runs as lab_gateway_uid. No other service mounts it.
+# Provider API keys, one file each, written by secrets.sh (deploy/remote/secrets.sh)
+# and read by the model gateway alone, which mounts this directory and runs as
+# lab_gateway_uid. No other service mounts it.
 - name: Create the provider key directory, owned by the gateway's uid
   ansible.builtin.file:
     path: "{{ lab_root }}/secrets/providers"

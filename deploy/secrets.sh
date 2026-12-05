@@ -4,12 +4,15 @@ set -Eeuo pipefail
 
 usage() {
 	cat <<'EOF'
-Usage: deploy/secrets.sh <host> [--from-file PATH] [--validate-only] [--no-test-calls]
+Usage: deploy/secrets.sh <host> [--local] [--from-file PATH|-] [--validate-only] [--no-test-calls]
 
-Writes /srv/lab/secrets/lab.env on <host> (mode 0600, owner lab) atomically over
-SSH. The variables are exactly those in .env.example; each is checked against the
-type in its comment. Only variable NAMES are ever printed, never values, and the
-values are not stored on this workstation.
+Writes the lab's secrets on <host>, over SSH (or, with --local, on the host itself):
+the provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) to one
+file each in /srv/lab/secrets/providers/ (mode 0600, owned by the model gateway's
+uid, which alone mounts them), and everything else to /srv/lab/secrets/lab.env (mode
+0600, owner lab). Each file is replaced atomically. The variables are exactly those
+in .env.example; each is checked against the type in its comment. Only variable
+NAMES are ever printed, never values, and the values are not stored anywhere else.
 
 Without --from-file it prompts for each variable (keys and URLs are read without
 echo). Pressing Enter keeps the value already on the host, or leaves an optional
@@ -19,8 +22,10 @@ Then it recreates the control-plane services whose environment changed and makes
 one zero-cost call per configured provider (a model-list request) from the host.
 
 Options:
+  --local           run on the host itself, as root (sudo deploy/secrets.sh --local <host>)
   --from-file PATH  read NAME=VALUE lines from PATH (e.g. a password-manager export
-                    piped through process substitution: --from-file <(...))
+                    piped through process substitution: --from-file <(...)); `-`
+                    reads them from stdin
   --validate-only   check the values and print the names; contact nothing
   --no-test-calls   skip the provider test calls (e.g. a placeholder key in M0)
   -h, --help        show this help
@@ -29,7 +34,7 @@ Values: one line, no whitespace, quotes, backslashes, '$', '`' or '#'.
 EOF
 }
 
-host="" from_file="" validate_only=0 test_calls=1
+host="" local=0 from_file="" validate_only=0 test_calls=1
 while (($#)); do
 	case $1 in
 	-h | --help)
@@ -44,6 +49,7 @@ while (($#)); do
 		from_file=$2
 		shift
 		;;
+	--local) local=1 ;;
 	--validate-only) validate_only=1 ;;
 	--no-test-calls) test_calls=0 ;;
 	-*)
@@ -65,6 +71,7 @@ done
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 LAB_RUNBOOK="docs/DEPLOYMENT.md §4.2 (secrets.sh)"
 [[ -n $host ]] || lab_usage_error "missing <host>"
+((local)) && lab_local_mode
 export LC_ALL=C
 
 TYPES=(secret usd int url email host port text)
@@ -154,8 +161,9 @@ check_value() {
 }
 
 load_file() {
-	local line n=0 name
-	[[ -r $from_file ]] || lab_fail "cannot read $from_file"
+	local line n=0 name src=$from_file
+	[[ $src != - ]] || src=/dev/stdin
+	[[ -r $src ]] || lab_fail "cannot read $from_file"
 	while IFS= read -r line || [[ -n $line ]]; do
 		n=$((n + 1))
 		[[ -z $line || $line == '#'* ]] && continue
@@ -171,7 +179,7 @@ load_file() {
 		elif [[ -n ${BASH_REMATCH[2]} ]]; then
 			VALUES[$name]=${BASH_REMATCH[2]}
 		fi
-	done <"$from_file"
+	done <"$src"
 }
 
 prompt_all() {

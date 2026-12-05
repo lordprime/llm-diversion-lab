@@ -1,6 +1,9 @@
 ---
-# Password login is turned off only after a key-only login from this workstation
-# has been proven, so a missing key cannot lock the operator out.
+# Password login is turned off only after a key-only login has been proven, so a
+# missing key cannot lock the operator out. From the workstation that proof is a
+# key-only login to the host. On the host itself (bootstrap.sh --local) there is no
+# workstation to try from, so the proof is the host's own record: the sudo user has
+# an authorized key, and sshd has accepted a public-key login for that user.
 - name: Prove key-only SSH login works from this workstation
   ansible.builtin.command:
     argv:
@@ -25,6 +28,7 @@
   failed_when: false
   check_mode: false
   register: base_ssh_key_probe
+  when: not lab_local_install | bool
 
 - name: Stop unless key-only login is proven
   ansible.builtin.assert:
@@ -36,6 +40,56 @@
       until a key works: add this workstation's public key to
       ~{{ ansible_user }}/.ssh/authorized_keys on the host (DEPLOYMENT §0.1), then re-run.
     quiet: true
+  when: not lab_local_install | bool
+
+- name: Find the sudo user's home directory (local install)
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ ansible_user }}"
+  when: lab_local_install | bool
+
+- name: Count the sudo user's authorized keys (local install)
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -Ec
+      # a key line, with or without options in front; comments do not count
+      - '^[[:space:]]*([^#[:space:]].*[[:space:]])?(ssh-|ecdsa-|sk-)[a-z0-9@.-]+[[:space:]]+AAAA'
+      - "{{ getent_passwd[ansible_user][4] }}/.ssh/authorized_keys"
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  register: base_ssh_authorized_keys
+  when: lab_local_install | bool
+
+- name: Look for a public-key login of the sudo user in sshd's journal (local install)
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - --quiet
+      - --no-pager
+      - --output=cat
+      - --identifier=sshd
+      - --identifier=sshd-session
+      - "--grep=^Accepted publickey for {{ ansible_user }} from "
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  register: base_ssh_key_logins
+  when: lab_local_install | bool
+
+- name: Stop unless a key login of the sudo user is proven (local install)
+  ansible.builtin.assert:
+    that:
+      - base_ssh_authorized_keys.stdout | default('0') | int > 0
+      - base_ssh_key_logins.stdout_lines | default([]) | length > 0
+    fail_msg: >-
+      Password login stays on until a key login for {{ ansible_user }} is proven here:
+      ~{{ ansible_user }}/.ssh/authorized_keys must hold a key, and sshd's journal must show
+      an accepted public-key login for {{ ansible_user }}. Add your key, log in with it
+      (ssh -o PreferredAuthentications=publickey {{ ansible_user }}@<this VM>), then re-run.
+    quiet: true
+  when: lab_local_install | bool
 
 - name: Allow only key logins (root by key only, when root provisions)
   ansible.builtin.template:

@@ -11,12 +11,16 @@
     quiet: true
   when: isolation == 'lxc'
 
-- name: Refuse disk formatting until the sysbox profile is built
+# Deferred: cells run on overlay2 on the root filesystem, which needs no data disk
+# (the checks below). A separate data disk is formatted and mounted by hand before
+# the bootstrap (DEPLOYMENT §0.6), never by a script that could pick the wrong disk.
+- name: Refuse disk formatting (not built for the sysbox profile)
   ansible.builtin.assert:
     that:
       - not (format_data_disk | bool)
     fail_msg: >-
-      XFS data-disk formatting (sysbox profile, DEPLOYMENT §4.3) is not built in M0.
+      XFS data-disk formatting (sysbox profile) is not built: it is deferred. To use a
+      second disk, format and mount it by hand before bootstrap.sh (DEPLOYMENT §0.6).
     quiet: true
   when: isolation == 'sysbox'
 

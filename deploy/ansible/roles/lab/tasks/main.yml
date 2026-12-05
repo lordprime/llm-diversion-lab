@@ -1,0 +1,22 @@
+---
+# Detached campaigns: the wrapper and the template unit (DEPLOYMENT §0.6). No
+# instance is enabled here; `labctl campaign start` (M3 Task 7) enables one per
+# campaign. Not built yet from the `lab` role of §4.3: the reaper, backup and nightly
+# self-test timers. The control plane needs no unit of its own: Docker restarts its
+# containers at boot (restart: unless-stopped).
+- name: Install the campaign wrapper
+  ansible.builtin.copy:
+    src: lab-campaign.sh
+    dest: "{{ lab_campaign_wrapper }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the campaign unit (one instance per campaign)
+  ansible.builtin.template:
+    src: lab-campaign@.service.j2
+    dest: /etc/systemd/system/lab-campaign@.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
