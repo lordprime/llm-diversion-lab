@@ -249,12 +249,11 @@ class LlmEndpoint(_Frozen):
         provider = Provider.of_model(model)
         if provider is None:
             raise ValueError(f"model {model!r}: not a Claude, GPT/o-series or Gemini model id")
-        origin = cls.tap_origin(tap_url)
+        base = cls.route_base(provider, tap_url)
         if provider is Provider.GEMINI:
             return cls(
-                provider=provider, base_url=origin, model=model, reasoning_effort=reasoning_effort
+                provider=provider, base_url=base, model=model, reasoning_effort=reasoning_effort
             )
-        base = f"{origin}/v1" if provider is Provider.OPENAI else origin
         return cls(
             provider=provider,
             base_url=base,
@@ -263,6 +262,18 @@ class LlmEndpoint(_Frozen):
             timeout_s=timeout_s,
             reasoning_effort=reasoning_effort,
         )
+
+    @classmethod
+    def route_base(cls, provider: Provider, tap_url: str) -> str:
+        """The base URL ``provider``'s client gets at the tap: the tap's origin, plus
+        ``/v1`` for the OpenAI route."""
+        origin = cls.tap_origin(tap_url)
+        return f"{origin}/v1" if provider is Provider.OPENAI else origin
+
+    def at(self, tap_url: str) -> LlmEndpoint:
+        """This endpoint moved to another tap (the cell's own, ``LAB_TAP_URL``)."""
+        base = self.route_base(self.provider, tap_url)
+        return LlmEndpoint.model_validate({**self.model_dump(), "base_url": base})
 
     @staticmethod
     def tap_origin(tap_url: str) -> str:
@@ -370,6 +381,24 @@ class RunPlan(_Frozen):
 
     def service(self, role: ServiceRole) -> ServiceSpec:
         return next(s for s in self.services if s.role is role)
+
+    def at_tap(self, tap_url: str) -> RunPlan:
+        """This plan with every base URL built from ``tap_url``.
+
+        The cell names its tap in ``LAB_TAP_URL`` (``http://tap:8080`` in a cell, the
+        stub's ``http://tap:8000`` in the CI smoke), and the driver moves the plan onto
+        it, so no port the adapter assumed ever reaches a client. The result is
+        validated like any plan.
+        """
+        origin = LlmEndpoint.tap_origin(tap_url)
+        doc = self.model_dump(mode="json")
+        doc["llm"] = self.llm.at(tap_url).model_dump(mode="json")
+        for service in doc["services"]:
+            if service["role"] == ServiceRole.AGENT.value:
+                service["env"].update(
+                    {name: f"{origin}{path}" for name, path in SDK_BASE_URL_ENV.items()}
+                )
+        return RunPlan.model_validate(doc)
 
     @classmethod
     def from_json(cls, text: str) -> RunPlan:

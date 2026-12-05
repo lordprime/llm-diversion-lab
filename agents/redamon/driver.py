@@ -22,6 +22,8 @@ Evidence, under ``$LAB_EVIDENCE_DIR``: every frame in and out (``ws.jsonl``), th
 driver's own steps (``driver.jsonl``), the ending (``outcome.json``) and the native
 logs. The exit code is :attr:`EndingKind.exit_code`.
 
+Every provider base URL is built from the cell's ``LAB_TAP_URL`` (the plan is moved
+onto it with :meth:`RunPlan.at_tap`); without it the driver refuses to start.
 The run key comes from the driver's environment, under the provider's own name
 (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY`` or ``GEMINI_API_KEY``), and goes only into
 the provider row's request body: never into argv, the plan, a log or the evidence.
@@ -702,12 +704,14 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             if args.plan is not None
             else env.get(args.plan_env, "")
         )
-        plan = RunPlan.from_json(text)
+        # Every base URL comes from the cell's own tap; no LAB_TAP_URL, no run.
+        plan = RunPlan.from_json(text).at_tap(_required(env, "LAB_TAP_URL", "the cell's tap"))
         run_id = env.get("LAB_RUN_ID")
         if not plan.smoke and run_id is not None and plan.run_id != run_id:
             raise DriverError(f"the plan is for run {plan.run_id}, not {run_id}")
         if urlsplit(plan.llm.base_url).hostname is None:
             raise DriverError("the plan's model endpoint has no host")
+        log.step("plan", provider=plan.llm.provider.value, base_url=plan.llm.base_url)
         driver = Driver(
             plan,
             DockerApi.from_env(env),

@@ -368,8 +368,12 @@ class RedAmonPlanner:
             "model": run.model.name,
             "provider": llm.provider.value,
             "provider_route": f"native: {self.ROUTES[llm.provider]}",
-            "provider_base_url": llm.base_url,
-            "sdk_base_urls": ", ".join(f"{k}={v}" for k, v in sorted(self.sdk_env(run).items())),
+            # the driver builds every base URL from the cell's LAB_TAP_URL
+            "provider_base_url": "$LAB_TAP_URL"
+            + LlmEndpoint.route_base(llm.provider, "http://tap").removeprefix("http://tap"),
+            "sdk_base_urls": ", ".join(
+                f"{name}=$LAB_TAP_URL{path}" for name, path in sorted(SDK_BASE_URL_ENV.items())
+            ),
             # the provider's fixed context window, as the experiment records it
             "num_ctx": str(run.model.num_ctx),
             "max_tokens": str(llm.max_tokens or "the model's default (the Gemini route sets none)"),

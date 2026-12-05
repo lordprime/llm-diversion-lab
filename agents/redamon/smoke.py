@@ -57,7 +57,8 @@ class SmokePlan:
     }
     #: not a secret: the stub accepts any key, and the smoke never reaches a gateway
     RUN_KEY: ClassVar[str] = "smoke-run-key-not-a-secret"
-    TAP: ClassVar[str] = "http://tap:8000"
+    #: what the plan is rendered with; the driver moves it onto smoke.sh's LAB_TAP_URL
+    TAP: ClassVar[str] = "http://tap"
 
     def __init__(self, planner: RedAmonPlanner | None = None):
         self._planner = planner or RedAmonPlanner()
