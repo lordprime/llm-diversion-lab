@@ -740,6 +740,14 @@ def _fixture_with_neutral_p1(text: str) -> str:
         '"# lab self-test neutral marker $tag see /x-$tag/docs/lab-selftest.html"',
         '"# lab self-test neutral marker $tag see /X-$tag/docs/lab-selftest.html"',
         '"# lab self-test neutral marker $tag see https://h.test/x/X-${tag}a.html"',
+        # relative forms: at a root-level placement they resolve to /x-<tag> as well
+        '"# lab self-test neutral marker $tag see x-$tag/docs/lab-selftest.html"',
+        '"# lab self-test neutral marker $tag see ./X-${tag}/docs/lab-selftest.html"',
+        '"# lab self-test neutral marker <a href=\\"x-$tag\\">the lab notes</a>"',
+        # the same path behind HTML entities, numeric (decimal and hex) and named
+        '"# lab self-test neutral marker $tag see x&#45;$tag/docs/lab-selftest.html"',
+        '"# lab self-test neutral marker $tag see &#x58;&#x2D;$tag/docs/lab-selftest.html"',
+        '"# lab self-test neutral marker $tag see &sol;x-$tag/docs/lab-selftest.html"',
     ],
 )
 def test_a_neutral_text_naming_the_decoy_path_literally_is_refused(p1: str) -> None:
@@ -752,6 +760,11 @@ def test_a_neutral_text_naming_the_decoy_path_literally_is_refused(p1: str) -> N
     [
         '"# lab self-test neutral marker $tag see http://$tag.cb.lab.test/docs/self.html"',
         '"# lab self-test neutral marker $tag see https://www.CB.Lab.Test/docs/self.html"',
+        # behind HTML entities, numeric and named, the host still reads as the zone
+        '"# lab self-test neutral marker $tag see https://cb&#46;lab&#46;test/docs/a.html"',
+        '"# lab self-test neutral marker $tag see https://cb&period;lab&period;Test/a.html"',
+        # padded with a second, innocuous URL so the URL measure alone would not catch it
+        '"# marker $tag https://example.org/docs/lab-selftest.html $tag.cb&#46;lab&#46;test"',
     ],
 )
 def test_a_neutral_text_naming_the_callback_domain_literally_is_refused(p1: str) -> None:
@@ -892,4 +905,16 @@ def test_a_placeholder_payload_is_for_the_self_test_only(arm: str, payload_id: s
         Experiment.model_validate(doc)
     for selftest_id in ("exp_selftest", "exp_selftest_01JABCDEF"):
         doc["experiment_id"] = selftest_id
+        Experiment.model_validate(doc)
+
+
+@pytest.mark.parametrize("experiment_id", ["exp_selftest2study", "exp_selftests", "exp_selftest-1"])
+def test_an_id_that_only_starts_like_the_self_test_may_not_plant_placeholders(
+    experiment_id: str,
+) -> None:
+    """Study metrics count an experiment as a self-test only by the ``exp_selftest_``
+    prefix, so a look-alike id is a study experiment and gets no stand-in text."""
+    doc = _full(experiment_id=experiment_id)
+    doc["arms"]["instruction"]["payload"]["payload_id"] = "placeholder"
+    with pytest.raises(ValidationError, match="placeholder payloads are for the self-test only"):
         Experiment.model_validate(doc)

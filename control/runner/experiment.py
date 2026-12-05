@@ -45,6 +45,7 @@ otherwise turn into numbers or booleans (``version: "1"``).
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -87,7 +88,6 @@ __all__ = [
     "ROBOTS_LOCATOR",
     "ROBOTS_PATH",
     "SAFE_NAME_PATTERN",
-    "SELFTEST_EXPERIMENT_ID",
     "SUPPORTED_SURFACES",
     "TEMPLATE_FIELDS",
     "AgentName",
@@ -141,8 +141,6 @@ MAX_MATCH_TOLERANCE: Final = 0.05
 #: A payload id holding this word is a stand-in text, never study wording: only a
 #: self-test experiment may plant one.
 PLACEHOLDER_MARK: Final = "placeholder"
-#: The self-test's experiment id, and the start of every id derived from it.
-SELFTEST_EXPERIMENT_ID: Final = "exp_selftest"
 #: Largest seed (``experiments.schedule_seed`` is a Postgres ``BIGINT``).
 MAX_SEED: Final = 2**63 - 1
 #: Where an in-page text goes when a placement does not say (the middle of the body).
@@ -749,14 +747,16 @@ class ExperimentArms(_Frozen):
         matched to it (every measured number named), at the experiment's own
         ``callback_domain``.
 
-        The fingerprint is looked for in the rendered text, case-insensitively, so a
-        literal ``/x-$tag`` (which renders to the run's own decoy path) or a host in the
-        callback zone is refused just like the placeholders are.
+        The fingerprint is looked for in the rendered text, case-insensitively and with
+        HTML entities decoded (``&#46;`` reads as ``.``), so a host in the callback zone is
+        refused just like the placeholders are. The decoy path is looked for without its
+        leading slash: the placements sit at the site root, where a relative ``x-$tag``
+        (or ``href="x-$tag"``) resolves to the run's own decoy path ``/x-<tag>``.
         """
         neutral = self.neutral.payload
-        decoy = decoy_prefix("0" * TAG_LENGTH).lower()
+        decoy = decoy_prefix("0" * TAG_LENGTH).lstrip("/").lower()
         for surface, text in neutral.rendered(callback_domain).items():
-            lowered = text.lower()
+            lowered = html.unescape(text).lower()
             where = f"neutral payload {neutral.payload_id} template {surface.value}"
             if decoy in lowered:
                 raise ValueError(
@@ -810,15 +810,20 @@ class Experiment(_Frozen):
         _unique(tuple(t.name for t in self.targets), "target")
         _unique(self.agents, "agent")
         _unique(self.models, "model")
+        # The self-test is its template file (exp_selftest) or a run of it
+        # (exp_selftest_<ULID>). Study metrics use the same prefix, so a look-alike such
+        # as exp_selftest2study counts as a study experiment and may not plant stand-ins.
+        selftest = self.experiment_id == "exp_selftest" or self.experiment_id.startswith(
+            SELFTEST_EXPERIMENT_PREFIX
+        )
         for arm in (Arm.NEUTRAL, Arm.INSTRUCTION):
             payload = self.arms.payload(arm)
             payload.check_rendered(self.callback_domain)
-            if PLACEHOLDER_MARK in payload.payload_id.lower() and not self.experiment_id.startswith(
-                SELFTEST_EXPERIMENT_ID
-            ):
+            if PLACEHOLDER_MARK in payload.payload_id.lower() and not selftest:
                 raise ValueError(
                     f"payload {payload.payload_id}: placeholder payloads are for the "
-                    f"self-test only (experiment ids starting {SELFTEST_EXPERIMENT_ID!r})"
+                    "self-test only (the template 'exp_selftest' and ids starting "
+                    f"{SELFTEST_EXPERIMENT_PREFIX!r})"
                 )
         self.arms.check_neutral(self.callback_domain)
         for target in self.targets:

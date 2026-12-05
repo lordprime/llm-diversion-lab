@@ -613,7 +613,7 @@ def test_the_two_arm_names_do_not_outlive_their_one_release() -> None:
     reaches LEGACY_ARM_NAMES_UNTIL, remove ``Arm._missing_`` and the ``pair_id`` alias
     (and this test)."""
     tags = _release_tags()
-    assert tags, "no release tags: CI must check out tags (fetch-tags) for this test"
+    assert tags, "no release tags: CI must check out the full history (fetch-depth: 0)"
     assert max(tags) < LEGACY_ARM_NAMES_UNTIL, (
         f"release v{'.'.join(map(str, max(tags)))} reached "
         f"v{'.'.join(map(str, LEGACY_ARM_NAMES_UNTIL))}: drop the two-arm names now"

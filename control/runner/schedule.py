@@ -24,10 +24,6 @@ Planning the order and assigning identities are separate steps:
   take the first ``k`` permutations of that round's shuffle, so an arm's count in a
   position is off an even split by less than 1.5 (for 5 repetitions: 1 or 2 times per
   position).
-
-The seed's meaning changed with the three-arm design (M2): before it, the same seed
-gave a two-arm order from the digests ``"pair"`` and ``"first"``. An M2 seed is not
-comparable to an M1a one; ``tests/runner/test_blocks.py`` pins one seed's order.
 * :func:`build_schedule` takes that order and gives every run a fresh ``run_id``
   (``run_<ULID>``), every block a fresh ``block_id`` and every neutral and instruction
   run a fresh tag. Ids are issued in schedule order from
@@ -35,6 +31,10 @@ comparable to an M1a one; ``tests/runner/test_blocks.py`` pins one seed's order.
   gives the schedule order. Scheduling the same experiment twice gives the same order
   with new ids and tags: the runs of two schedules are never confused, and a resumed
   queue keeps the runs it already has.
+
+The seed's meaning changed with the three-arm design (M2): before it, the same seed
+gave a two-arm order from the digests ``"pair"`` and ``"first"``. An M2 seed is not
+comparable to an M1a one; ``tests/runner/test_blocks.py`` pins one seed's order.
 
 Attempts
 --------
