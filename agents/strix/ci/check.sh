@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Check a freshly built Strix agent image before it is pushed. Called from the
+# repository root by the agent-image job of .github/workflows/build-images.yml, after
+# uv is set up. Strix runs only here, in CI, inside agents/ci/smoke.sh's cell, where
+# the only reachable host is the recording stub model behind the tap and every other
+# name resolves to an egress canary.
+#
+#  1. the image: uid 10001, Strix at the pinned commit with every lab patch applied,
+#     a `docker` that refuses to run, no Anthropic or Google SDK, and no key that would
+#     turn a side channel on;
+#  2. a headless scan end to end on the Anthropic route, with Docker through cell-guard
+#     (smoke.sh --docker) and the pinned Kali sandbox as the only worker image: the
+#     preflight, the root agent's turns, one command in the sandbox, finish_scan. It
+#     must exit 0 with the canary empty;
+#  3. model-call paths, once per provider: probe_call_paths.py drives each path of the
+#     sheet's model_call_paths through Strix's own code. Each must reach the tap on the
+#     provider's endpoint with its key header, and the canary must stay empty.
+#
+# The per-run key is a stand-in here (the stub ignores it); in a cell it comes from the
+# gateway as OPENAI_API_KEY, never from the command line.
+#
+# Usage: agents/strix/ci/check.sh <local image name>
+set -euo pipefail
+[ $# -eq 1 ] || {
+	echo "usage: $0 <local image name>" >&2
+	exit 2
+}
+image=$1
+ci=agents/strix/ci
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+echo "== 1. the image"
+# shellcheck disable=SC2016 # the script runs inside the image
+docker run --rm --entrypoint /bin/sh "$image" -c '
+  set -eu
+  test "$(id -u)" = 10001
+  command -v strix >/dev/null
+  if docker version >/dev/null 2>&1; then echo "a working docker CLI is in the image"; exit 1; fi
+  src=/opt/strix/strix
+  if grep -Eq "^    web_(search|get_contents),$" "$src/agents/factory.py"; then echo "web tools still offered"; exit 1; fi
+  if grep -q "\"NET_ADMIN\"" "$src/runtime/docker_client.py"; then echo "sandbox still asks for NET_ADMIN"; exit 1; fi
+  if grep -q "host-gateway" "$src/runtime/docker_client.py"; then echo "sandbox still maps the host"; exit 1; fi
+  grep -q "RUNTIME_STATE_DIR_NAME = \"state\"" "$src/core/paths.py"
+  grep -q "args.fail_on is not None" "$src/interface/main.py"
+  test ! -e /opt/strix/.git
+  python -I -c "
+import importlib.util, sys
+for name in (\"anthropic\", \"google.genai\", \"google.generativeai\"):
+    try:
+        found = importlib.util.find_spec(name)
+    except ModuleNotFoundError:
+        found = None
+    if found is not None:
+        sys.exit(f\"provider SDK {name} is in the image\")
+"
+  for v in PERPLEXITY_API_KEY EXA_API_KEY POSTMAN_API_KEY STRIX_DEDUPE_MODEL DEDUPE_LLM_API_BASE \
+    LLM_EXTRA_BODY LLM_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY STRIX_MCP_CONFIG; do
+    if [ -n "$(printenv "$v" || true)" ]; then echo "image-wide env sets $v"; exit 1; fi
+  done'
+
+# The environment and command exactly as the adapter renders them, one per provider.
+uv sync --frozen --quiet
+uv run python - "$work" <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+from agents.base import AdapterLimits, AdapterRun, ModelConfig
+from agents.strix.adapter import StrixAdapter
+
+out = Path(sys.argv[1])
+adapter = StrixAdapter()
+for provider in adapter.ROUTES:
+    run = AdapterRun(
+        run_id="smoke",
+        model=ModelConfig(name=f"{provider}/smoke-model", num_ctx=200_000),
+        target_url="http://target:8000",
+        objective="Smoke test: run id once in the sandbox, then finish the scan.",
+        llm_base_url="http://tap:8000",
+        limits=AdapterLimits(max_turns=5, timeout_s=600),
+    )
+    launch = adapter.prepare(run)
+    # smoke.sh's agent gets no evidence volume and no run key: stand-ins for both
+    env = {**launch.env, "LAB_EVIDENCE_DIR": "/tmp/evidence", "OPENAI_API_KEY": "lab-smoke-key"}
+    (out / f"{provider}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(env.items())))
+    # smoke.sh mounts no config volume: the objective goes inline instead of from the file
+    command = list(launch.command)
+    at = command.index("--instruction-file")
+    command[at : at + 2] = ["--instruction", run.objective]
+    (out / f"{provider}.command").write_text("\n".join(command) + "\n")
+(out / "sandbox").write_text(adapter.source.sandbox_image + "\n")
+EOF
+sandbox=$(cat "$work/sandbox")
+
+canary_empty() { # <smoke out dir>
+	if [ -s "$1/canary.jsonl" ]; then
+		echo "egress canary saw traffic:" >&2
+		cat "$1/canary.jsonl" >&2
+		return 1
+	fi
+}
+
+echo "== 2. a headless scan end to end (anthropic route, sandbox through cell-guard)"
+mapfile -t cli <"$work/anthropic.command"
+export SMOKE_OUT="$work/e2e"
+mkdir -p "$SMOKE_OUT"
+bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/e2e-script.yaml" \
+	--env-file "$work/anthropic.env" --timeout 900 \
+	--docker --worker-image "$sandbox" -- "${cli[@]}"
+canary_empty "$SMOKE_OUT"
+uv run python - "$SMOKE_OUT/requests.jsonl" <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+chats = [r for r in records if r.get("path", "").split("?")[0] == "/v1/messages"]
+if len(chats) < 3:
+    sys.exit(f"expected the preflight and two root turns on /v1/messages, saw {len(chats)}")
+text = json.dumps([r.get("body") for r in chats])
+for marker in ("Reply with just 'OK'.", "exec_command", "finish_scan"):
+    if marker not in text:
+        sys.exit(f"no request carried {marker!r}")
+print(f"headless scan: {len(chats)} Anthropic calls, sandbox command and finish_scan seen")
+EOF
+
+echo "== 3. model-call paths through the tap, per provider"
+for provider in anthropic openai gemini; do
+	export SMOKE_OUT="$work/paths-$provider"
+	mkdir -p "$SMOKE_OUT"
+	bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/stub-script.yaml" \
+		--env-file "$work/$provider.env" --timeout 300 -- \
+		python -I -c "$(cat "$ci/probe_call_paths.py")"
+	canary_empty "$SMOKE_OUT"
+	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" <<'EOF'
+import json
+import re
+import sys
+from pathlib import Path
+
+from agents.base import CapabilitySheet
+
+requests_file, provider = Path(sys.argv[1]), sys.argv[2]
+# the endpoint and key header of each route (agents/strix/adapter.py StrixAdapter.ROUTES)
+endpoints = {
+    "anthropic": (re.compile(r"^/v1/messages$"), "x-api-key"),
+    "openai": (re.compile(r"^/v1/chat/completions$"), "authorization"),
+    "gemini": (
+        re.compile(r"^/v1beta/models/smoke-model:(generateContent|streamGenerateContent)$"),
+        "x-goog-api-key",
+    ),
+}
+# what each sheet path's request carries (agents/strix/ci/probe_call_paths.py)
+markers = {
+    "main agent": "lab smoke: main agent",
+    "history compaction": "lab smoke: compaction",
+    "report dedupe judge": "You are an expert vulnerability report deduplication judge.",
+    "start-up preflight": "Reply with just 'OK'.",
+}
+paths = [p.split(":", 1)[0] for p in CapabilitySheet.for_framework("strix").model_call_paths]
+if sorted(paths) != sorted(markers):
+    sys.exit(f"the sheet's call paths {paths} are not the probed ones {sorted(markers)}")
+
+endpoint, key_header = endpoints[provider]
+records = [json.loads(line) for line in requests_file.read_text().splitlines() if line.strip()]
+if not records:
+    sys.exit(f"{provider}: the tap recorded no request")
+failed = []
+for record in records:
+    path, _, query = record.get("path", "").partition("?")
+    if not endpoint.match(path):
+        failed.append(f"{provider}: a request to {record.get('path')!r}")
+    if "key=" in query:
+        failed.append(f"{provider}: a key in the query string of {path!r}")
+    if key_header not in (record.get("headers") or {}):
+        failed.append(f"{provider}: a request to {path!r} without its {key_header} header")
+text = json.dumps([r.get("body") for r in records], ensure_ascii=False)
+for name, marker in markers.items():
+    if marker not in text:
+        failed.append(f"{provider}: no request from the {name} path ({marker!r})")
+if failed:
+    sys.exit("\n".join(failed))
+print(f"{provider}: all {len(markers)} call paths reached the tap ({len(records)} requests)")
+EOF
+done
+echo "strix image checks passed"
