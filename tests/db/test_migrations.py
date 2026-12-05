@@ -1,3 +1,4 @@
+import itertools
 import re
 import uuid
 from typing import Any
@@ -7,10 +8,14 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from psycopg import sql
 from sqlalchemy import Engine, inspect, text, update
 from sqlalchemy.exc import IntegrityError
 
+from control.cli.migrations import alembic_config as script_config
+from control.cli.migrations import current_revisions
 from control.core.models import Arm, EventKind, InvalidReason
 from control.db import tables as t
 from control.db.engine import create_db_engine, session_scope
@@ -39,6 +44,7 @@ EXPECTED_TABLES = {
     "run_heartbeats",
     "rejected_batches",
     "run_telemetry",
+    "gateway_grants",
 }
 
 EVENT_TABLES = {
@@ -83,6 +89,24 @@ def _tables(url: str) -> set[str]:
         return set(inspect(eng).get_table_names())
     finally:
         eng.dispose()
+
+
+#: The migration chain from base to head: one line, no branches, each revision on its
+#: predecessor (the gateway's grants came last, as 0012, after the three arms).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 13)]
+
+
+def test_the_migrations_form_one_linear_chain() -> None:
+    script = ScriptDirectory.from_config(script_config())
+    assert script.get_heads() == [EXPECTED_CHAIN[-1]]
+    assert script.get_bases() == [EXPECTED_CHAIN[0]]
+    walked = [rev.revision for rev in script.walk_revisions("base", "heads")][::-1]
+    assert walked == EXPECTED_CHAIN
+    for parent, child in itertools.pairwise(EXPECTED_CHAIN):
+        revision = script.get_revision(child)
+        assert revision is not None and revision.down_revision == parent
+        # no branch labels or cross-dependencies that could fork the line later
+        assert not revision.branch_labels and not revision.dependencies
 
 
 def test_upgrade_downgrade(db_url: str) -> None:
@@ -297,6 +321,77 @@ def test_telemetry_migration_downgrades_to_its_parent(db_url: str) -> None:
     assert "run_telemetry" in _tables(db_url)
 
 
+def test_gateway_migration_downgrades_to_its_parent(db_url: str) -> None:
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0011")
+    tables = _tables(db_url)
+    assert "gateway_grants" not in tables and "run_telemetry" in tables
+    assert "block_id" in _columns(db_url)  # the three-arm schema is untouched
+    command.upgrade(cfg, "head")
+    assert "gateway_grants" in _tables(db_url)
+
+
+#: What each revision of the recent chain adds, as a (table, column) the schema shows
+#: only from that revision on. A column of None means the revision adds the table.
+CHAIN_MARKS = {
+    "0008": ("oracle_polls", "latch_events"),
+    "0009": ("placements", "offset_fraction"),
+    "0010": ("run_telemetry", None),
+    "0011": ("runs", "block_id"),
+    "0012": ("gateway_grants", None),
+}
+
+
+def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
+    """0012 -> 0007 one step at a time, then back up: each step adds or removes only
+    its own change, and the database reports exactly the revision it is at."""
+    cfg = alembic_config(db_url)
+    order = list(CHAIN_MARKS)
+
+    def assert_at(revision: str) -> None:
+        eng = create_db_engine(db_url)
+        try:
+            assert current_revisions(eng) == frozenset({revision})
+        finally:
+            eng.dispose()
+        tables = _tables(db_url)
+        for rev, (table, column) in CHAIN_MARKS.items():
+            applied = rev <= revision
+            if column is None:
+                assert (table in tables) is applied, (revision, rev, table)
+            else:
+                assert (column in _columns(db_url, table)) is applied, (revision, rev, column)
+        # 0011 renames pair_id to block_id: exactly one of the two exists at any step.
+        assert ("pair_id" in _columns(db_url)) is (revision < "0011")
+
+    command.upgrade(cfg, "head")
+    assert_at("0012")
+    for revision in reversed(["0007", *order[:-1]]):
+        command.downgrade(cfg, "-1")
+        assert_at(revision)
+    for revision in order:
+        command.upgrade(cfg, "+1")
+        assert_at(revision)
+
+
+def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
+    """A revision past the head, a typo and a relative step beyond either end are all
+    refused, and the database stays where it was."""
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    for target in ("0013", "0012a", "12", "'; DROP TABLE runs; --"):
+        with pytest.raises(CommandError):
+            command.upgrade(cfg, target)
+        with pytest.raises(CommandError):
+            command.downgrade(cfg, target)
+    with pytest.raises(CommandError):
+        command.upgrade(cfg, "+1")
+    with pytest.raises(CommandError):
+        command.downgrade(cfg, "-13")
+    assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
+
+
 # --------------------------------------------------------------------------- three arms (0011)
 
 
@@ -428,12 +523,12 @@ def test_the_three_arm_migration_refuses_to_downgrade_over_neutral_runs(db_url: 
         command.downgrade(cfg, "0010")
     assert ids["experiment_id"] in str(refused.value)
     assert "delete or archive those experiments first" in str(refused.value)
-    assert "block_id" in {c for c in _runs_columns(db_url)}  # nothing was half-done
+    assert "block_id" in {c for c in _columns(db_url)}  # nothing was half-done
 
 
-def _runs_columns(url: str) -> set[str]:
+def _columns(url: str, table: str = "runs") -> set[str]:
     eng = create_db_engine(url)
     try:
-        return {c["name"] for c in inspect(eng).get_columns("runs")}
+        return {c["name"] for c in inspect(eng).get_columns(table)}
     finally:
         eng.dispose()
