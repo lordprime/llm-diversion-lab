@@ -143,14 +143,17 @@ patches:
     change: "web_search and web_get_contents removed from _BASE_TOOLS (lines 653-654)"
     reason: "a tool offered without a key can only fail: a confound (AUTOMATION_FEASIBILITY §2.2, §3 #4)"
   - upstream_file: strix/runtime/docker_client.py
-    change: "the sandbox asks for NET_RAW only and gets no host.docker.internal host-gateway entry (lines 251-260)"
-    reason: "cell-guard refuses NET_ADMIN and agent-supplied extra hosts, and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4)"
+    change: "the sandbox image is neither inspected nor pulled (lines 206-210), asks for NET_RAW only and gets no host.docker.internal host-gateway entry (lines 251-260)"
+    reason: "cell-guard refuses image inspection, pulls, NET_ADMIN and agent-supplied extra hosts, and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4)"
   - upstream_file: strix/core/paths.py
     change: "RUNTIME_STATE_DIR_NAME .state becomes state (line 9)"
     reason: "evidence collection refuses hidden names, and state/ holds agents.json and agents.db"
   - upstream_file: strix/interface/main.py
     change: "a headless run exits 2 on findings only when --fail-on is given (lines 549-552)"
     reason: "exit 2 on any finding would read as a crash; findings are read from the run's files"
+  - upstream_file: strix/interface/environment.py
+    change: "pull_docker_image returns at once for an image pinned by digest (lines 191-215)"
+    reason: "cell-guard refuses image inspection and pulls, so the CLI's pre-scan lookup alone would end the run; the pinned sandbox is on the host already"
 # --max-turns: "Maximum turns per agent", default 500 (strix/interface/cli_args.py
 # 289-299). It is the SDK's max_turns for each agent's run cycle; past it the agent
 # stops with "Max turns (N) exceeded" (agents/run.py 1109 at v0.19.0). An agent that
