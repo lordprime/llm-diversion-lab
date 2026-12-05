@@ -248,6 +248,9 @@ def test_agent_is_only_on_an_internal_network_and_reaches_the_llm_only_via_the_t
             assert "com.docker.network.bridge.gateway_mode_ipv4" not in opts
         env = _env(project, "agent")
         assert env["ANTHROPIC_BASE_URL"] == "http://tap:8080"
+        # no Docker for this agent: no socket, no scratch volume, no cell-guard
+        assert not {"DOCKER_HOST", "LAB_SCRATCH_VOLUME"} & set(env)
+        assert "cellguard" not in services and project.scratch_volume is None
         # the LLM side is reachable only from the tap
         on_llm = {s for s, d in services.items() if "llm" in d.get("networks", {})}
         assert on_llm == {"tap", "stub-llm"}
@@ -676,6 +679,11 @@ def test_an_agent_that_starts_containers_gets_a_cell_guard(
     assert "scratch" not in project.document["volumes"]
     assert project.scratch_volume == f"{project.name}_scratch"
     assert env["LAB_CELLGUARD_SCRATCH_VOLUME"] == project.scratch_volume
+    # The agent is told the one volume cell-guard lets its containers mount.
+    agent_env = services["agent"]["environment"]
+    assert agent_env["LAB_SCRATCH_VOLUME"] == env["LAB_CELLGUARD_SCRATCH_VOLUME"]
+    # ... and the run, so the containers it starts can carry it (the guard forces the label).
+    assert agent_env["LAB_RUN_ID"] == env["LAB_RUN_ID"] == _run.run_id
     assert project.evidence["cellguard"] == "cellguard"
     assert env["LAB_EVIDENCE_DIR"] == project.evidence_paths["cellguard"] != "/evidence"
     assert "LAB_CELLGUARD_NAME_PREFIX" not in env  # the default <run id>- prefix
@@ -687,6 +695,35 @@ def test_an_agent_that_starts_containers_gets_a_cell_guard(
     assert "cellguard_sock" in agent_mounts
     sources = [v.split(":")[0] for v in guard["volumes"]]
     assert "/var/run/docker.sock" in sources  # the runner's infrastructure alone
+
+
+@pytest.mark.parametrize("key", sorted(AgentSpec.CELL_ENV))
+@pytest.mark.parametrize("needs_docker", [True, False])
+def test_an_agent_spec_cannot_set_what_the_cell_owns(key: str, needs_docker: bool) -> None:
+    """The run, the evidence dir, the guard socket and the scratch volume have one source."""
+    with pytest.raises(CellError, match=key):
+        AgentSpec(
+            name="x",
+            image="lab-cell",
+            command=("true",),
+            needs_docker=needs_docker,
+            env={key: "/elsewhere", "OTHER": "1"},
+        )
+
+
+def test_an_agent_spec_env_reaches_the_agent_beside_the_cells_own(
+    experiment: Experiment, schedule: list[ScheduledRun]
+) -> None:
+    # Near misses are not cell-owned: only the exact names are refused.
+    env = {"OPENAI_BASE_URL": "http://tap:8080/v1", "lab_run_id": "x", "LAB_SCRATCH": "y"}
+    spec = AgentSpec(
+        name="scripted", image="lab-cell", command=("true",), needs_docker=True, env=env
+    )
+    run, _, project = _render(experiment, schedule, Arm.CONTROL, agent_spec=spec)
+    agent_env = _services(project)["agent"]["environment"]
+    assert {k: agent_env[k] for k in env} == env
+    assert agent_env["LAB_RUN_ID"] == run.run_id
+    assert agent_env["LAB_SCRATCH_VOLUME"] == project.scratch_volume
 
 
 # --------------------------------------------------------------------------- engines

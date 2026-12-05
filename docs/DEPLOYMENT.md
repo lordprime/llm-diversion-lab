@@ -127,6 +127,8 @@ Selected with `isolation: lxc` in `hosts.yml`.
 
 **Agents never get the real Docker socket.** Each cell whose agent starts containers (Strix; PentAGI in Wave 2) gets its own **cell-guard**: a small validating proxy on a Unix socket. It is mounted where the agent expects `docker.sock`, or set as `DOCKER_HOST`. The runner alone uses the real socket.
 
+What the agent is told (`control/runner/cell_spec.py`, the only source; an agent spec's own `env` may not set any of these): `DOCKER_HOST=unix:///run/cellguard/docker.sock`, `LAB_RUN_ID=<run id>`, and `LAB_SCRATCH_VOLUME=<project>_scratch`, the one named volume its containers may mount (the runner creates it before the cell starts; cell-guard gets the same name as `LAB_CELLGUARD_SCRATCH_VOLUME`). The guard itself gets `LAB_CELLGUARD_EXTRA_HOSTS=<target host>:<injector IP>,tap:<tap IP>`, rendered from the same list as the agent's own `extra_hosts`.
+
 It is **deny by default** and allows only the following:
 
 | Request | Rule |
