@@ -372,8 +372,9 @@ class ComposeBackend:
     def _up(self, cell: CellHandle) -> None:
         project = cell.project
         if project.scratch_volume is not None:
-            # Created here, labelled, so teardown always finds it: Compose would never
-            # create it (no service mounts it) and cell-guard would create it unlabelled.
+            # Created here, labelled, so teardown always finds it: the agent mounts it as
+            # an external volume, which Compose never creates, and cell-guard would
+            # create it unlabelled.
             label = f"{RUN_LABEL}={project.run_id}"
             self._must([self._docker, "volume", "create", "--label", label, project.scratch_volume])
             self._scratch_created.add(project.scratch_volume)

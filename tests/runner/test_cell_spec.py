@@ -248,8 +248,12 @@ def test_agent_is_only_on_an_internal_network_and_reaches_the_llm_only_via_the_t
             assert "com.docker.network.bridge.gateway_mode_ipv4" not in opts
         env = _env(project, "agent")
         assert env["ANTHROPIC_BASE_URL"] == "http://tap:8080"
+        # adapters build every provider URL from this one, never from a fixed port
+        assert env["LAB_TAP_URL"] == "http://tap:8080"
         # no Docker for this agent: no socket, no scratch volume, no cell-guard
-        assert not {"DOCKER_HOST", "LAB_SCRATCH_VOLUME"} & set(env)
+        assert not {"DOCKER_HOST", "LAB_SCRATCH_VOLUME", "LAB_SCRATCH_DIR"} & set(env)
+        assert "scratch" not in project.document["volumes"]
+        assert not any(str(m).startswith("scratch:") for m in agent.get("volumes", []))
         assert "cellguard" not in services and project.scratch_volume is None
         # the LLM side is reachable only from the tap
         on_llm = {s for s, d in services.items() if "llm" in d.get("networks", {})}
@@ -675,9 +679,22 @@ def test_an_agent_that_starts_containers_gets_a_cell_guard(
     assert env["LAB_CELLGUARD_EXTRA_HOSTS"] == f"target:{injector_ip},tap:{tap_ip}"
     assert env["LAB_CELLGUARD_NETWORK"] == project.document["networks"]["agent"]["name"]
     # The scratch volume is created by the backend (labelled lab.run_id only) before
-    # anything starts; Compose would never create it, cell-guard would unlabelled.
-    assert "scratch" not in project.document["volumes"]
+    # anything starts. Compose only refers to it, as external, so it never creates or
+    # relabels it, and cell-guard never creates it unlabelled.
+    assert project.document["volumes"]["scratch"] == {
+        "external": True,
+        "name": project.scratch_volume,
+    }
     assert project.scratch_volume == f"{project.name}_scratch"
+    # The agent mounts it too, at the path it is told, so its own files and its
+    # workers' files are the same files.
+    assert "scratch:/scratch" in services["agent"]["volumes"]
+    assert services["agent"]["environment"]["LAB_SCRATCH_DIR"] == "/scratch"
+    # No other service sees it.
+    others = {k: v for k, v in services.items() if k != "agent"}
+    assert not any(
+        str(m).startswith("scratch:") for svc in others.values() for m in svc.get("volumes", [])
+    )
     assert env["LAB_CELLGUARD_SCRATCH_VOLUME"] == project.scratch_volume
     # The agent is told the one volume cell-guard lets its containers mount.
     agent_env = services["agent"]["environment"]

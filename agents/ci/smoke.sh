@@ -60,7 +60,7 @@ readonly KIT_IMAGE=${SMOKE_KIT_IMAGE:-lab-smoke-kit:ci}
 readonly HOLDER_IMAGE=${SMOKE_HOLDER_IMAGE:-docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec}
 readonly DOCKER_SOCKET=${SMOKE_DOCKER_SOCKET:-/var/run/docker.sock}
 readonly START_TIMEOUT=${SMOKE_START_TIMEOUT:-30} # seconds each helper has to come up
-readonly GUARD_DIR=/run/cellguard
+readonly GUARD_DIR=/run/cellguard SCRATCH_DIR=/scratch
 readonly NAME_RE='^_?[a-z0-9][a-z0-9-]{0,40}$'
 readonly PINNED_RE='^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$'
 readonly LOCAL_RE='^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$'
@@ -276,6 +276,9 @@ agent_args=(
 )
 for cap in "${caps[@]}"; do agent_args+=(--cap-add "$cap"); done
 [[ -z "$env_file" ]] || agent_args+=(--env-file "$env_file")
+# where the model API is; adapters read this rather than hard-coding a port, since a
+# real cell's tap listens elsewhere (an -e flag wins over the env file)
+agent_args+=(-e "LAB_TAP_URL=http://tap:8000")
 
 if ((use_docker)); then
 	alphabet=0123456789ABCDEFGHJKMNPQRSTVWXYZ
@@ -305,9 +308,11 @@ if ((use_docker)); then
 		"$KIT_IMAGE" python -m cell.cellguard.proxy >/dev/null
 	wait_for "cell-guard" docker exec "$guard" test -S "$GUARD_DIR/docker.sock"
 	# the agent learns its run id (cell-guard's ownership label and name prefix) and the one
-	# named volume its workers may mount, to share files with them
+	# named volume its workers may mount; it mounts that volume itself at $SCRATCH_DIR, so
+	# files it writes there are the same files its workers see
 	agent_args+=(-v "$guard_volume:$GUARD_DIR" -e "DOCKER_HOST=unix://$GUARD_DIR/docker.sock"
-		-e "LAB_RUN_ID=$run_id" -e "LAB_SCRATCH_VOLUME=$scratch_volume")
+		-e "LAB_RUN_ID=$run_id" -e "LAB_SCRATCH_VOLUME=$scratch_volume"
+		-v "$scratch_volume:$SCRATCH_DIR" -e "LAB_SCRATCH_DIR=$SCRATCH_DIR")
 fi
 
 docker run -d --name "$holder" --network "$net" --hostname agent \
@@ -331,7 +336,7 @@ while read -r kind source destination; do
 	[[ -n "$kind" ]] || continue
 	case "$destination" in
 	/etc/hosts | /etc/resolv.conf) [[ "$kind" == bind && "$source" == "$work/"* ]] ;;
-	"$GUARD_DIR") ((use_docker)) && [[ "$kind" == volume ]] ;;
+	"$GUARD_DIR" | "$SCRATCH_DIR") ((use_docker)) && [[ "$kind" == volume ]] ;;
 	*) false ;;
 	esac || fail_setup "the agent container has an unexpected mount: $kind $source -> $destination"
 	[[ "$source" != "$DOCKER_SOCKET" && "$source" != *docker.sock ]] ||

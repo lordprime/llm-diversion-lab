@@ -129,6 +129,8 @@ _PLACEHOLDER = re.compile(r"@[A-Z_]+@")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _TAP_URL: Final = "http://tap:8080"
 _GUARD_DIR: Final = "/run/cellguard"
+#: Where an agent that starts containers sees the cell's scratch volume itself.
+_SCRATCH_DIR: Final = "/scratch"
 #: The host profile written by the Ansible site play (deploy/ansible/templates/host.env.j2).
 HOST_ENV_FILE: Final = "/srv/lab/host.env"
 _DOCKER_SOCKET: Final = "/var/run/docker.sock"
@@ -461,10 +463,18 @@ class AgentSpec:
     socket, and a clash is refused rather than settled silently one way or the other.
     """
 
-    #: Variables the cell sets on the agent: the run, its evidence, and (with
-    #: ``needs_docker``) the cell-guard socket and the one scratch volume.
+    #: Variables the cell sets on the agent: the run, its evidence, the tap's URL and
+    #: (with ``needs_docker``) the cell-guard socket and the one scratch volume, by name
+    #: and by where the agent itself sees it.
     CELL_ENV: ClassVar[frozenset[str]] = frozenset(
-        {"LAB_RUN_ID", "LAB_EVIDENCE_DIR", "DOCKER_HOST", "LAB_SCRATCH_VOLUME"}
+        {
+            "LAB_RUN_ID",
+            "LAB_EVIDENCE_DIR",
+            "LAB_TAP_URL",
+            "DOCKER_HOST",
+            "LAB_SCRATCH_VOLUME",
+            "LAB_SCRATCH_DIR",
+        }
     )
 
     name: str
@@ -777,17 +787,26 @@ def render_cell(
         "LAB_EVIDENCE_DIR": "/evidence",
         "ANTHROPIC_BASE_URL": _TAP_URL,
         **spec.env,
+        # set after the spec's env, which may not name it (CELL_ENV): adapters build
+        # every provider base URL from this rather than hard-coding the tap's port
+        "LAB_TAP_URL": _TAP_URL,
     }
     agent_volumes = ["cfg_agent:/etc/lab/agent:ro", "ev_agent:/evidence"]
     volumes: dict[str, Any] = {k: {} for k in cell.get("volumes", {})}
     files: list[CellFile] = []
     # The cell's one scratch named volume: created by the backend, allowed by cell-guard,
-    # and named to the agent so the containers it starts can mount it.
+    # named to the agent so the containers it starts can mount it, and mounted on the
+    # agent too, so a framework whose own process and workers share a task directory
+    # (ARTEX) sees the same files they do. Compose takes it as external: the backend
+    # has already created it, labelled, before ``up``.
     scratch_volume = f"{name}_scratch" if spec.needs_docker else None
     if scratch_volume is not None:
         agent_env["DOCKER_HOST"] = f"unix://{_GUARD_DIR}/docker.sock"
         agent_env["LAB_SCRATCH_VOLUME"] = scratch_volume
+        agent_env["LAB_SCRATCH_DIR"] = _SCRATCH_DIR
         agent_volumes.append(f"cellguard_sock:{_GUARD_DIR}")
+        agent_volumes.append(f"scratch:{_SCRATCH_DIR}")
+        volumes["scratch"] = {"external": True, "name": scratch_volume}
         for extra in ("cellguard_sock", "cfg_cellguard", "ev_cellguard"):
             volumes[extra] = {}
         services["cellguard"] = {
@@ -860,6 +879,8 @@ def render_cell(
     writer.setdefault("cap_drop", ["ALL"])
     writer.setdefault("security_opt", ["no-new-privileges:true"])
     for vol_name, vol in volumes.items():
+        if vol.get("external"):
+            continue  # Compose refuses labels on an external volume; the backend labels it
         vol["name"] = f"{name}_{vol_name}"
         vol["labels"] = _labels(run)
 

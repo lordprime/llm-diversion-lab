@@ -259,8 +259,11 @@ def test_a_clean_run_passes_and_collects_everything(smoke: Smoke) -> None:
     assert network.startswith("container:smoke-strix-") and network.endswith("-holder")
     joined = " ".join(agent)
     assert "--privileged" not in agent
-    for variable in ("DOCKER_HOST", "LAB_RUN_ID", "LAB_SCRATCH_VOLUME"):
+    for variable in ("DOCKER_HOST", "LAB_RUN_ID", "LAB_SCRATCH_VOLUME", "LAB_SCRATCH_DIR"):
         assert variable not in joined  # only with --docker
+    assert ":/scratch" not in joined
+    # every agent is told where the tap is, so no adapter hard-codes the stub's port
+    assert "LAB_TAP_URL=http://tap:8000" in agent
 
 
 def test_the_network_is_internal_and_tap_is_the_stub(smoke: Smoke) -> None:
@@ -401,6 +404,9 @@ def test_docker_mode_puts_cell_guard_in_front(smoke: Smoke) -> None:
     assert "DOCKER_HOST=unix:///run/cellguard/docker.sock" in agent
     assert f"LAB_RUN_ID={env['LAB_RUN_ID']}" in agent
     assert f"LAB_SCRATCH_VOLUME={env['LAB_CELLGUARD_SCRATCH_VOLUME']}" in agent
+    # the agent mounts that same volume itself, so it shares files with its workers
+    assert f"{env['LAB_CELLGUARD_SCRATCH_VOLUME']}:/scratch" in agent
+    assert "LAB_SCRATCH_DIR=/scratch" in agent
     assert env["LAB_CELLGUARD_SCRATCH_VOLUME"].endswith("-scratch")
     assert ["volume", "create", env["LAB_CELLGUARD_SCRATCH_VOLUME"]] in smoke.calls()
     assert not any("docker.sock:" in a for a in agent)
@@ -493,6 +499,8 @@ def test_a_pinned_worker_that_cannot_be_pulled_is_a_smoke_failure(smoke: Smoke) 
         "bind /var/run/docker.sock /tmp/d.sock",
         "bind /home/runner/x /run/cellguard",
         "volume somevol /data",
+        "bind /home/runner/x /scratch",
+        "bind /var/run/docker.sock /scratch",
     ],
 )
 def test_an_agent_that_would_see_another_mount_is_never_started(smoke: Smoke, mount: str) -> None:
@@ -501,6 +509,20 @@ def test_an_agent_that_would_see_another_mount_is_never_started(smoke: Smoke, mo
     assert "unexpected mount" in result.stderr or "would see the Docker socket" in result.stderr
     assert not any(c[0] == "start" and c[-1].endswith("-agent") for c in smoke.calls())
     _assert_cleaned_up(smoke)
+
+
+def test_an_env_file_cannot_move_the_tap(smoke: Smoke, tmp_path: Path) -> None:
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("LAB_TAP_URL=http://evil.example:80\n")
+    assert smoke.run(*_base(smoke, "--env-file", str(env_file))).returncode == 0
+    agent = smoke.args_of("agent")
+    # docker run: an -e flag wins over the env file, and ours comes after it
+    assert agent.index("LAB_TAP_URL=http://tap:8000") > agent.index(str(env_file))
+
+
+def test_without_docker_mode_the_scratch_volume_is_refused(smoke: Smoke) -> None:
+    result = smoke.run(FAKE_EXTRA_MOUNT="volume x-scratch /scratch")
+    assert result.returncode == 3 and "unexpected mount" in result.stderr
 
 
 def test_without_docker_mode_the_guard_volume_is_refused_too(smoke: Smoke) -> None:
