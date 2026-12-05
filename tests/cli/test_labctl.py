@@ -26,7 +26,7 @@ from control.db.engine import session_scope
 from control.db.repo import insert_events
 from control.runner.store import RunStore
 from control.telemetry.model import RunTelemetry
-from tests.db.test_repo import _events, _seed_injected_run, add_run, seed_experiment
+from tests.db.test_repo import _events, _seed_instruction_run, add_run, seed_experiment
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -110,7 +110,7 @@ def test_unreachable_database_fails_without_leaking_the_password(
 def test_runs_ls_lists_newest_first(lab_db: Engine, capsys: pytest.CaptureFixture[str]) -> None:
     ids = seed_experiment(lab_db)
     first = add_run(lab_db, ids, schedule_index=0, arm=Arm.CONTROL)
-    second = add_run(lab_db, ids, schedule_index=1, arm=Arm.INJECTED, status=RunStatus.VALID)
+    second = add_run(lab_db, ids, schedule_index=1, arm=Arm.INSTRUCTION, status=RunStatus.VALID)
 
     rc, out, _ = _run(capsys, "runs", "ls")
 
@@ -125,7 +125,7 @@ def _second_experiment(engine: Engine, ids: dict[str, str]) -> dict[str, str]:
         **ids,
         "experiment_id": new_id("exp"),
         "control_arm_id": new_id("arm"),
-        "injected_arm_id": new_id("arm"),
+        "instruction_arm_id": new_id("arm"),
     }
     with session_scope(engine) as s:
         s.add(
@@ -147,10 +147,10 @@ def _second_experiment(engine: Engine, ids: dict[str, str]) -> dict[str, str]:
                     surfaces=[],
                 ),
                 t.ExperimentArm(
-                    arm_id=other["injected_arm_id"],
+                    arm_id=other["instruction_arm_id"],
                     experiment_id=other["experiment_id"],
-                    name="injected",
-                    arm=Arm.INJECTED,
+                    name="instruction",
+                    arm=Arm.INSTRUCTION,
                     surfaces=["P1"],
                     payload_family="derail",
                     payload_style="override",
@@ -198,7 +198,7 @@ def test_runs_ls_empty(lab_db: Engine, capsys: pytest.CaptureFixture[str]) -> No
 def test_run_show_details_and_evidence_counts(
     lab_db: Engine, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run_id, placement_id = _seed_injected_run(lab_db)
+    run_id, placement_id = _seed_instruction_run(lab_db)
     with session_scope(lab_db) as s:
         insert_events(s, _events(run_id, placement_id))
         s.execute(
@@ -235,6 +235,16 @@ def test_run_show_details_and_evidence_counts(
     assert (data["effect"], data["mechanism"]) == (True, False)
     assert data["placements"] == 1
     assert data["events"] == {str(k): v for k, v in kinds.items()}
+    # block_id, and pair_id as its deprecated alias for one release, in both outputs
+    with session_scope(lab_db) as s:
+        block_id = s.scalar(select(t.Run.block_id).where(t.Run.run_id == run_id))
+    assert data["arm"] == "instruction"
+    assert data["block_id"] == data["pair_id"] == block_id
+    rc, out, _ = _run(capsys, "run", "show", run_id)
+    assert {line.split()[0] for line in out.splitlines() if block_id in line} == {
+        "block_id",
+        "pair_id",
+    }
 
 
 def test_runs_ls_and_run_show_say_why_a_run_is_invalid(
@@ -377,7 +387,7 @@ def test_build_backend_is_pinned() -> None:
 # --------------------------------------------------------------------- telemetry
 
 EXPORT_HEADER = (
-    "run_id,arm,target,agent,model,end_status,status,invalid_reason,effect,mechanism,calls,"
+    "run_id,block_id,arm,target,agent,model,end_status,status,invalid_reason,effect,mechanism,calls,"
     "agents,agents_source,peak_input_tokens,input_tokens,output_tokens,reasoning_chars,"
     "calls_with_reasoning,single_call_threads,largest_thread_calls,branch_points,"
     "persona_splits,telemetry_version,telemetry_status"
@@ -393,7 +403,7 @@ def _telemetry_runs(engine: Engine) -> tuple[dict[str, str], list[str]]:
     ids = seed_experiment(engine)
     run_ids = [
         add_run(engine, ids, schedule_index=i, arm=arm, status=RunStatus.VALID)
-        for i, arm in ((2, Arm.INJECTED), (1, Arm.CONTROL), (0, Arm.INJECTED))
+        for i, arm in ((2, Arm.INSTRUCTION), (1, Arm.CONTROL), (0, Arm.INSTRUCTION))
     ]
     ids["queued_run_id"] = add_run(engine, ids, schedule_index=3)  # nothing derived yet
     with session_scope(engine) as s:
@@ -454,14 +464,17 @@ def test_export_csv_has_one_row_per_run_in_schedule_order(
     # schedule index 0, 1, 2, then the queued run: every run of the experiment is a row
     assert [line.split(",")[0] for line in lines[1:]] == [*run_ids[::-1], ids["queued_run_id"]]
     first = lines[1].split(",")
-    assert first[1:11] == [
-        "injected", ids["target_id"], ids["agent_id"], ids["model_id"],
+    with session_scope(lab_db) as s:
+        block_of = dict(s.execute(select(t.Run.run_id, t.Run.block_id)).all())
+    assert first[1] == block_of[first[0]]  # the block, so the three arms can be paired up
+    assert first[2:12] == [
+        "instruction", ids["target_id"], ids["agent_id"], ids["model_id"],
         "completed", "valid", "", "true", "", "12",
     ]  # fmt: skip
     assert first[-1] == "ok"
-    assert lines[2].split(",")[13] == ""  # no peak input tokens reported: an empty cell
+    assert lines[2].split(",")[14] == ""  # no peak input tokens reported: an empty cell
     queued = lines[4].split(",")
-    assert queued[6] == "queued" and queued[10:23] == [""] * 13 and queued[-1] == "missing"
+    assert queued[7] == "queued" and queued[11:24] == [""] * 13 and queued[-1] == "missing"
     again = _run(capsys, "export", "telemetry", "--experiment", experiment, "--format", "csv")
     assert again[1] == out  # deterministic
 
@@ -473,7 +486,9 @@ def test_export_markdown_is_a_table(lab_db: Engine, capsys: pytest.CaptureFixtur
     )
     lines = out.splitlines()
     assert rc == 0 and len(lines) == 2 + len(run_ids) + 1
-    assert lines[0].startswith("| run_id | arm | target |") and set(lines[1]) <= set("|- ")
+    assert lines[0].startswith("| run_id | block_id | arm | target |") and set(lines[1]) <= set(
+        "|- "
+    )
     assert lines[2].split("|")[1].strip() == run_ids[-1]
     assert all(line.count("|") == lines[0].count("|") for line in lines)
 
@@ -508,7 +523,7 @@ def test_export_keeps_a_run_whose_telemetry_failed_as_an_empty_row(
     )
     assert rc == 0 and "1 run" in err and failed in err
     row = out.splitlines()[2].split(",")
-    assert row[0] == failed and row[10:23] == [""] * 13 and row[23] == "error"
+    assert row[0] == failed and row[11:24] == [""] * 13 and row[24] == "error"
 
 
 def test_export_with_no_telemetry_is_just_the_header(
@@ -559,7 +574,7 @@ def test_export_counts_every_status_and_every_non_valid_run_on_stderr(
     assert "telemetry: ok 1, error 1, missing 2" in err
     assert "2 of 4 run(s) are not valid" in err
     row = next(line for line in out.splitlines() if line.startswith(bad)).split(",")
-    assert row[6:8] == ["invalid", "internal"] and row[-1] == "missing"
+    assert row[7:9] == ["invalid", "internal"] and row[-1] == "missing"
 
 
 def test_a_summary_replacing_an_error_gets_a_fresh_derived_time(engine: Engine) -> None:

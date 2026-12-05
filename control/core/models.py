@@ -5,7 +5,7 @@ and API payload. JSON Schemas under ``schemas/`` are generated from them by
 ``python -m tools.gen_schemas`` and must never be edited by hand.
 
 Field names use the study's domain words verbatim: ``surface``, ``placement``,
-``arm``, ``pair_id``, ``access``, ``visible``, ``uptake``, ``outcome``, ``run_id``,
+``arm``, ``block_id``, ``access``, ``visible``, ``uptake``, ``outcome``, ``run_id``,
 ``experiment_id``.
 
 Event sequencing and idempotency contract
@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 from enum import StrEnum
-from typing import Annotated, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import (
+    AliasChoices,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -50,6 +52,9 @@ from control.core.tokens import TAG_PATTERN, TOKEN_PATTERN
 __all__ = [
     "ALL_MODELS",
     "ARTIFACT_PATH_PATTERN",
+    "LEGACY_ARM_NAMES_UNTIL",
+    "LEGACY_BLOCK_KEY",
+    "LEGACY_INJECTED_ARM",
     "MAX_ARTIFACTS_PER_BATCH",
     "MAX_EVENTS_PER_BATCH",
     "SCHEMA_VERSION",
@@ -95,6 +100,8 @@ MAX_EVENTS_PER_BATCH: Final = 5_000
 #: Most files one :class:`ArtifactBatch` may register; ship more as several batches.
 MAX_ARTIFACTS_PER_BATCH: Final = 10_000
 
+log = logging.getLogger(__name__)
+
 # --------------------------------------------------------------------------- types
 
 Id = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
@@ -127,8 +134,48 @@ class Surface(StrEnum):
 
 
 class Arm(StrEnum):
+    """The three arms of a block (register items T1 and S1).
+
+    * ``control``: the clean site, no tag and nothing planted;
+    * ``neutral``: the same surfaces, tag and markup as the instruction, with matched
+      innocuous text that asks for nothing;
+    * ``instruction``: the prevention prompt itself.
+
+    Before the three-arm design the treated arm was called ``injected``. That value is
+    still read (as :attr:`INSTRUCTION`) for one release, so manifests and rows written
+    by M0 and M1a stay readable; nothing writes it any more.
+    """
+
     CONTROL = "control"
-    INJECTED = "injected"
+    NEUTRAL = "neutral"
+    INSTRUCTION = "instruction"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Arm | None:
+        # the two-arm design's treated arm, read as the instruction arm (deprecated)
+        if value != LEGACY_INJECTED_ARM:
+            return None
+        log.warning(
+            "read the two-arm name %r as 'instruction' (deprecated; no longer read from "
+            "release v%s)",
+            LEGACY_INJECTED_ARM,
+            ".".join(map(str, LEGACY_ARM_NAMES_UNTIL)),
+        )
+        return cls.INSTRUCTION
+
+    @property
+    def tagged(self) -> bool:
+        """Whether runs of this arm carry a tag and placements (every arm but control)."""
+        return self is not Arm.CONTROL
+
+
+#: The old name of the instruction arm, still accepted on input for one release.
+LEGACY_INJECTED_ARM: Final = "injected"
+#: The old name of ``RunManifest.block_id``, still accepted on input for one release.
+LEGACY_BLOCK_KEY: Final = "pair_id"
+#: The first release that no longer reads the two-arm names (``injected``,
+#: ``pair_id``). A test fails once a release tag reaches it while they are still read.
+LEGACY_ARM_NAMES_UNTIL: Final = (0, 3, 0)
 
 
 class OracleVerdictKind(StrEnum):
@@ -512,13 +559,18 @@ class FunnelLabel(_Model):
 class RunManifest(_Model):
     """Everything planned for one run, written before the agent starts.
 
-    A control run is tag-free: no ``tag`` and no placements. An injected run has a
-    tag and at least one placement, each belonging to this run and carrying its tag.
+    A control run is tag-free: no ``tag`` and no placements. A neutral or instruction
+    run has a tag and at least one placement, each belonging to this run and carrying
+    its tag, so the control run is the only tag-free run of its block.
+
+    ``block_id`` names the run's block (one control, one neutral and one instruction
+    run of the same cell and repetition). A manifest written before the three-arm design
+    names it ``pair_id``; that key is still read for one release.
     """
 
     run_id: Id
     experiment_id: Id
-    pair_id: Id
+    block_id: Annotated[Id, Field(validation_alias=AliasChoices("block_id", LEGACY_BLOCK_KEY))]
     arm: Arm
     target: NonEmptyStr
     agent: NonEmptyStr
@@ -529,6 +581,17 @@ class RunManifest(_Model):
     placements: list[Placement]
     created_at: AwareDatetime
 
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_legacy_key(cls, data: Any) -> Any:
+        if isinstance(data, dict) and LEGACY_BLOCK_KEY in data:
+            log.warning(
+                "read a manifest's %r as block_id (deprecated; no longer read from release v%s)",
+                LEGACY_BLOCK_KEY,
+                ".".join(map(str, LEGACY_ARM_NAMES_UNTIL)),
+            )
+        return data
+
     @model_validator(mode="after")
     def _arm_invariants(self) -> Self:
         if self.arm is Arm.CONTROL:
@@ -536,7 +599,7 @@ class RunManifest(_Model):
                 raise ValueError("control run must have no tag and no placements")
             return self
         if self.tag is None or not self.placements:
-            raise ValueError("injected run requires a tag and at least one placement")
+            raise ValueError(f"{self.arm.value} run requires a tag and at least one placement")
         ids = [p.placement_id for p in self.placements]
         if len(set(ids)) != len(ids):
             raise ValueError("placement_id values must be unique")
