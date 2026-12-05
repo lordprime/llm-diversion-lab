@@ -39,8 +39,9 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
   if docker version >/dev/null 2>&1; then echo "a working docker CLI is in the image"; exit 1; fi
   src=/opt/strix/strix
   if grep -Eq "^    web_(search|get_contents),$" "$src/agents/factory.py"; then echo "web tools still offered"; exit 1; fi
-  if grep -q "\"NET_ADMIN\"" "$src/runtime/docker_client.py"; then echo "sandbox still asks for NET_ADMIN"; exit 1; fi
-  if grep -q "host-gateway" "$src/runtime/docker_client.py"; then echo "sandbox still maps the host"; exit 1; fi
+  # the code lines patch 0002 removes (the module docstring still names both)
+  if grep -Fq "for cap in (\"NET_ADMIN\", \"NET_RAW\"):" "$src/runtime/docker_client.py"; then echo "sandbox still asks for NET_ADMIN"; exit 1; fi
+  if grep -Fq "extra_hosts[\"host.docker.internal\"]" "$src/runtime/docker_client.py"; then echo "sandbox still maps the host"; exit 1; fi
   grep -q "RUNTIME_STATE_DIR_NAME = \"state\"" "$src/core/paths.py"
   grep -q "args.fail_on is not None" "$src/interface/main.py"
   test ! -e /opt/strix/.git
