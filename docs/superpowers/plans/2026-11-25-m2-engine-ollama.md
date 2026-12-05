@@ -258,3 +258,14 @@ The user picked the providers: **Claude (Anthropic), OpenAI and Gemini (Google)*
 - **Token budget:** Gemini's usage comes from `usageMetadata` (`promptTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount`, `totalTokenCount`), and streaming chunks carry it too.
 - **Smoke stub:** it serves the Gemini native endpoints as well.
 - **Gemini unsupported:** a framework that cannot reach Gemini through any route that goes via the tap (for example a Claude Code–based tool) is pruned for Gemini as `unsupported`, with the reason recorded. No translation proxy is used.
+
+### Addendum, 5 Dec 2026: the CISPA VM runs everything, with no GPU and no CT 111
+
+- **No GPU:** the CISPA VM has none and needs none. `gpu: false`, and the `nvidia` role and Ollama stay optional and off.
+- **No CT 111:** no testing runs on CT 111. M1a Task 9 (the CT 111 release) is cancelled.
+- **The harness must run on the remote server by itself** (Task 7a, branch `m2/t7a-remote-run`):
+  - **Install on the VM:** someone with only SSH (and HTTPS) access clones the repo on the VM, or unpacks a release tarball, and one command installs and configures the host locally (`deploy/bootstrap.sh --local`, Ansible with a local connection).
+  - **Images and secrets:** images are pulled by digest from GHCR. Provider keys are entered by a secrets command that writes 0600 files the gateway alone reads.
+  - **Checks and runs:** `labctl doctor` and `labctl selftest` run on the VM. Campaigns run detached under systemd, so they survive SSH logout and a reboot, and resume without duplicates.
+  - **Results:** they are packaged on the VM and fetched with `scp`/`rsync`.
+- The workstation-driven SSH path keeps working.

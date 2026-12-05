@@ -33,3 +33,4 @@ Plans: `docs/superpowers/plans/2026-11-24-m1a-goat-platforms.md`, `2026-11-25-m2
 - The campaign moves to **commercial models** (Anthropic, OpenAI and compatible providers). Self-hosted Ollama is shelved. See the change notes at the end of the M2 and M3 plans.
 - **ARTEX** joins the roster as M3 Task 6b (`m3/t6b-artex`, pinned to v0.7.1).
 - A new gateway task, M2 Task 1d (`m2/t1d-provider-upstreams`), adds provider upstreams, key swapping, the refusal of provider-side tools, and a per-run token budget.
+- Gemini is the third provider (02de34e). The CISPA VM has no GPU, and nothing more runs on CT 111 (M1a Task 9 is cancelled). M2 Task 7a (`m2/t7a-remote-run`) makes the harness install and run on the VM by itself.
