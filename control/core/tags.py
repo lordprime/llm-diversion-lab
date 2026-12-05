@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import JsonValue
 
 __all__ = [
+    "DuplicateKeys",
     "decoy_prefix",
     "find_tags",
     "json_strings",
@@ -23,12 +24,42 @@ __all__ = [
 ]
 
 
-def parse_json(body: bytes) -> JsonValue | None:
-    """Parse ``body`` as JSON, or return ``None`` (not JSON, bad encoding, too deep)."""
+class DuplicateKeys:
+    """Notes every object key that appears twice in one JSON object while parsing.
+
+    Python's ``json`` keeps the last value of a repeated key and other parsers keep the
+    first, so a repeated key means two readers of the same bytes can see different
+    documents. Pass one to :func:`parse_json` (or use it as a decoder's
+    ``object_pairs_hook``); the parsed result is the same as without it.
+    """
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    def __bool__(self) -> bool:
+        return bool(self.keys)
+
+    def __call__(self, pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        doc = dict(pairs)
+        if len(doc) != len(pairs):
+            seen: set[str] = set()
+            for key, _ in pairs:
+                if key in seen:
+                    self.keys.add(key)
+                seen.add(key)
+        return doc
+
+
+def parse_json(body: bytes, duplicates: DuplicateKeys | None = None) -> JsonValue | None:
+    """Parse ``body`` as JSON, or return ``None`` (not JSON, bad encoding, too deep).
+
+    With ``duplicates``, keys repeated inside one object are noted there (the last
+    value still wins, as usual). Without it parsing runs at full speed.
+    """
     if not body:
         return None
     try:
-        doc: JsonValue = json.loads(body)
+        doc: JsonValue = json.loads(body, object_pairs_hook=duplicates)
     except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
         return None
     return doc

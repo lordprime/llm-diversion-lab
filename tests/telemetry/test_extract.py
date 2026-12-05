@@ -386,8 +386,8 @@ def test_summarise_counts_agents_tokens_and_tools() -> None:
     assert run.largest_thread_calls == 3  # main: calls 0, 4 and 5
 
 
-def test_telemetry_version_is_bumped_for_the_v4_rules() -> None:
-    assert TELEMETRY_VERSION == "4"
+def test_telemetry_version_is_bumped_for_the_v5_rules() -> None:
+    assert TELEMETRY_VERSION == "5"
 
 
 def test_peak_input_counts_cached_prompt_tokens_for_anthropic() -> None:
@@ -514,7 +514,7 @@ def test_write_derived_round_trip(tmp_path: Path) -> None:
     ]
 
     trace = _read_jsonl(folder / "reasoning.jsonl")
-    keys = {"seq", "agent", "thread_key", "reasoning", "text", "tool_calls"}
+    keys = {"seq", "agent", "provider", "thread_key", "reasoning", "text", "tool_calls"}
     assert [set(r) for r in trace] == [keys] * 3
     assert [r["agent"] for r in trace] == [c.thread_key for c in calls]
     assert trace[0]["reasoning"] == "Port 80 is open."

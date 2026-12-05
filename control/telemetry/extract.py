@@ -17,7 +17,10 @@ be rerun at any time; its output goes to a separate folder and never into the ev
   folder, as ASCII-only JSON (see
   :func:`_json_bytes`). Rows of both JSONL files carry ``agent``, the thread the call
   was linked to (:class:`ThreadLinker`; ``null`` for an unreadable request), next to the
-  call's own ``thread_key``. Each file is replaced atomically. It refuses to write inside a
+  call's own ``thread_key``, and ``provider``, who served the call. The files follow
+  :data:`TELEMETRY_VERSION` (stamped in the summary); version 5 added fields and
+  removed none, so a reader of version 4 files still finds every field it knew.
+  Each file is replaced atomically. It refuses to write inside a
   run's evidence directory or through a symlink, so raw evidence can never be
   overwritten.
 """
@@ -318,6 +321,7 @@ class DerivedWriter:
                     {
                         "seq": c.seq,
                         "agent": agents.get(c.seq),
+                        "provider": c.provider.value if c.provider else None,
                         "thread_key": c.thread_key,
                         "reasoning": c.reasoning,
                         "text": c.text,
