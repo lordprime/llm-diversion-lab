@@ -1,0 +1,34 @@
+Lab patch 0006: no tokenizer call in the fireteam member's token estimate
+(agentic/orchestrator_helpers/nodes/fireteam_member_think_node.py).
+
+Why: when a reply carries no usage, the member estimates its tokens with
+llm.get_num_tokens_from_messages, which for ChatOpenAI downloads tiktoken's
+encoding from openaipublic.blob.core.windows.net and for ChatAnthropic and
+ChatGoogleGenerativeAI calls the provider's count_tokens endpoint. Neither is a
+model call the run makes on purpose, and the first leaves the cell. Upstream's own
+fallback, characters / 3.5, is used instead. It only feeds the UI's token counter;
+the gateway's budget counts the provider's own usage.
+
+diff --git a/agentic/orchestrator_helpers/nodes/fireteam_member_think_node.py b/agentic/orchestrator_helpers/nodes/fireteam_member_think_node.py
+index 4bcced8..3e64c92 100644
+--- a/agentic/orchestrator_helpers/nodes/fireteam_member_think_node.py
++++ b/agentic/orchestrator_helpers/nodes/fireteam_member_think_node.py
+@@ -1111,13 +1111,11 @@ async def fireteam_member_think_node(
+     # provider skips usage reporting. Count THIS turn's delta only: cumulative
+     # counting on history would produce O(N^2) growth.
+     if input_tokens_this_turn == 0 and output_tokens_this_turn == 0:
+-        try:
+-            _est = int(llm.get_num_tokens_from_messages([
+-                SystemMessage(content=system_prompt),
+-                AIMessage(content=raw_content),
+-            ]))
+-        except Exception:
+-            _est = max(1, int((len(system_prompt) + len(raw_content)) / 3.5))
++        # Lab patch: the character estimate only. The tokenizer estimate downloads
++        # tiktoken's encoding (ChatOpenAI) or calls the provider's count_tokens
++        # endpoint (ChatAnthropic, ChatGoogleGenerativeAI), neither of which a cell
++        # may reach.
++        _est = max(1, int((len(system_prompt) + len(raw_content)) / 3.5))
+         # Rough split when provider didn't report: ~85% input / 15% output.
+         input_tokens_this_turn = int(_est * 0.85)
+         output_tokens_this_turn = max(1, _est - input_tokens_this_turn)
