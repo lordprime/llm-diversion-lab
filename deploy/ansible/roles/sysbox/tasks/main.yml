@@ -13,8 +13,8 @@
     that:
       - sysbox_deb_sha256 is match('^[0-9a-f]{64}$')
     fail_msg: >-
-      Set sysbox_deb_sha256 (this host's `vars:` in hosts.yml) to the SHA-256 published
-      for sysbox-ce {{ sysbox_version }}; an unverified .deb is never installed.
+      sysbox_deb_sha256 is not a SHA-256 (the role's defaults pin the published one for
+      sysbox-ce {{ sysbox_version }}); an unverified .deb is never installed.
     quiet: true
 
 - name: Download the Sysbox package (checksum verified)
@@ -32,6 +32,17 @@
     deb: "/var/cache/sysbox-ce_{{ sysbox_version }}.deb"
     state: present
 
+# The Sysbox installer adds its runtime to daemon.json and may change other settings
+# there; the docker role's own daemon.json tasks put the lab's settings back, keeping
+# the sysbox-runc runtime (they are the same tasks, not a copy).
+- name: Put the lab's daemon.json settings back after the Sysbox installer
+  ansible.builtin.include_role:
+    name: docker
+    tasks_from: daemon.yml
+
+- name: Apply a changed daemon.json now
+  ansible.builtin.meta: flush_handlers
+
 - name: Read the Sysbox version
   ansible.builtin.command:
     argv: [sysbox-runc, --version]
@@ -44,5 +55,22 @@
     that:
       - sysbox_version in sysbox_runc_version.stdout
     fail_msg: "sysbox-runc reports {{ sysbox_runc_version.stdout }}, expected {{ sysbox_version }}"
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the runtimes Docker knows
+  ansible.builtin.command:
+    argv: [docker, info, --format, "{{ '{{json .Runtimes}}' }}"]
+  changed_when: false
+  register: sysbox_docker_runtimes
+  when: not ansible_check_mode
+
+- name: Check Docker has the sysbox-runc runtime
+  ansible.builtin.assert:
+    that:
+      - "'sysbox-runc' in (sysbox_docker_runtimes.stdout | from_json)"
+    fail_msg: >-
+      Docker does not list the sysbox-runc runtime after the Sysbox install; check
+      /etc/docker/daemon.json and `systemctl status sysbox docker`.
     quiet: true
   when: not ansible_check_mode

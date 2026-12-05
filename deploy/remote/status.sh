@@ -67,6 +67,20 @@ else
 	echo "  lab.env missing (run secrets.sh)"
 	problems+=("no secrets")
 fi
+keys=$LAB/secrets/providers
+if [[ -d $keys ]]; then
+	printf '  providers/: mode %s, owner uid %s; keys:' "$(stat -c %a "$keys")" "$(stat -c %u "$keys")"
+	found=0
+	for key in "$keys"/*.key; do
+		[[ -f $key ]] || continue
+		printf ' %s (%s)' "$(basename "$key" .key)" "$(stat -c %a "$key")"
+		found=1
+	done
+	((found)) || printf ' none (run secrets.sh)'
+	printf '\n'
+else
+	echo "  providers/ missing (run bootstrap.sh)"
+fi
 
 section firewall
 # Both layers: the nft table (input + forward drops) and the DOCKER-USER rules.

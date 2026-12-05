@@ -4,6 +4,15 @@
 
 lab_root: /srv/lab
 
+# true when bootstrap.sh --local runs the play on the host itself (Ansible's local
+# connection; set in the inventory it renders). Only the SSH-hardening proof differs.
+lab_local_install: false
+
+# The uid (and gid) the model gateway runs as: the control-plane image's user. Owns
+# /srv/lab/secrets/providers and the provider key files in it (0700 / 0600), so only
+# the gateway, which mounts that directory, can read them. Written to host.env.
+lab_gateway_uid: 10001
+
 # How long apt and dpkg wait for the package lock, in seconds. On a freshly started
 # container unattended-upgrades (apt-daily-upgrade.service) holds it for many
 # minutes; the apt module's default (60 s) then fails the bootstrap. Every apt task

@@ -91,6 +91,26 @@
   changed_when: false
   check_mode: false
 
+# A VM (isolation sysbox) owns its kernel: it loads the modules itself now and at
+# every boot. In the LXC only the Proxmox host can (§0.1), so they are only checked.
+- name: Load the firewall's kernel modules (a VM loads its own)
+  ansible.builtin.command:
+    argv: [modprobe, "{{ item }}"]
+  loop: "{{ firewall_kernel_modules }}"
+  changed_when: false
+  # Loading a module changes no configuration, and the check below needs it.
+  check_mode: false
+  when: isolation != 'lxc'
+
+- name: Load the firewall's kernel modules at every boot (a VM)
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/lab-firewall.conf
+    content: "{{ firewall_kernel_modules | join('\n') }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: isolation != 'lxc'
+
 # Loaded modules show in /sys/module; built-in ones are listed in modules.builtin
 # (when the container can see /lib/modules). Prints the names it cannot find.
 - name: Look for the kernel modules the firewall rules need

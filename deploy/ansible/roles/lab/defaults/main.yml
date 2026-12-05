@@ -1,0 +1,15 @@
+---
+# Detached campaigns (DEPLOYMENT §0.6): one systemd unit instance per campaign, so a
+# campaign keeps running after the operator's SSH session ends and starts again after
+# a reboot. The campaign runner itself is `labctl campaign run --resume <id>` (M3
+# Task 7); this role provides the unit and the wrapper it calls.
+lab_campaign_wrapper: /usr/local/sbin/lab-campaign
+# The Collector the wrapper waits for before it starts the runner (published by
+# deploy/compose/control-plane.yml on the host's loopback).
+lab_campaign_collector_url: http://127.0.0.1:8100
+# A failing campaign is restarted after this many seconds, at most this many times an
+# hour; then systemd leaves it failed for the operator.
+lab_campaign_restart_sec: 60
+lab_campaign_start_limit_burst: 5
+# How long the runner gets to stop cleanly (end its current cell) on stop or shutdown.
+lab_campaign_stop_timeout_sec: 300

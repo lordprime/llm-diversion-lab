@@ -338,8 +338,12 @@ def test_models_env_carries_the_host_config_for_compose() -> None:
 
 
 def test_docker_role_keeps_a_registered_nvidia_runtime_when_it_rewrites_daemon_json() -> None:
-    # Without this, every docker-role run would erase what `nvidia-ctk` wrote.
-    text = (DOCKER_ROLE / "tasks" / "main.yml").read_text(encoding="utf-8")
+    # Without this, every docker-role run would erase what `nvidia-ctk` wrote. The tasks
+    # live in daemon.yml, which main.yml imports (and the sysbox role reuses).
+    assert "import_tasks: daemon.yml" in (DOCKER_ROLE / "tasks" / "main.yml").read_text(
+        encoding="utf-8"
+    )
+    text = (DOCKER_ROLE / "tasks" / "daemon.yml").read_text(encoding="utf-8")
     assert "runtimes" in text
     assert text.index("runtimes") < text.index("Write /etc/docker/daemon.json")
 

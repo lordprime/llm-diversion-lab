@@ -705,7 +705,7 @@ def test_firewall_checks_modules_and_cell_networks_before_loading_rules() -> Non
 def test_module_check_finds_loaded_and_reports_missing_modules() -> None:
     """Run the role's own module-check snippet against this machine's kernel."""
     tasks = _load_yaml(ANSIBLE / "roles" / "firewall" / "tasks" / "main.yml")
-    task = tasks[_task_index(tasks, lambda t: "firewall_kernel_modules" in json.dumps(t))]
+    task = tasks[_task_index(tasks, lambda t: t.get("register") == "firewall_missing_modules")]
     code = task["ansible.builtin.command"]["argv"][3]
     loaded = next(p.name for p in Path("/sys/module").iterdir() if p.is_dir())
     result = _run([sys.executable, "-I", "-c", code, json.dumps([loaded, "lab_no_such_module"])])
@@ -978,6 +978,8 @@ def lab_root(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     (root / "secrets" / "lab.env").write_text("A=b\n", encoding="utf-8")
     (root / "backups").mkdir()
     (root / "db").mkdir(mode=0o700)  # the base role's /srv/lab/db
+    # The gateway's uid owns the provider key files: here, the test's own uid.
+    (root / "host.env").write_text(f"LAB_GATEWAY_UID={os.getuid()}\n", encoding="utf-8")
     (root / "current").symlink_to(root / "releases" / "v0.0.9")
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -1480,15 +1482,20 @@ def test_secrets_write_needs_the_end_marker(
 ) -> None:
     root, env = lab_root
     env_file = root / "secrets" / "lab.env"
+    key_file = root / "secrets" / "providers" / "anthropic.key"
     result = _run(["bash", str(DEPLOY / "remote" / "secrets.sh"), "write"], env=env, stdin=stdin)
     assert (result.returncode == 0) is ok, result.stderr
     content = env_file.read_text(encoding="utf-8")
     if ok:
-        assert "ANTHROPIC_API_KEY=sk-ant-x-12345678" in content
+        # The provider key goes to its own file, never to lab.env.
+        assert key_file.read_text(encoding="utf-8") == "sk-ant-x-12345678\n"
+        assert oct(key_file.stat().st_mode & 0o777) == "0o600"
+        assert "ANTHROPIC_API_KEY" not in content
         assert "\nA=b\n" in content
         assert oct(env_file.stat().st_mode & 0o777) == "0o600"
     else:
         assert content == "A=b\n", "a failed write leaves lab.env untouched"
+        assert not key_file.exists(), "a failed write writes no key file"
         assert "12345678" not in result.stderr
     assert not list((root / "secrets").glob(".lab.env.*")), "no temp file left behind"
 
@@ -1980,7 +1987,8 @@ def test_secrets_write_carries_the_host_generated_password_over(
     assert result.returncode == 0, result.stderr
     content = env_file.read_text(encoding="utf-8")
     assert f"\nLAB_DB_PASSWORD={password}\n" in content
-    assert "ANTHROPIC_API_KEY=sk-ant-x-12345678" in content
+    key_file = root / "secrets" / "providers" / "anthropic.key"
+    assert key_file.read_text(encoding="utf-8") == "sk-ant-x-12345678\n"
     assert "\nA=b\n" not in content, "only listed variables are written (A was not kept)"
     assert password not in result.stdout + result.stderr
 
@@ -2448,7 +2456,7 @@ MERGE_PLAY = """\
 
 def _merged_daemon_json(tmp_path: Path, current: dict[str, Any] | None) -> dict[str, Any]:
     """Run the docker role's own read and write tasks against a daemon.json fixture."""
-    tasks = _load_yaml(ANSIBLE / "roles" / "docker" / "tasks" / "main.yml")
+    tasks = _load_yaml(ANSIBLE / "roles" / "docker" / "tasks" / "daemon.yml")
     write = next(t for t in tasks if t.get("name") == "Write /etc/docker/daemon.json")
     src = tmp_path / "current.json"
     if current is not None:

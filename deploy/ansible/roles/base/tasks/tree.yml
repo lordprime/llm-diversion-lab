@@ -10,6 +10,17 @@
   loop_control:
     label: "{{ lab_root }}/{{ item.path }}"
 
+# Provider API keys, one file each, written by secrets.sh (deploy/remote/secrets.sh)
+# and read by the model gateway alone, which mounts this directory and runs as
+# lab_gateway_uid. No other service mounts it.
+- name: Create the provider key directory, owned by the gateway's uid
+  ansible.builtin.file:
+    path: "{{ lab_root }}/secrets/providers"
+    state: directory
+    owner: "{{ lab_gateway_uid }}"
+    group: "{{ lab_gateway_uid }}"
+    mode: "0700"
+
 # The callback-token key (plan §3.4) is generated on the host and never leaves it;
 # Ansible never rotates it (that would orphan every token already issued).
 - name: Generate the callback-token HMAC key once
