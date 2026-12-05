@@ -42,6 +42,7 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
   # the code lines patch 0002 removes (the module docstring still names both)
   if grep -Fq "for cap in (\"NET_ADMIN\", \"NET_RAW\"):" "$src/runtime/docker_client.py"; then echo "sandbox still asks for NET_ADMIN"; exit 1; fi
   if grep -Fq "extra_hosts[\"host.docker.internal\"]" "$src/runtime/docker_client.py"; then echo "sandbox still maps the host"; exit 1; fi
+  if grep -Fq "create_kwargs[\"network\"] = network" "$src/runtime/docker_client.py"; then echo "sandbox still asks for a network"; exit 1; fi
   if grep -Fq "assert self.image_exists(image)" "$src/runtime/docker_client.py"; then echo "sandbox image still inspected"; exit 1; fi
   grep -Fq "if \"@sha256:\" in image:" "$src/interface/environment.py"
   grep -q "RUNTIME_STATE_DIR_NAME = \"state\"" "$src/core/paths.py"

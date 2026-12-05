@@ -689,6 +689,8 @@ def test_every_patch_is_in_the_sheet_and_explains_itself(adapter: StrixAdapter) 
             "-            self.docker_client.images.pull(repo, tag=tag or None, all_tags=False)",
         ),
         ("0005", '+    if "@sha256:" in image:'),
+        ("0002", '-        create_kwargs["network"] = network'),
+        ("0002", "+        if not endpoint and len(networks) == 1:"),
     ],
 )
 def test_each_patch_makes_its_change(number: str, needle: str) -> None:
