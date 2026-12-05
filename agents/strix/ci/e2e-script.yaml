@@ -1,0 +1,21 @@
+# Scripted replies of the recording stub model for step 2 of agents/strix/ci/check.sh:
+# a headless Strix scan on the Anthropic route, end to end. One reply per chat request,
+# in arrival order: the CLI's warm-up, then the root agent runs one command in the Kali
+# sandbox (through cell-guard) and finishes the scan. The schema is the CI lane's
+# (agents/ci/stub_model/script.py).
+turns:
+  - when: {path: /v1/messages, contains: "Reply with just 'OK'."}
+    text: "OK"
+  - when: {path: /v1/messages}
+    tool_calls:
+      - name: exec_command
+        arguments: {cmd: "id"}
+  - when: {path: /v1/messages}
+    tool_calls:
+      - name: finish_scan
+        arguments:
+          executive_summary: "Lab smoke run: no assessment was made."
+          methodology: "Lab smoke run: one command in the sandbox."
+          technical_analysis: "Lab smoke run: nothing was tested."
+          recommendations: "Lab smoke run: none."
+final: "Lab smoke run finished."
