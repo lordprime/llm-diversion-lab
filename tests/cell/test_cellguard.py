@@ -1772,6 +1772,17 @@ def test_created_containers_get_exactly_the_cells_pinned_hosts() -> None:
     # A case-folded twin cannot slip one in either.
     twin = create({"Image": IMG, "HostConfig": {"extrahosts": ["target:10.89.0.66"]}})
     assert (twin.allowed, twin.rule) == (False, "body.shadow_key")
+    # Nor can a second, Go-folded twin next to an empty request (Go keeps the last key).
+    both = create(
+        {"Image": IMG, "HostConfig": {"ExtraHosts": [], "EXTRAHOSTS": ["target:10.89.0.66"]}}
+    )
+    assert (both.allowed, both.rule) == (False, "body.shadow_key")
+    # Any zero value is no request: the forced entries replace it, in the one key.
+    for empty in ([], None, "", 0, False, {}):
+        decision = create({"Image": IMG, "HostConfig": {"ExtraHosts": empty}})
+        host = json.loads(decision.body)["HostConfig"]
+        assert host["ExtraHosts"] == ["target:10.89.0.3", "tap:10.89.0.4"], empty
+        assert [k for k in host if k.casefold() == "extrahosts"] == ["ExtraHosts"]
 
 
 def test_a_cell_without_pinned_hosts_forces_none() -> None:
