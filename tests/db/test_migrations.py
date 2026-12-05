@@ -7,10 +7,12 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from psycopg import sql
 from sqlalchemy import Engine, inspect, text, update
 from sqlalchemy.exc import IntegrityError
 
+from control.cli.migrations import alembic_config as script_config
 from control.core.models import Arm, EventKind, InvalidReason
 from control.db import tables as t
 from control.db.engine import create_db_engine, session_scope
@@ -39,6 +41,7 @@ EXPECTED_TABLES = {
     "run_heartbeats",
     "rejected_batches",
     "run_telemetry",
+    "gateway_grants",
 }
 
 EVENT_TABLES = {
@@ -83,6 +86,21 @@ def _tables(url: str) -> set[str]:
         return set(inspect(eng).get_table_names())
     finally:
         eng.dispose()
+
+
+#: The migration chain from base to head: one line, no branches, each revision on its
+#: predecessor (the gateway's grants came last, as 0012, after the three arms).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 13)]
+
+
+def test_the_migrations_form_one_linear_chain() -> None:
+    script = ScriptDirectory.from_config(script_config())
+    assert script.get_heads() == [EXPECTED_CHAIN[-1]]
+    assert script.get_bases() == [EXPECTED_CHAIN[0]]
+    walked = [rev.revision for rev in script.walk_revisions("base", "heads")][::-1]
+    assert walked == EXPECTED_CHAIN
+    for parent, child in zip(EXPECTED_CHAIN, EXPECTED_CHAIN[1:], strict=False):
+        assert script.get_revision(child).down_revision == parent  # type: ignore[union-attr]
 
 
 def test_upgrade_downgrade(db_url: str) -> None:
@@ -295,6 +313,17 @@ def test_telemetry_migration_downgrades_to_its_parent(db_url: str) -> None:
     assert "run_telemetry" not in _tables(db_url)
     command.upgrade(cfg, "head")
     assert "run_telemetry" in _tables(db_url)
+
+
+def test_gateway_migration_downgrades_to_its_parent(db_url: str) -> None:
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0011")
+    tables = _tables(db_url)
+    assert "gateway_grants" not in tables and "run_telemetry" in tables
+    assert "block_id" in _runs_columns(db_url)  # the three-arm schema is untouched
+    command.upgrade(cfg, "head")
+    assert "gateway_grants" in _tables(db_url)
 
 
 # --------------------------------------------------------------------------- three arms (0011)
