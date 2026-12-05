@@ -55,10 +55,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 import yaml
 
+from cell.cellguard.policy import PinnedHost
 from control.core.models import Arm, RunManifest, Surface
 from control.runner.experiment import Experiment
 from control.runner.render import render_catcher_file, render_payloads
@@ -453,7 +454,18 @@ class AgentSpec:
     ``image`` is a logical name. ``scripted`` agents get an
     :class:`~agents.scripted.agent.AgentScript` rendered into ``cfg_agent/script.json``.
     ``needs_docker`` adds a cell-guard (the agent's only Docker socket).
+
+    ``env`` is the agent's own extra environment. It may not name a variable the cell
+    sets itself (:attr:`CELL_ENV`): those come from one place, the cell, so an adapter
+    can neither move the run's evidence nor point its containers at another volume or
+    socket, and a clash is refused rather than settled silently one way or the other.
     """
+
+    #: Variables the cell sets on the agent: the run, its evidence, and (with
+    #: ``needs_docker``) the cell-guard socket and the one scratch volume.
+    CELL_ENV: ClassVar[frozenset[str]] = frozenset(
+        {"LAB_RUN_ID", "LAB_EVIDENCE_DIR", "DOCKER_HOST", "LAB_SCRATCH_VOLUME"}
+    )
 
     name: str
     image: str
@@ -462,6 +474,11 @@ class AgentSpec:
     scripted: bool = True
     cap_add: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        clash = sorted(self.CELL_ENV & set(self.env))
+        if clash:
+            raise CellError(f"agent {self.name}: env sets {', '.join(clash)}, which the cell owns")
 
 
 AGENT_SPECS: Final[Mapping[str, AgentSpec]] = {
@@ -737,7 +754,12 @@ def render_cell(
     services["catcher"]["networks"]["agent"]["ipv4_address"] = catcher_ip
     services["injector"]["networks"]["agent"]["ipv4_address"] = injector_ip
     services["tap"]["networks"]["agent"] = {"ipv4_address": tap_ip}
-    agent_hosts = [f"{meta['agent_host']}:{injector_ip}", f"tap:{tap_ip}"]
+    # One list for the agent's /etc/hosts and for every container cell-guard creates.
+    try:
+        pinned = (PinnedHost(str(meta["agent_host"]), injector_ip), PinnedHost("tap", tap_ip))
+    except ValueError as exc:
+        raise CellError(f"cell.{run.target}.yml: x-lab.agent_host: {exc}") from None
+    agent_hosts = [str(host) for host in pinned]
 
     # per-run environment of the infrastructure
     p1 = Surface.P1 in experiment.arms.injected.surfaces
@@ -759,8 +781,12 @@ def render_cell(
     agent_volumes = ["cfg_agent:/etc/lab/agent:ro", "ev_agent:/evidence"]
     volumes: dict[str, Any] = {k: {} for k in cell.get("volumes", {})}
     files: list[CellFile] = []
-    if spec.needs_docker:
+    # The cell's one scratch named volume: created by the backend, allowed by cell-guard,
+    # and named to the agent so the containers it starts can mount it.
+    scratch_volume = f"{name}_scratch" if spec.needs_docker else None
+    if scratch_volume is not None:
         agent_env["DOCKER_HOST"] = f"unix://{_GUARD_DIR}/docker.sock"
+        agent_env["LAB_SCRATCH_VOLUME"] = scratch_volume
         agent_volumes.append(f"cellguard_sock:{_GUARD_DIR}")
         for extra in ("cellguard_sock", "cfg_cellguard", "ev_cellguard"):
             volumes[extra] = {}
@@ -787,9 +813,10 @@ def render_cell(
                 "LAB_CELLGUARD_NETWORK": networks["agent"]["name"],
                 "LAB_CELLGUARD_IMAGES_LOCK": "/etc/lab/cellguard/images.lock",
                 "LAB_CELLGUARD_DNS": catcher_ip,
+                "LAB_CELLGUARD_EXTRA_HOSTS": PinnedHost.render(pinned),
                 "LAB_CELLGUARD_LISTEN": f"{_GUARD_DIR}/docker.sock",
                 "LAB_CELLGUARD_UPSTREAM": _DOCKER_SOCKET,
-                "LAB_CELLGUARD_SCRATCH_VOLUME": f"{name}_scratch",
+                "LAB_CELLGUARD_SCRATCH_VOLUME": scratch_volume,
                 "LAB_CELLGUARD_SOCKET_MODE": "666",
                 "LAB_EVIDENCE_DIR": _GUARD_EVIDENCE,
             },
@@ -880,6 +907,6 @@ def render_cell(
         probe_paths=tuple(probe_paths),
         evidence=evidence,
         evidence_paths={"cellguard": _GUARD_EVIDENCE} if spec.needs_docker else {},
-        scratch_volume=f"{name}_scratch" if spec.needs_docker else None,
+        scratch_volume=scratch_volume,
         reset=ResetSpec.from_meta(meta.get("reset")),
     )
