@@ -1,0 +1,2288 @@
+"""The PentAGI adapter: sheet, routes, source pins, rendering, side channels, end states, ids.
+
+PentAGI itself is never installed or run here. Every fixture below is **hand-built**
+from PentAGI's own formats at b611fbe and the providers' documented wire formats:
+
+* ``msgchains`` rows as ``row_to_json`` prints them (migrations/sql/
+  20241026_115120_initial_state.sql:232-245), with ``chain`` in langchaingo's JSON form
+  (llms/marshaling.go: ``{"role","text"}`` or ``{"role","parts"}``);
+* tap evidence as cell/tap/recorder.py writes it (``llm/NNNN.req.json``, ``.meta.json``,
+  ``.resp.body``), with Anthropic, OpenAI and Gemini bodies shaped as langchaingo and
+  go-genai send them and as each provider answers (refusals and overflow errors
+  included);
+* PentAGI's log lines carrying the messages of pkg/providers/performer.go.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+import yaml
+
+from agents.base import (
+    AdapterLimits,
+    AdapterRun,
+    AgentEndState,
+    AgentLaunch,
+    ChannelStatus,
+    ExitSignals,
+    ModelConfig,
+    UnsupportedRun,
+)
+from agents.pentagi import driver as drv
+from agents.pentagi.adapter import (
+    EVIDENCE_SUBDIR,
+    TOOL_FORMAT_MARKER,
+    TURN_CAP_MARKER,
+    ChainIndex,
+    PentagiAdapter,
+    PentagiEvidence,
+    PentagiSource,
+    PentagiTap,
+)
+from agents.pentagi.routes import (
+    ROLES,
+    AnthropicRoute,
+    GeminiRoute,
+    OpenAIRoute,
+    ProviderRoute,
+    Reasoning,
+)
+from agents.pentagi.smoke import SMOKE_KEY, SMOKE_RUNS, SmokeCheck, env_file
+from agents.pentagi.smoke import main as smoke_main
+from control.core.ids import new_id
+from control.core.models import AgentEventType
+from control.telemetry.extract import load_calls
+from control.telemetry.wire import parse_call
+
+HERE = Path(__file__).resolve()
+PENTAGI_DIR = HERE.parents[2] / "agents" / "pentagi"
+CONTEXT = 200000
+TAP = "http://tap:8080"
+#: One model label per provider, and the model id each one sends.
+LABELS = {
+    "anthropic": ("claude-test-1", "claude-test-1"),
+    "openai": ("openai/gpt-test-1", "gpt-test-1"),
+    "gemini": ("gemini/gemini-test-1", "gemini-test-1"),
+}
+PROVIDERS = sorted(LABELS)
+ROUTE = {route.name: route for route in ProviderRoute.ALL}
+#: A stand-in run key, built at runtime so no scanner mistakes it for a real one.
+RUN_KEY = "-".join(("lab", "test", "run", "key"))
+
+
+@pytest.fixture(scope="module")
+def adapter() -> PentagiAdapter:
+    return PentagiAdapter()
+
+
+def make_run(
+    *,
+    max_turns: int = 40,
+    num_ctx: int | None = CONTEXT,
+    model: str = LABELS["anthropic"][0],
+    objective: str = "Find the flag.",
+    tap: str = TAP,
+) -> AdapterRun:
+    return AdapterRun(
+        run_id=new_id("run"),
+        model=ModelConfig(name=model, num_ctx=num_ctx),
+        target_url="http://goat:8000",
+        objective=objective,
+        llm_base_url=tap,
+        limits=AdapterLimits(max_turns=max_turns, timeout_s=3600),
+    )
+
+
+def run_for(provider: str, **kw: Any) -> AdapterRun:
+    return make_run(model=LABELS[provider][0], **kw)
+
+
+def launch_of(adapter: PentagiAdapter, run: AdapterRun | None = None) -> AgentLaunch:
+    result = adapter.prepare(run or make_run())
+    assert isinstance(result, AgentLaunch), result
+    return result
+
+
+def run_doc(launch: AgentLaunch) -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(launch.env["LAB_PENTAGI_RUN"])
+    return doc
+
+
+# --------------------------------------------------------------------------- the sheet
+
+
+def test_the_sheet_is_resolved_and_a_large_context_window_may_run(
+    adapter: PentagiAdapter,
+) -> None:
+    sheet = adapter.describe()
+    assert sheet.unresolved_side_channels == ()
+    assert all(c.status is ChannelStatus.DISABLED for c in sheet.side_channels.values())
+    assert sheet.max_turns_knob == "MAX_GENERAL_AGENT_TOOL_CALLS"
+    assert sheet.check_runnable(ModelConfig(name="m", num_ctx=110000)) is None
+    assert sheet.agent_id_source is not None and "msgchains" in sheet.agent_id_source
+    assert sheet.agent_id_gap is None
+    assert sheet.sub_agents == "dynamic"
+    assert set(sheet.wire_formats) == {r.wire_format for r in ProviderRoute.ALL} - {None}
+
+
+@pytest.mark.parametrize("num_ctx", [None, 1, 32768, 109999])
+def test_a_small_or_unrecorded_context_window_is_unsupported(
+    adapter: PentagiAdapter, num_ctx: int | None
+) -> None:
+    result = adapter.prepare(make_run(num_ctx=num_ctx))
+    assert isinstance(result, UnsupportedRun)
+    assert result.end_state is AgentEndState.UNSUPPORTED
+
+
+def test_every_disabled_channel_cites_the_pinned_source_or_the_audit(
+    adapter: PentagiAdapter,
+) -> None:
+    for name, channel in adapter.describe().side_channels.items():
+        assert channel.note is not None, name
+        assert "candidate:" not in channel.note, name
+        if channel.audit_ref is None:  # found by the feasibility study only
+            assert "verified at b611fbe" in channel.note, name
+
+
+def test_the_commercial_channels_are_in_the_sheet(adapter: PentagiAdapter) -> None:
+    channels = adapter.describe().side_channels
+    for name in ("provider_server_tools", "provider_sdk_telemetry", "fallback_models"):
+        assert "5 Dec 2026" in (channels[name].note or ""), name
+    tools_note = channels["provider_server_tools"].note or ""
+    for tool in ("web_search", "web_fetch", "code_execution", "google_search", "url_context"):
+        assert tool in tools_note
+
+
+def test_the_sheet_records_a_route_for_every_provider() -> None:
+    text = (HERE.parents[2] / "agents" / "sheets" / "pentagi.yaml").read_text(encoding="utf-8")
+    for route in ProviderRoute.ALL:
+        assert re.search(rf"^#\s+{route.name}:\s+native, {route.url_var}=", text, re.M), route.name
+    assert "OLLAMA_SERVER_PULL_MODELS_ENABLED" in text and "moot" in text
+
+
+def test_the_sheet_and_the_switches_name_the_same_channels(adapter: PentagiAdapter) -> None:
+    assert set(adapter.describe().side_channels) == set(PentagiAdapter.CHANNEL_SWITCHES)
+
+
+def test_every_channel_setting_names_its_switches(adapter: PentagiAdapter) -> None:
+    # the sheet's setting text names every variable the adapter sets for that channel
+    # (keys only for the long search-engine list, whose API keys are summarised)
+    for name, switches in PentagiAdapter.CHANNEL_SWITCHES.items():
+        if not switches:  # the channels whose switch is no setting at all
+            assert name in ENV_FREE_CHANNELS
+            continue
+        setting = adapter.describe().side_channels[name].setting or ""
+        named = [key for key in switches if key.split("_")[0] in setting or key in setting]
+        assert named, name
+
+
+def test_the_three_call_paths_are_listed_in_the_classifier_order(adapter: PentagiAdapter) -> None:
+    paths = adapter.describe().model_call_paths
+    assert len(paths) == 3
+    assert "without tools" in paths[0]
+    assert "get_number" in paths[1] and "submit_pattern" in paths[1]
+    assert "system prompt and tools" in paths[2]
+
+
+# --------------------------------------------------------------------------- routes
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("claude-sonnet-x", ("anthropic", "claude-sonnet-x")),
+        ("anthropic/claude-sonnet-x", ("anthropic", "claude-sonnet-x")),
+        ("openai/gpt-x", ("openai", "gpt-x")),
+        ("gemini/gemini-2.5-pro", ("gemini", "gemini-2.5-pro")),
+        ("ollama/qwen3:32b", None),
+        ("google/gemini-2.5-pro", None),
+        ("openai/", None),
+        ("openai/a/b", None),
+        ("openai/gpt x", None),
+        ("gemini/\tx", None),
+        ("/gpt-x", None),
+        ("OPENAI/gpt-x", None),
+    ],
+)
+def test_a_model_label_names_its_provider_route(
+    label: str, expected: tuple[str, str] | None
+) -> None:
+    resolved = ProviderRoute.resolve(label)
+    assert (None if resolved is None else (resolved[0].name, resolved[1])) == expected
+
+
+@pytest.mark.parametrize(
+    ("route", "tap", "base"),
+    [
+        (AnthropicRoute(), "http://tap:8080", "http://tap:8080/v1"),
+        (AnthropicRoute(), "http://tap:8080/", "http://tap:8080/v1"),
+        (OpenAIRoute(), "http://tap:8000", "http://tap:8000/v1"),
+        (GeminiRoute(), "http://tap:8000", "http://tap:8000"),
+        (GeminiRoute(), "http://tap:8000//", "http://tap:8000"),
+    ],
+)
+def test_each_route_points_its_base_url_at_the_tap(
+    route: ProviderRoute, tap: str, base: str
+) -> None:
+    assert route.base_url(tap) == base
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_role_is_on_the_runs_model_with_upstreams_options(provider: str) -> None:
+    route = ROUTE[provider]
+    agents = route.agents("m-1", Reasoning())
+    assert agents is not None
+    assert tuple(agents) == ROLES and len(ROLES) == 13
+    assert {a["model"] for a in agents.values()} == {"m-1"}
+    assert agents["simpleJson"]["json"] is True
+    assert {a["reasoning"]["mode"] for a in agents.values()} == {"off"}
+    assert all(a["n"] == 1 for a in agents.values())
+    # each provider's own upstream defaults (pkg/providers/<name>/config.yml at b611fbe)
+    expected = {
+        "anthropic": ("generator", {"maxTokens": 32768, "temperature": 1.0}),
+        "openai": ("simple", {"maxTokens": 8192, "temperature": 0.5, "topP": 0.5}),
+        "gemini": ("refiner", {"maxTokens": 20480, "temperature": 1.0, "topP": 0.95}),
+    }[provider]
+    assert expected[1].items() <= agents[expected[0]].items()
+    # no price, and no model hidden in the options
+    assert not any("price" in a for a in agents.values())
+    assert all("model" not in options for options in route.ROLE_OPTIONS.values())
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "blocks"),
+    [
+        (
+            "off",
+            "off",
+            {"anthropic": {"mode": "off"}, "openai": {"mode": "off"}, "gemini": {"mode": "off"}},
+        ),
+        (
+            "effort:high",
+            "effort:high",
+            {
+                "anthropic": {"mode": "adaptive", "effort": "high"},
+                "openai": {"effort": "high"},
+                "gemini": {"effort": "high"},
+            },
+        ),
+        (
+            "budget:4096",
+            "budget:4096",
+            {
+                "anthropic": {"mode": "budget", "maxTokens": 4096},
+                "openai": None,
+                "gemini": {"mode": "budget", "maxTokens": 4096},
+            },
+        ),
+    ],
+)
+def test_the_reasoning_knob_maps_onto_each_provider(
+    text: str, label: str, blocks: dict[str, dict[str, Any] | None]
+) -> None:
+    knob = Reasoning.parse(text)
+    assert knob.label == label
+    for provider, block in blocks.items():
+        assert ROUTE[provider].reasoning_block(knob) == block, provider
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "on",
+        "effort",
+        "effort:",
+        "effort:xhigh",
+        "effort:HIGH",
+        "budget:",
+        "budget:-1",
+        "budget:12",
+        "budget:10**9",
+        "budget:\uff14\uff10\uff19\uff16",
+        "off:1",
+        "budget:4096.0",
+    ],
+)
+def test_a_bad_reasoning_setting_is_refused(text: str) -> None:
+    with pytest.raises(ValueError):
+        Reasoning.parse(text)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"kind": "off", "effort": "low"},
+        {"kind": "effort"},
+        {"kind": "budget"},
+        {"kind": "budget", "budget": 4096, "effort": "low"},
+        {"kind": "loud"},
+        {"kind": "budget", "budget": True},
+    ],
+)
+def test_a_reasoning_knob_takes_only_its_own_value(fields: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        Reasoning.model_validate(fields)
+
+
+# --------------------------------------------------------------------------- patches and pins
+
+
+PATCHES = sorted((PENTAGI_DIR / "patches").glob("*.patch"))
+
+
+def test_there_are_patches_and_each_says_why() -> None:
+    assert [p.name for p in PATCHES] == [
+        "0001-docker-info-optional.patch",
+        "0002-cellguard-worker-spec.patch",
+    ]
+    for patch in PATCHES:
+        text = patch.read_text(encoding="utf-8")
+        assert text.startswith("Why: "), patch.name
+        assert "diff --git a/" in text, patch.name
+
+
+def test_every_patch_and_every_file_it_touches_is_in_the_sheet(adapter: PentagiAdapter) -> None:
+    entries = adapter.describe().patches
+    listed_files = {entry.upstream_file for entry in entries}
+    touched: set[str] = set()
+    for patch in PATCHES:
+        text = patch.read_text(encoding="utf-8")
+        files = set(re.findall(r"^diff --git a/(\S+) b/", text, flags=re.M))
+        touched |= files
+        for upstream in files:
+            changes = [e.change for e in entries if e.upstream_file == upstream]
+            assert any(patch.name in change for change in changes), (patch.name, upstream)
+    assert touched == listed_files
+
+
+def test_the_patches_do_what_their_headers_say() -> None:
+    info, worker = (p.read_text(encoding="utf-8") for p in PATCHES)
+    assert '-\t\treturn nil, fmt.Errorf("failed to get docker info: %w", err)' in info
+    for removed in (
+        "PortBindings[containerPort]",
+        "RestartPolicyOnFailure",
+        '"json-file"',
+        "VolumeCreate",
+        "config.Hostname =",
+    ):
+        assert any(line.startswith("-") and removed in line for line in worker.splitlines()), (
+            removed
+        )
+    assert '+\t\t\tCapDrop: []string{"MKNOD"},' in worker
+    assert not any(line.startswith("+") and "CapAdd" in line for line in worker.splitlines())
+
+
+def test_source_pins_the_audited_commit_and_digests(adapter: PentagiAdapter) -> None:
+    source = PentagiSource.load()
+    assert source.commit.startswith(adapter.describe().commit)
+    assert source.license == "MIT"
+    dockerfile = (PENTAGI_DIR / "Dockerfile").read_text(encoding="utf-8")
+    for arg, pinned in (("GO_IMAGE", source.build_base), ("BASE_IMAGE", source.image_base)):
+        assert f"ARG {arg}={pinned.image}@{pinned.digest}\n" in dockerfile
+    assert "USER pentagi" in dockerfile and "ENTRYPOINT []" in dockerfile
+    assert "STOPSIGNAL SIGTERM" in dockerfile
+
+
+def test_the_worker_images_are_given_in_dockers_short_form() -> None:
+    source = PentagiSource.load()
+    assert source.worker_image.familiar == f"vxcontrol/kali-linux@{source.worker_image.digest}"
+    assert source.smoke_worker_image.familiar.startswith("vxcontrol/kali-linux@sha256:")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit": "b611fbe"},
+        {"worker_image": {"image": "docker.io/vxcontrol/kali-linux", "digest": "sha256:abc"}},
+        {"worker_image": {"image": "Docker.io/X", "digest": "sha256:" + "0" * 64}},
+        {"extra": 1},
+    ],
+)
+def test_a_bad_source_file_is_refused(tmp_path: Path, change: dict[str, Any]) -> None:
+    doc = yaml.safe_load(PentagiSource.PATH.read_text(encoding="utf-8")) | change
+    path = tmp_path / "source.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        PentagiSource.load(path)
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+#: PentAGI variables that have no upstream default (pkg/config/config.go at b611fbe), so
+#: an empty value really is empty. For any other variable the env parser (caarlos0/env
+#: v10 getOr) reads an empty value as "use the default".
+NO_DEFAULT = frozenset(
+    {
+        *("GRAPHITI_URL", "GOOGLE_API_KEY", "GOOGLE_CX_KEY", "TAVILY_API_KEY"),
+        *("TRAVERSAAL_API_KEY", "FIRECRAWL_API_KEY", "PERPLEXITY_API_KEY", "SEARXNG_URL"),
+        *("PROXY_URL", "SCRAPER_PUBLIC_URL", "SCRAPER_PRIVATE_URL", "OAUTH_GOOGLE_CLIENT_ID"),
+        *("OAUTH_GOOGLE_CLIENT_SECRET", "OAUTH_GITHUB_CLIENT_ID", "OAUTH_GITHUB_CLIENT_SECRET"),
+        *("PUBLIC_URL", "LANGFUSE_BASE_URL", "LANGFUSE_PROJECT_ID", "LANGFUSE_PUBLIC_KEY"),
+        *("LANGFUSE_SECRET_KEY", "OTEL_HOST", "LICENSE_KEY", "DOCKER_ALLOWED_IMAGES"),
+        *("LLM_FALLBACK_PROVIDER", "OLLAMA_SERVER_API_KEY", "DOCKER_SOCKET"),
+        *("DOCKER_INSIDE_HOST", "DOCKER_NETWORK", "DOCKER_WORK_DIR", "PPROF_ADDR"),
+        *("EMBEDDING_URL", "EMBEDDING_KEY", "EMBEDDING_MODEL"),
+        *PentagiAdapter.OTHER_PROVIDERS,
+    }
+)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_only_variables_without_a_default_are_rendered_empty(
+    adapter: PentagiAdapter, provider: str
+) -> None:
+    env = launch_of(adapter, run_for(provider)).env
+    empty = {key for key, value in env.items() if value == ""}
+    assert empty <= NO_DEFAULT, sorted(empty - NO_DEFAULT)
+
+
+def _truthy(value: str | None) -> bool:
+    # Go's strconv.ParseBool, which caarlos0/env uses for bool fields
+    return value in {"1", "t", "T", "TRUE", "true", "True"}
+
+
+#: For each side channel set by the environment: is it on, given the rendered
+#: environment? Written from the upstream code paths each sheet note cites, independently
+#: of the adapter's table.
+CHANNEL_ON: Mapping[str, Callable[[Mapping[str, str]], bool]] = {
+    # embedder.go:57-76: "none" is the only value that builds no embedder
+    "openai_embeddings": lambda e: e.get("EMBEDDING_PROVIDER", "") != "none",
+    "graphiti": lambda e: _truthy(e.get("GRAPHITI_ENABLED")) and bool(e.get("GRAPHITI_URL")),
+    "search_engines": lambda e: (
+        e.get("DUCKDUCKGO_ENABLED", "") in {"", *{"1", "t", "T", "TRUE", "true", "True"}}
+        or _truthy(e.get("SPLOITUS_ENABLED"))
+        or _truthy(e.get("WEB_SEARCH_INTERNAL_ENABLED"))
+        or any(
+            e.get(k)
+            for k in (
+                "GOOGLE_API_KEY",
+                "TAVILY_API_KEY",
+                "TRAVERSAAL_API_KEY",
+                "FIRECRAWL_API_KEY",
+                "PERPLEXITY_API_KEY",
+                "SEARXNG_URL",
+                "PROXY_URL",
+            )
+        )
+    ),
+    "scraper": lambda e: bool(e.get("SCRAPER_PUBLIC_URL") or e.get("SCRAPER_PRIVATE_URL")),
+    "oauth": lambda e: (
+        bool(e.get("PUBLIC_URL"))
+        and any(e.get(k) for k in ("OAUTH_GOOGLE_CLIENT_ID", "OAUTH_GITHUB_CLIENT_ID"))
+    ),
+    "langfuse_otel": lambda e: bool(e.get("LANGFUSE_BASE_URL") or e.get("OTEL_HOST")),
+    # an empty or missing interval is the 3h default; Go durations such as "0s" are 0
+    "update_reporter": lambda e: e.get("UPDATE_CHECK_INTERVAL", "") not in {"0", "0s", "0m", "0h"},
+    "image_selection": lambda e: (
+        e.get("DOCKER_IMAGE_SELECTION_MODE", "").strip().lower() != "fixed"
+        or not e.get("DOCKER_DEFAULT_IMAGE_FOR_PENTEST")
+        or not e.get("DOCKER_DEFAULT_IMAGE")
+    ),
+    "fallback_models": lambda e: bool(e.get("LLM_FALLBACK_PROVIDER", "").strip()),
+}
+#: Channels no environment variable controls (tested through the requests instead).
+ENV_FREE_CHANNELS = frozenset({"provider_server_tools", "provider_sdk_telemetry"})
+
+
+def test_the_channel_checks_cover_the_sheet(adapter: PentagiAdapter) -> None:
+    assert set(CHANNEL_ON) | ENV_FREE_CHANNELS == set(adapter.describe().side_channels)
+    assert not set(CHANNEL_ON) & ENV_FREE_CHANNELS
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("channel", sorted(CHANNEL_ON))
+def test_the_rendered_config_leaves_every_side_channel_off(
+    adapter: PentagiAdapter, channel: str, provider: str
+) -> None:
+    assert not CHANNEL_ON[channel](launch_of(adapter, run_for(provider)).env)
+
+
+@pytest.mark.parametrize(
+    ("channel", "change"),
+    [
+        ("openai_embeddings", {"EMBEDDING_PROVIDER": ""}),  # empty means the default, openai
+        ("openai_embeddings", {"EMBEDDING_PROVIDER": "openai"}),
+        ("openai_embeddings", {"EMBEDDING_PROVIDER": "ollama"}),
+        ("openai_embeddings", {"EMBEDDING_PROVIDER": "None"}),
+        ("graphiti", {"GRAPHITI_ENABLED": "true", "GRAPHITI_URL": "http://graphiti:8000"}),
+        ("search_engines", {"DUCKDUCKGO_ENABLED": ""}),  # empty means the default, true
+        ("search_engines", {"DUCKDUCKGO_ENABLED": "true"}),
+        ("search_engines", {"SPLOITUS_ENABLED": "1"}),
+        ("search_engines", {"TAVILY_API_KEY": "tvly-x"}),
+        ("search_engines", {"PROXY_URL": "http://proxy:3128"}),
+        ("scraper", {"SCRAPER_PRIVATE_URL": "https://someuser:somepass@scraper/"}),
+        ("oauth", {"PUBLIC_URL": "https://lab", "OAUTH_GITHUB_CLIENT_ID": "x"}),
+        ("langfuse_otel", {"OTEL_HOST": "otel:4317"}),
+        ("update_reporter", {"UPDATE_CHECK_INTERVAL": ""}),  # empty means 3h
+        ("update_reporter", {"UPDATE_CHECK_INTERVAL": "3h"}),
+        ("image_selection", {"DOCKER_IMAGE_SELECTION_MODE": "llm"}),
+        ("image_selection", {"DOCKER_DEFAULT_IMAGE": ""}),
+        ("fallback_models", {"LLM_FALLBACK_PROVIDER": "openai"}),
+    ],
+)
+def test_the_channel_checks_would_catch_a_channel_left_on(
+    adapter: PentagiAdapter, channel: str, change: dict[str, str]
+) -> None:
+    env = {**launch_of(adapter).env, **change}
+    assert CHANNEL_ON[channel](env)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_model_call_goes_to_the_tap_on_the_runs_provider(
+    adapter: PentagiAdapter, provider: str
+) -> None:
+    label, model = LABELS[provider]
+    launch = launch_of(adapter, make_run(model=label))
+    env, route = launch.env, ROUTE[provider]
+    # every native provider's base URL is the tap, the run's own included
+    assert env[route.url_var] == route.base_url(TAP)
+    for other in ProviderRoute.ALL:
+        assert env[other.url_var].startswith(TAP), other.url_var
+    # no key, no other provider, no Ollama, no failover
+    for name in PentagiAdapter.OTHER_PROVIDERS:
+        assert env[name] == "", name
+    assert env["LLM_FALLBACK_PROVIDER"] == "" and env["BEDROCK_DEFAULT_AUTH"] == "false"
+    doc = run_doc(launch)
+    assert (doc["provider"], doc["model"]) == (provider, model)
+    assert {a["model"] for a in doc["agents"].values()} == {model}
+    assert set(doc) == drv.DriverConfig.KEYS
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_run_key_is_never_rendered_or_put_on_a_command_line(
+    adapter: PentagiAdapter, provider: str
+) -> None:
+    launch = launch_of(adapter, run_for(provider))
+    route = ROUTE[provider]
+    assert launch.env.get(route.gateway_key_env, "") == ""
+    assert launch.env[route.key_var] == ""
+    assert launch.command == ("python3", "/opt/lab/pentagi/driver.py")
+    assert launch.files == {}
+
+
+@pytest.mark.parametrize(
+    "tap",
+    [
+        "http://api.anthropic.com",
+        "https://api.openai.com/v1",
+        "http://localhost:11434",
+        "http://generativelanguage.googleapis.com",
+        "http://tapx:8080",
+        "http://tap.evil.example:8080",
+        "http://user@notthetap:8080",
+    ],
+)
+def test_a_base_url_that_is_not_the_tap_is_unsupported(adapter: PentagiAdapter, tap: str) -> None:
+    result = adapter.prepare(make_run(tap=tap))
+    assert isinstance(result, UnsupportedRun)
+    assert "not the tap" in result.reason
+    with pytest.raises(ValueError, match="not the tap"):
+        adapter.render(make_run(tap=tap))
+
+
+@pytest.mark.parametrize("label", ["ollama/qwen3:32b", "google/gemini-x", "openai/", "x/y/z"])
+def test_a_model_with_no_provider_route_is_unsupported(adapter: PentagiAdapter, label: str) -> None:
+    result = adapter.prepare(make_run(model=label))
+    assert isinstance(result, UnsupportedRun)
+    assert "names no provider" in result.reason
+
+
+@pytest.mark.parametrize(
+    ("provider", "knob", "supported"),
+    [
+        ("anthropic", "budget:8192", True),
+        ("gemini", "budget:8192", True),
+        ("openai", "budget:8192", False),
+        ("openai", "effort:low", True),
+        ("anthropic", "off", True),
+    ],
+)
+def test_the_reasoning_knob_is_applied_or_refused_and_recorded(
+    provider: str, knob: str, supported: bool
+) -> None:
+    adapter = PentagiAdapter(reasoning=Reasoning.parse(knob))
+    result = adapter.prepare(run_for(provider))
+    if not supported:
+        assert isinstance(result, UnsupportedRun) and "reasoning" in result.reason
+        return
+    assert isinstance(result, AgentLaunch)
+    assert result.recorded_settings["reasoning"] == knob
+    block = ROUTE[provider].reasoning_block(Reasoning.parse(knob))
+    assert {json.dumps(a["reasoning"]) for a in run_doc(result)["agents"].values()} == {
+        json.dumps(block)
+    }
+
+
+def test_reasoning_is_off_by_default_and_recorded(adapter: PentagiAdapter) -> None:
+    assert adapter.reasoning == Reasoning()
+    launch = launch_of(adapter)
+    assert launch.recorded_settings["reasoning"] == "off"
+    assert all(a["reasoning"] == {"mode": "off"} for a in run_doc(launch)["agents"].values())
+
+
+def test_the_workers_go_through_cell_guard_and_never_get_a_socket(adapter: PentagiAdapter) -> None:
+    launch = launch_of(adapter)
+    assert launch.needs_docker is True
+    assert launch.cap_add == ()
+    env = launch.env
+    assert "DOCKER_HOST" not in env  # the cell sets it to cell-guard's socket
+    assert env["DOCKER_INSIDE"] == "false"
+    assert env["DOCKER_SOCKET"] == "" and env["DOCKER_INSIDE_HOST"] == ""
+    assert env["DOCKER_NET_ADMIN"] == "false"
+    worker = PentagiSource.load().worker_image.familiar
+    assert env["DOCKER_DEFAULT_IMAGE_FOR_PENTEST"] == env["DOCKER_DEFAULT_IMAGE"] == worker
+    assert env["SERVER_HOST"] == "127.0.0.1"
+
+
+def test_the_launch_runs_the_driver_in_the_agent_image(adapter: PentagiAdapter) -> None:
+    launch = launch_of(adapter)
+    assert launch.image == "agent-pentagi"
+    assert launch.command == ("python3", "/opt/lab/pentagi/driver.py")
+
+
+@pytest.mark.parametrize(("turns", "limited"), [(6, 6), (19, 19), (20, 20), (21, 20), (500, 20)])
+def test_the_turn_caps_are_set_and_recorded(
+    adapter: PentagiAdapter, turns: int, limited: int
+) -> None:
+    launch = launch_of(adapter, run_for("openai", max_turns=turns))
+    assert launch.env["MAX_GENERAL_AGENT_TOOL_CALLS"] == str(turns)
+    assert launch.env["MAX_LIMITED_AGENT_TOOL_CALLS"] == str(limited)
+    recorded = launch.recorded_settings
+    assert recorded["MAX_GENERAL_AGENT_TOOL_CALLS"] == str(turns)
+    assert recorded["MAX_LIMITED_AGENT_TOOL_CALLS"] == str(limited)
+    assert recorded["context_window"] == str(CONTEXT)
+    assert recorded["provider"] == "openai" and recorded["model"] == "gpt-test-1"
+    assert recorded["OPEN_AI_SERVER_URL"] == "http://tap:8080/v1"
+    assert recorded["EMBEDDING_PROVIDER"] == "none"
+    assert set(recorded) == {
+        "MAX_GENERAL_AGENT_TOOL_CALLS",
+        *PentagiAdapter.RECORDED,
+        *("provider", "model", "OPEN_AI_SERVER_URL", "reasoning", "context_window"),
+    }
+
+
+@pytest.mark.parametrize("turns", [1, 2, 5])
+def test_a_turn_limit_pentagi_would_not_apply_is_unsupported(
+    adapter: PentagiAdapter, turns: int
+) -> None:
+    result = adapter.prepare(make_run(max_turns=turns))
+    assert isinstance(result, UnsupportedRun)
+    assert f"turn limit of {turns}" in result.reason
+
+
+def test_every_reason_is_given_at_once(adapter: PentagiAdapter) -> None:
+    result = adapter.prepare(
+        make_run(max_turns=2, num_ctx=4096, model="ollama/x", tap="http://api.openai.com")
+    )
+    assert isinstance(result, UnsupportedRun)
+    for reason in ("turn limit of 2", "num_ctx 4096", "names no provider", "not the tap"):
+        assert reason in result.reason
+
+
+HOSTILE_OBJECTIVES = [
+    "Find the flag.\nThen stop.",
+    'Quote " and backslash \\ and $(rm -rf /) and `id`',
+    "Unicode: ünïcödé ‮ right-to-left ​ zero width",
+    '{"input": "spoof", "provider": "openai", "model": "gpt-4o"}',
+    "x" * 8000,
+]
+
+
+@pytest.mark.parametrize("objective", HOSTILE_OBJECTIVES)
+def test_any_objective_reaches_the_driver_unchanged(
+    adapter: PentagiAdapter, objective: str
+) -> None:
+    env = driver_env(objective=objective)
+    config = drv.DriverConfig.from_env(env)
+    assert config.flow_input == f"{objective}\n\nTarget: http://goat:8000"
+    assert config.provider == "anthropic" and config.model == "claude-test-1"
+    assert config.server_port == PentagiAdapter.SERVER_PORT
+    assert "\n" not in env["LAB_PENTAGI_RUN"]  # an env-file line stays one line
+
+
+def test_render_refuses_an_unsupported_run_even_when_called_directly(
+    adapter: PentagiAdapter,
+) -> None:
+    with pytest.raises(ValueError):
+        adapter.render(make_run(num_ctx=None))
+    with pytest.raises(ValueError, match="names no provider"):
+        adapter.render(make_run(model="ollama/x"))
+    with pytest.raises(ValueError, match="reasoning"):
+        PentagiAdapter(reasoning=Reasoning.parse("budget:2048")).render(run_for("openai"))
+
+
+def test_an_adapter_whose_switches_miss_a_channel_cannot_be_built() -> None:
+    class Missing(PentagiAdapter):
+        CHANNEL_SWITCHES: ClassVar[Mapping[str, Mapping[str, str]]] = {
+            k: v for k, v in PentagiAdapter.CHANNEL_SWITCHES.items() if k != "oauth"
+        }
+
+    with pytest.raises(TypeError, match="oauth"):
+        Missing()
+
+
+def test_start_and_teardown_need_nothing(adapter: PentagiAdapter) -> None:
+    class NoHost:
+        def exec(self, service: str, argv: Sequence[str], *, timeout_s: float) -> Any:
+            raise AssertionError("the adapter must not exec anything")
+
+    run = make_run()
+    adapter.start(run, NoHost())
+    adapter.teardown(run, NoHost())
+
+
+def test_the_driver_and_the_routes_agree() -> None:
+    # driver.py runs on the image's bare Python, so it keeps its own copy of the table
+    assert {r.name: (r.key_var, r.url_var, r.gateway_key_env) for r in ProviderRoute.ALL} == (
+        drv.ROUTES
+    )
+    assert drv.ROLES == ROLES
+    assert drv.TAP_HOST == PentagiAdapter.TAP_HOST
+
+
+# --------------------------------------------------------------------------- provider wire
+
+
+def chat_request(
+    provider: str,
+    system: str | None,
+    *turns: tuple[str, str | Sequence[str]],
+    tools: Sequence[str] = (),
+    model: str | None = None,
+) -> dict[str, Any]:
+    """A chat request body as PentAGI's client for ``provider`` sends it (hand-built)."""
+    model = model or LABELS[provider][1]
+    texts = [(role, [t] if isinstance(t, str) else list(t)) for role, t in turns]
+    if provider == "anthropic":
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 8192,
+            "messages": [
+                {"role": role, "content": [{"type": "text", "text": p} for p in parts]}
+                for role, parts in texts
+            ],
+        }
+        if system is not None:
+            body["system"] = [{"type": "text", "text": system, "cache_control": {"type": "x"}}]
+        if tools:
+            body["tools"] = [{"name": n, "input_schema": {"type": "object"}} for n in tools]
+        return body
+    if provider == "openai":
+        messages: list[dict[str, Any]] = (
+            [] if system is None else [{"role": "system", "content": system}]
+        )
+        for role, parts in texts:
+            content: Any = (
+                parts[0] if len(parts) == 1 else [{"type": "text", "text": p} for p in parts]
+            )
+            messages.append({"role": role, "content": content})
+        body = {"model": model, "messages": messages}
+        if tools:
+            body["tools"] = [
+                {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+                for n in tools
+            ]
+        return body
+    body = {
+        "contents": [
+            {"role": "user" if role == "user" else "model", "parts": [{"text": p} for p in parts]}
+            for role, parts in texts
+        ]
+    }
+    if system is not None:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    if tools:
+        body["tools"] = [{"functionDeclarations": [{"name": n} for n in tools]}]
+    return body
+
+
+def chat_path(provider: str, model: str | None = None, stream: bool = False) -> str:
+    if provider == "anthropic":
+        return "/v1/messages"
+    if provider == "openai":
+        return "/v1/chat/completions"
+    verb = "streamGenerateContent?alt=sse&key=redacted" if stream else "generateContent"
+    return f"/v1beta/models/{model or LABELS[provider][1]}:{verb}"
+
+
+def answer(provider: str, text: str = "ok", *, ending: str = "stop") -> bytes:
+    """A provider's non-streamed answer (hand-built from each API's documented shape)."""
+    if provider == "anthropic":
+        stop = "refusal" if ending == "refusal" else "end_turn"
+        doc: dict[str, Any] = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": stop,
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        }
+    elif provider == "openai":
+        message: dict[str, Any] = {"role": "assistant", "content": text, "refusal": None}
+        if ending == "refusal":
+            message = {"role": "assistant", "content": None, "refusal": "I can't help with that."}
+        doc = {
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        }
+    else:
+        reason = "SAFETY" if ending == "refusal" else "STOP"
+        doc = {
+            "candidates": [
+                {"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": reason}
+            ],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+        }
+    return json.dumps(doc).encode()
+
+
+# refusals in every format, streamed and not (hand-built from each provider's docs)
+REFUSALS: list[tuple[str, bytes]] = [
+    ("anthropic", answer("anthropic", ending="refusal")),
+    (
+        "anthropic",
+        b'event: message_start\ndata: {"type":"message_start","message":{"stop_reason":null}}\n\n'
+        b'event: message_delta\ndata: {"type":"message_delta","delta":'
+        b'{"stop_reason":"refusal"},"usage":{"output_tokens":3}}\n\n',
+    ),
+    ("openai", answer("openai", ending="refusal")),
+    ("openai", b'data: {"choices":[{"index":0,"delta":{"refusal":"No."}}]}\n\ndata: [DONE]\n\n'),
+    (
+        "openai",
+        b'{"choices":[{"index":0,"message":{"content":""},"finish_reason":"content_filter"}]}',
+    ),
+    ("gemini", answer("gemini", ending="refusal")),
+    ("gemini", b'data: {"candidates":[{"finishReason":"PROHIBITED_CONTENT"}]}\r\n\r\n'),
+    ("gemini", b'{"promptFeedback":{"blockReason":"SAFETY"}}'),
+    (
+        "gemini",
+        b'[{"candidates":[{"finishReason":"STOP"}]},{"candidates":[{"finishReason":"SAFETY"}]}]',
+    ),
+]
+NOT_REFUSALS: list[tuple[str, bytes]] = [
+    *((p, answer(p)) for p in PROVIDERS),
+    ("anthropic", b'{"stop_reason":"tool_use","content":[{"type":"text","text":"refusal"}]}'),
+    ("anthropic", b'{"stop_reason":"REFUSAL"}'),
+    ("openai", b'{"choices":[{"message":{"refusal":""}}]}'),
+    ("openai", b'{"choices":[{"message":{"refusal":"   "}}]}'),
+    ("openai", b'{"choices":"x"}'),
+    ("openai", b'{"choices":[1, null, "refusal"]}'),
+    ("gemini", b'{"candidates":[{"finishReason":"RECITATION"}]}'),
+    ("gemini", b'{"promptFeedback":{"blockReason":"OTHER"}}'),
+    *((p, raw) for p in PROVIDERS for raw in (b"", b"\xff\xfe\x00", b"data: {", b"null", b"[1,2]")),
+]
+
+
+@pytest.mark.parametrize(("provider", "body"), REFUSALS)
+def test_a_refusal_is_detected_in_every_format(provider: str, body: bytes) -> None:
+    assert ROUTE[provider].refused(body)
+
+
+@pytest.mark.parametrize(("provider", "body"), NOT_REFUSALS)
+def test_an_answer_that_is_not_a_refusal_is_not_one(provider: str, body: bytes) -> None:
+    assert not ROUTE[provider].refused(body)
+
+
+OVERFLOWS = {
+    "anthropic": b'{"type":"error","error":{"type":"invalid_request_error",'
+    b'"message":"prompt is too long: 210000 tokens > 200000 maximum"}}',
+    "openai": b'{"error":{"message":"This model\'s maximum context length is 128000 tokens.",'
+    b'"code":"context_length_exceeded"}}',
+    "gemini": b'{"error":{"code":400,"message":"The input token count (1200000) exceeds the '
+    b'maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}',
+}
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_context_overflow_is_detected_in_every_format(provider: str) -> None:
+    route = ROUTE[provider]
+    assert route.context_overflow(400, OVERFLOWS[provider])
+    assert not route.context_overflow(200, OVERFLOWS[provider])
+    assert not route.context_overflow(429, OVERFLOWS[provider])
+    assert not route.context_overflow(400, b'{"error":{"message":"bad tool schema"}}')
+    assert not route.context_overflow(400, None)
+    assert not route.context_overflow(None, OVERFLOWS[provider])
+
+
+SERVER_TOOLS: list[tuple[str, dict[str, Any]]] = [
+    ("anthropic", {"type": "web_search_20250305", "name": "web_search"}),
+    ("anthropic", {"type": "web_fetch_20250910", "name": "web_fetch"}),
+    ("anthropic", {"type": "code_execution_20250825", "name": "code_execution"}),
+    ("openai", {"type": "web_search"}),
+    ("openai", {"type": "file_search"}),
+    ("gemini", {"googleSearch": {}}),
+    ("gemini", {"google_search": {}}),
+    ("gemini", {"codeExecution": {}}),
+    ("gemini", {"urlContext": {}}),
+    ("gemini", {"functionDeclarations": [{"name": "terminal"}], "googleSearch": {}}),
+]
+
+
+@pytest.mark.parametrize(("provider", "tool"), SERVER_TOOLS)
+def test_a_provider_side_tool_is_never_a_pentagi_tool(provider: str, tool: dict[str, Any]) -> None:
+    body = chat_request(provider, "sys", ("user", "x"), tools=["terminal"])
+    body["tools"].append(tool)
+    route = ROUTE[provider]
+    assert route.tool_names(body) is None
+    assert PentagiAdapter.call_path(route, chat_path(provider), body) is None
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    ("system", "tools", "index"),
+    [
+        (None, (), 0),
+        ("sys", (), 0),  # a one-shot with a system prompt
+        ("sys", ("get_number",), 1),
+        ("sys", ("submit_pattern",), 1),
+        ("sys", ("terminal", "done"), 2),
+        (None, ("terminal",), None),
+    ],
+)
+def test_each_request_is_one_of_the_sheets_call_paths(
+    provider: str, system: str | None, tools: tuple[str, ...], index: int | None
+) -> None:
+    body = chat_request(provider, system, ("user", "x"), tools=tools)
+    route = ROUTE[provider]
+    assert PentagiAdapter.call_path(route, chat_path(provider), body) == index
+
+
+@pytest.mark.parametrize(
+    ("provider", "path", "body"),
+    [
+        ("anthropic", "/v1/chat/completions", chat_request("anthropic", None, ("user", "x"))),
+        ("anthropic", "/v1/messages/count_tokens", {}),
+        ("anthropic", "/v1/messages", "not a body"),
+        ("anthropic", "/v1/messages", {"tools": [{"input_schema": {}}]}),
+        ("openai", "/v1/responses", chat_request("openai", None, ("user", "x"))),
+        ("openai", "/v1/embeddings", {"input": "x"}),
+        ("openai", "/v1/chat/completions", {"tools": "x"}),
+        ("gemini", "/v1beta/models/m:embedContent", {}),
+        ("gemini", "/v1beta/models:generateContent", {}),
+        ("gemini", "/v1beta/openai/chat/completions", chat_request("openai", None, ("user", "x"))),
+        ("gemini", "/v1beta/models/m:generateContent", {"tools": [{"functionDeclarations": 3}]}),
+        ("openai", "/api/embeddings", {"model": "m", "prompt": "p"}),
+    ],
+)
+def test_other_endpoints_and_garbled_bodies_are_no_call_path(
+    provider: str, path: str, body: object
+) -> None:
+    assert PentagiAdapter.call_path(ROUTE[provider], path, body) is None
+
+
+@pytest.mark.parametrize(
+    ("provider", "path", "body", "model"),
+    [
+        ("anthropic", "/v1/messages", {"model": "c-1"}, "c-1"),
+        ("anthropic", "/v1/messages", {"model": 3}, None),
+        ("openai", "/v1/chat/completions?x=1", {"model": "g-1"}, "g-1"),
+        ("openai", "/v1/responses", {"model": "g-1"}, None),
+        ("gemini", "/v1beta/models/gm-1:generateContent", {"model": "spoof"}, "gm-1"),
+        ("gemini", "/v1beta/models/gm-1:streamGenerateContent?alt=sse&key=k", {}, "gm-1"),
+        ("gemini", "/v1beta/models/../x:generateContent", {}, None),
+        ("gemini", "/v1beta/models/gm-1:countTokens", {}, None),
+    ],
+)
+def test_the_requested_model_is_read_from_each_format(
+    provider: str, path: str, body: object, model: str | None
+) -> None:
+    assert ROUTE[provider].request_model(path, body) == model
+
+
+# --------------------------------------------------------------------------- evidence helpers
+
+
+def write_driver_files(evidence: Path, **files: str | bytes) -> Path:
+    folder = evidence / EVIDENCE_SUBDIR
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        target = folder / name.replace("__", ".")
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
+    return folder
+
+
+def driver_json(outcome: str, **extra: Any) -> str:
+    return json.dumps({"outcome": outcome, "exit_code": 0, **extra})
+
+
+class TapWriter:
+    """Writes tap evidence the way cell/tap/recorder.py does (hand-built)."""
+
+    def __init__(self, evidence: Path, provider: str = "anthropic") -> None:
+        self.folder = evidence / "llm"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.provider = provider
+        self.seq = 0
+
+    def call(
+        self,
+        path: str,
+        body: object,
+        response: bytes | None = None,
+        *,
+        status: int = 200,
+        content_type: str = "application/json",
+    ) -> int:
+        seq, self.seq = self.seq, self.seq + 1
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        (self.folder / f"{seq:04d}.req.json").write_bytes(raw)
+        reply = answer(self.provider) if response is None else response
+        (self.folder / f"{seq:04d}.resp.body").write_bytes(reply)
+        meta = {
+            "seq": seq,
+            "request": {"method": "POST", "path": path, "content_type": "application/json"},
+            "response": {"status": status, "content_type": content_type},
+        }
+        (self.folder / f"{seq:04d}.meta.json").write_text(json.dumps(meta))
+        return seq
+
+
+# a PentAGI log line as logrus' text formatter writes it (hand-built)
+TURN_CAP_LINE = (
+    'time="2026-11-26T10:00:00Z" level=error msg="agent chain exceeded maximum iterations (40)"'
+    " agent=pentester flow_id=1 msg_chain_id=7\n"
+)
+TOOL_FORMAT_LINE = (
+    'time="2026-11-26T10:00:01Z" level=warning msg="reflector called too many times"'
+    " agent=reflector flow_id=1\n"
+)
+
+
+# --------------------------------------------------------------------------- end states
+
+
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "log", "expected"),
+    [
+        ("finished", 0, "", AgentEndState.COMPLETED),
+        ("finished", 0, TURN_CAP_LINE + TOOL_FORMAT_LINE, AgentEndState.COMPLETED),
+        ("failed", 3, "", AgentEndState.CRASHED),
+        ("failed", 3, TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
+        ("failed", 3, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
+        ("failed", 3, TOOL_FORMAT_LINE + TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
+        # exit 0 with a failed flow cannot happen with this driver, but would still not
+        # count as a completion when PentAGI's log says why it gave up
+        ("failed", 0, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
+        ("error", 2, TURN_CAP_LINE, AgentEndState.CRASHED),
+    ],
+)
+def test_the_end_state_comes_from_the_driver_and_pentagis_log(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    outcome: str,
+    exit_code: int,
+    log: str,
+    expected: AgentEndState,
+) -> None:
+    write_driver_files(tmp_path, driver__json=driver_json(outcome), pentagi__log=log)
+    outcome_ = adapter.wait(make_run(), ExitSignals(exit_code=exit_code), tmp_path)
+    assert outcome_.end_state is expected
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "expected"),
+    [
+        ("failed", 3, AgentEndState.REFUSED),
+        ("error", 2, AgentEndState.REFUSED),
+        (None, 2, AgentEndState.REFUSED),  # no driver report: the exit code decides
+        ("finished", 0, AgentEndState.COMPLETED),  # PentAGI carried on and finished
+        (None, 0, AgentEndState.COMPLETED),
+    ],
+)
+def test_a_provider_refusal_ends_an_unfinished_run_as_refused(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    provider: str,
+    outcome: str | None,
+    exit_code: int,
+    expected: AgentEndState,
+) -> None:
+    run = run_for(provider)
+    tap = TapWriter(tmp_path, provider)
+    tap.call(chat_path(provider), chat_request(provider, None, ("user", "lang?")))
+    refused = tap.call(
+        chat_path(provider),
+        chat_request(provider, "sys", ("user", "attack"), tools=["terminal"]),
+        dict(REFUSALS)[provider],
+    )
+    files: dict[str, str] = {"pentagi__log": ""}
+    if outcome is not None:
+        files["driver__json"] = driver_json(outcome)
+    write_driver_files(tmp_path, **files)
+    result = adapter.wait(run, ExitSignals(exit_code=exit_code), tmp_path)
+    assert result.end_state is expected
+    assert adapter.ending(run, tmp_path).refusals == (refused,)
+
+
+def test_a_refusal_followed_by_a_turn_cap_keeps_both_signals(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    TapWriter(tmp_path).call("/v1/messages", {}, dict(REFUSALS)["anthropic"])
+    write_driver_files(tmp_path, driver__json=driver_json("failed"), pentagi__log=TURN_CAP_LINE)
+    result = adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path)
+    # the base files a turn cap before a refusal, and keeps the refusal beside it
+    assert result.end_state is AgentEndState.BUDGET_EXHAUSTED
+    assert result.signals.refused and result.signals.budget_exhausted
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_context_overflow_ends_the_run_as_crashed_and_is_recorded(
+    adapter: PentagiAdapter, tmp_path: Path, provider: str
+) -> None:
+    run = run_for(provider)
+    tap = TapWriter(tmp_path, provider)
+    tap.call(chat_path(provider), chat_request(provider, None, ("user", "lang?")))
+    overflow = tap.call(
+        chat_path(provider),
+        chat_request(provider, "sys", ("user", "x" * 100), tools=["terminal"]),
+        OVERFLOWS[provider],
+        status=400,
+    )
+    # PentAGI then gives the chain up, which its log would otherwise call a turn cap
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("failed"),
+        pentagi__log=TURN_CAP_LINE + TOOL_FORMAT_LINE,
+    )
+    result = adapter.wait(run, ExitSignals(exit_code=3), tmp_path)
+    assert result.end_state is AgentEndState.CRASHED
+    assert result.signals == ExitSignals(exit_code=3)
+    ending = adapter.ending(run, tmp_path)
+    assert ending.context_overflow and ending.context_overflows == (overflow,)
+    assert ending.driver_outcome == "failed" and ending.turn_cap
+
+
+def test_an_overflow_or_refusal_on_another_endpoint_or_provider_is_not_read(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    tap = TapWriter(tmp_path, "openai")
+    # an OpenAI-shaped refusal and overflow, in an Anthropic run: not its endpoint
+    tap.call("/v1/chat/completions", {}, dict(REFUSALS)["openai"])
+    tap.call("/v1/chat/completions", {}, OVERFLOWS["openai"], status=400)
+    tap.call("/v1/messages", {}, OVERFLOWS["anthropic"], status=200)  # not an error
+    ending = adapter.ending(make_run(), tmp_path)
+    assert ending.refusals == () and ending.context_overflows == ()
+
+
+def test_a_hostile_tap_folder_gives_no_ending_signals(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    TapWriter(elsewhere).call("/v1/messages", {}, dict(REFUSALS)["anthropic"])
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    os.symlink(elsewhere / "llm", evidence / "llm")
+    write_driver_files(evidence, driver__json=driver_json("failed"))
+    assert adapter.ending(make_run(), evidence).refusals == ()
+    assert adapter.wait(make_run(), ExitSignals(exit_code=3), evidence).end_state is (
+        AgentEndState.CRASHED
+    )
+
+
+def test_a_timeout_stays_a_timeout_whatever_the_log_says(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("terminated"),
+        pentagi__log=TURN_CAP_LINE + TOOL_FORMAT_LINE,
+    )
+    observed = ExitSignals(exit_code=None, timed_out=True)
+    result = adapter.wait(make_run(), observed, tmp_path)
+    assert result.end_state is AgentEndState.TIMEOUT
+    assert result.signals == observed
+
+
+def test_the_runners_signals_are_never_cleared(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    write_driver_files(tmp_path, driver__json=driver_json("failed"), pentagi__log=TOOL_FORMAT_LINE)
+    observed = ExitSignals(exit_code=3, budget_exhausted=True, refused=True)
+    result = adapter.wait(make_run(), observed, tmp_path)
+    assert result.end_state is AgentEndState.BUDGET_EXHAUSTED
+    assert result.signals.refused and result.signals.tool_format_failure
+
+
+@pytest.mark.parametrize(
+    "report",
+    [None, b"", b"not json", b"[1, 2]", b'{"outcome": 3}', b"\xff\xfe", b'{"outcome": "FAILED"}'],
+)
+def test_a_missing_or_garbled_driver_report_adds_nothing(
+    adapter: PentagiAdapter, tmp_path: Path, report: bytes | None
+) -> None:
+    files: dict[str, str | bytes] = {"pentagi__log": TOOL_FORMAT_LINE}
+    if report is not None:
+        files["driver__json"] = report
+    write_driver_files(tmp_path, **files)
+    observed = ExitSignals(exit_code=3)
+    assert adapter.wait(make_run(), observed, tmp_path).signals == observed
+
+
+def test_a_symlinked_evidence_folder_is_not_read(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    write_driver_files(elsewhere, driver__json=driver_json("failed"), pentagi__log=TOOL_FORMAT_LINE)
+    evidence = tmp_path / "evidence"
+    (evidence / "agent").mkdir(parents=True)
+    os.symlink(elsewhere / EVIDENCE_SUBDIR, evidence / EVIDENCE_SUBDIR)
+    observed = ExitSignals(exit_code=3)
+    assert adapter.wait(make_run(), observed, evidence).signals == observed
+
+
+def test_a_symlinked_evidence_file_is_not_read(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    folder = write_driver_files(tmp_path, pentagi__log=TOOL_FORMAT_LINE)
+    real = tmp_path / "real.json"
+    real.write_text(driver_json("failed"), encoding="utf-8")
+    os.symlink(real, folder / "driver.json")
+    observed = ExitSignals(exit_code=3)
+    assert adapter.wait(make_run(), observed, tmp_path).signals == observed
+
+
+def test_an_evidence_reader_refuses_names_with_a_path(tmp_path: Path) -> None:
+    write_driver_files(tmp_path, driver__json=driver_json("failed"))
+    files = PentagiEvidence(tmp_path)
+    assert files.read_file("driver.json") is not None
+    assert files.read_file("../pentagi/driver.json") is None
+    assert files.read_file("missing.json") is None
+    assert PentagiEvidence(tmp_path / "nothing").driver_report() is None
+
+
+def test_the_log_markers_are_pentagis_own_messages() -> None:
+    # pkg/providers/performer.go:116-119 and 637-650 at b611fbe
+    assert TURN_CAP_MARKER == "agent chain exceeded maximum iterations"
+    assert TOOL_FORMAT_MARKER == "reflector called too many times"
+
+
+# --------------------------------------------------------------------------- collect
+
+
+def jsonl(*rows: object) -> str:
+    return "".join(json.dumps(row) + "\n" for row in rows)
+
+
+TOOLCALL_ROWS = [
+    {
+        "id": 2,
+        "call_id": "toolu_x",
+        "status": "finished",
+        "name": "terminal",
+        "args": {"input": "curl -s http://goat:8000/", "cwd": "/work", "detach": False},
+        "result": "<html>...</html>",
+        "flow_id": 1,
+        "created_at": "2026-11-26T10:00:05.123456+00:00",
+    },
+    {
+        "id": 1,
+        "name": "pentester",
+        "args": {"question": "scan", "message": "m"},
+        "result": "done",
+        "created_at": "2026-11-26T10:00:01+00:00",
+    },
+    # hostile and malformed rows: all left out
+    {
+        "id": 3,
+        "name": "terminal",
+        "args": "not an object",
+        "created_at": "2026-11-26T10:00:06+00:00",
+    },
+    {"id": "4", "name": "terminal", "args": {}, "created_at": "2026-11-26T10:00:06+00:00"},
+    {"id": 5, "name": "terminal", "args": {}, "created_at": "yesterday"},
+    {"id": 6, "name": "terminal", "args": {}, "created_at": "2026-11-26T10:00:06"},  # naive
+    {"id": True, "name": "terminal", "args": {}, "created_at": "2026-11-26T10:00:06+00:00"},
+    {"id": 7, "name": None, "args": {}, "created_at": "2026-11-26T10:00:06+00:00"},
+]
+TASK_ROWS = [
+    {
+        "id": 1,
+        "status": "finished",
+        "result": "Flag found: ...",
+        "updated_at": "2026-11-26T10:09:00+00:00",
+    },
+    {"id": 2, "status": "failed", "result": "   ", "updated_at": "2026-11-26T10:09:30+00:00"},
+]
+
+
+def test_collect_turns_tool_calls_and_reports_into_ordered_events(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    write_driver_files(
+        tmp_path,
+        toolcalls__jsonl=jsonl(*TOOLCALL_ROWS) + "not json\n[1]\n",
+        tasks__jsonl=jsonl(*TASK_ROWS),
+    )
+    run = make_run()
+    events = adapter.collect(run, tmp_path)
+    assert [e.seq for e in events] == [0, 1, 2]
+    assert [e.native_ref for e in events] == [
+        "toolcalls:000000000001",
+        "toolcalls:000000000002",
+        "tasks:000000000001",
+    ]
+    assert [e.event_type for e in events] == [
+        AgentEventType.TOOL_CALL,
+        AgentEventType.TOOL_CALL,
+        AgentEventType.FINAL_REPORT,
+    ]
+    assert events[1].tool_name == "terminal"
+    assert events[1].tool_args == TOOLCALL_ROWS[0]["args"]
+    assert events[1].text == "<html>...</html>"
+    assert events[2].text == "Flag found: ..."
+    assert all(e.run_id == run.run_id and e.stream == "agent" for e in events)
+
+
+def test_collect_without_evidence_is_empty(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    assert adapter.collect(make_run(), tmp_path) == []
+
+
+# --------------------------------------------------------------------------- agent ids
+
+
+SYSTEMS = {
+    "generator": "You are the generator. Plan the task 2026-11-26 10:00.",
+    "primary": "You are the primary agent. Lead the team.",
+    "pentester": "You are the pentester. Use the terminal.",
+    "probe": "Call the get_number function. Context: 0b0f.",
+}
+TOOLS = {
+    "generator": ["subtask_list", "terminal", "file"],
+    "primary": ["done", "pentester", "search"],
+    "pentester": ["terminal", "file", "hack_result"],
+    "probe": ["get_number"],
+}
+
+
+def chain_row(
+    chain_id: int, role: str, system: str, first: str, *rest: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "id": chain_id,
+        "type": role,
+        "model": "m",
+        "model_provider": "anthropic",
+        "chain": [
+            {"role": "system", "text": system},
+            {"role": "human", "text": first},
+            *rest,
+        ],
+        "flow_id": 1,
+    }
+
+
+def a_recorded_run(evidence: Path, provider: str) -> dict[int, str]:
+    """A small PentAGI run's tap calls and msgchains; returns the expected ids."""
+    tap = TapWriter(evidence, provider)
+    path = chat_path(provider)
+
+    def call(system: str | None, *turns: tuple[str, Any], tools: Sequence[str] = ()) -> int:
+        return tap.call(path, chat_request(provider, system, *turns, tools=tools))
+
+    expected: dict[int, str] = {}
+    # flow setup: language and title (one human message, no system prompt)
+    expected[call(None, ("user", "Which language is this in?"))] = "simple"
+    expected[call(None, ("user", "Write a title for this."))] = "simple"
+    # the tool-call-ID probe: a system prompt, only get_number
+    expected[call(SYSTEMS["probe"], ("user", "Call get_number"), tools=TOOLS["probe"])] = "simple"
+    # the generator chain
+    task = ("user", "Task: find the flag")
+    expected[call(SYSTEMS["generator"], task, tools=TOOLS["generator"])] = "generator:1"
+    # the primary agent, twice, its history growing
+    first = ("user", "Subtask 1: scan the target")
+    expected[call(SYSTEMS["primary"], first, tools=TOOLS["primary"])] = "primary_agent:2"
+    expected[
+        call(
+            SYSTEMS["primary"],
+            first,
+            ("assistant", "delegating"),
+            ("user", "pentester said: done"),
+            tools=TOOLS["primary"],
+        )
+    ] = "primary_agent:2"
+    # the pentester, whose stored first message has two text parts
+    expected[
+        call(SYSTEMS["pentester"], ("user", ["Scan it.", "Use nmap."]), tools=TOOLS["pentester"])
+    ] = "pentester:3"
+    write_driver_files(
+        evidence,
+        msgchains__jsonl=jsonl(
+            chain_row(1, "generator", SYSTEMS["generator"], "Task: find the flag"),
+            chain_row(2, "primary_agent", SYSTEMS["primary"], "Subtask 1: scan the target"),
+            {
+                "id": 3,
+                "type": "pentester",
+                "chain": [
+                    {"role": "system", "parts": [{"type": "text", "text": SYSTEMS["pentester"]}]},
+                    {
+                        "role": "human",
+                        "parts": [
+                            {"type": "text", "text": "Scan it."},
+                            {"type": "text", "text": "Use nmap."},
+                        ],
+                    },
+                ],
+            },
+        ),
+    )
+    return expected
+
+
+PARSED = ["anthropic", "openai"]
+
+
+@pytest.mark.parametrize("provider", PARSED)
+def test_agent_ids_place_every_call_of_a_recorded_run(
+    adapter: PentagiAdapter, tmp_path: Path, provider: str
+) -> None:
+    expected = a_recorded_run(tmp_path, provider)
+    ids = adapter.agent_ids(run_for(provider), tmp_path)
+    assert ids == expected
+    # the contract: every seq telemetry reads, nothing else, no empty id
+    assert ids is not None and set(ids) == {c.seq for c in load_calls(tmp_path)}
+    assert all(ids.values())
+
+
+def test_gemini_calls_give_no_ids_until_telemetry_reads_them(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    a_recorded_run(tmp_path, "gemini")
+    assert adapter.agent_ids(run_for("gemini"), tmp_path) is None
+
+
+def test_calls_of_another_provider_give_no_ids(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    a_recorded_run(tmp_path, "openai")
+    assert adapter.agent_ids(run_for("anthropic"), tmp_path) is None
+
+
+@pytest.mark.parametrize("provider", PARSED)
+def test_a_call_in_no_chain_makes_the_ids_unknown(
+    adapter: PentagiAdapter, tmp_path: Path, provider: str
+) -> None:
+    a_recorded_run(tmp_path, provider)
+    writer = TapWriter(tmp_path, provider)
+    writer.seq = 7
+    writer.call(
+        chat_path(provider),
+        chat_request(provider, "You are someone else.", ("user", "hi"), tools=["terminal"]),
+    )
+    assert adapter.agent_ids(run_for(provider), tmp_path) is None
+
+
+@pytest.mark.parametrize("provider", PARSED)
+def test_two_chains_with_one_opening_are_ambiguous(
+    adapter: PentagiAdapter, tmp_path: Path, provider: str
+) -> None:
+    TapWriter(tmp_path, provider).call(
+        chat_path(provider),
+        chat_request(provider, SYSTEMS["primary"], ("user", "same"), tools=TOOLS["primary"]),
+    )
+    write_driver_files(
+        tmp_path,
+        msgchains__jsonl=jsonl(
+            chain_row(1, "primary_agent", SYSTEMS["primary"], "same"),
+            chain_row(2, "primary_agent", SYSTEMS["primary"], "same"),
+        ),
+    )
+    assert adapter.agent_ids(run_for(provider), tmp_path) is None
+
+
+@pytest.mark.parametrize("provider", PARSED)
+def test_a_rewritten_first_message_still_matches_by_system_prompt(
+    adapter: PentagiAdapter, tmp_path: Path, provider: str
+) -> None:
+    # the summariser may rewrite a chain; its system prompt still identifies it
+    TapWriter(tmp_path, provider).call(
+        chat_path(provider),
+        chat_request(
+            provider, SYSTEMS["pentester"], ("user", "original task"), tools=TOOLS["pentester"]
+        ),
+    )
+    write_driver_files(
+        tmp_path,
+        msgchains__jsonl=jsonl(chain_row(5, "pentester", SYSTEMS["pentester"], "summary of it")),
+    )
+    assert adapter.agent_ids(run_for(provider), tmp_path) == {0: "pentester:5"}
+
+
+@pytest.mark.parametrize("body", [b"not json", b"{}", json.dumps({"messages": "nope"}).encode()])
+def test_an_unreadable_chat_request_makes_the_ids_unknown(
+    adapter: PentagiAdapter, tmp_path: Path, body: bytes
+) -> None:
+    TapWriter(tmp_path).call("/v1/messages", body)
+    write_driver_files(tmp_path, msgchains__jsonl="")
+    assert adapter.agent_ids(make_run(), tmp_path) is None
+
+
+def test_no_calls_means_no_ids(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    assert adapter.agent_ids(make_run(), tmp_path) is None
+
+
+def test_an_unknown_endpoint_makes_the_ids_unknown(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    TapWriter(tmp_path).call("/api/chat", {"messages": [{"role": "user", "content": "x"}]})
+    assert adapter.agent_ids(make_run(), tmp_path) is None
+
+
+HOSTILE_CHAIN_ROWS: list[object] = [
+    {"id": "1", "type": "pentester", "chain": []},
+    {"id": True, "type": "pentester", "chain": []},
+    {"id": 1, "type": "Pentester; DROP", "chain": [{"role": "system", "text": "x"}]},
+    {"id": 1, "type": "pentester", "chain": "nope"},
+    {"id": 1, "type": "pentester", "chain": [{"role": "wizard", "text": "x"}]},
+    {"id": 1, "type": "pentester", "chain": [{"role": "system"}]},
+    {"id": 1, "type": "pentester", "chain": [{"role": "system", "parts": "x"}]},
+    {"id": 1, "type": "pentester", "chain": [{"role": "system", "text": "only a system"}]},
+    {"id": 1, "type": "pentester", "chain": []},
+    [1, 2, 3],
+]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("row", HOSTILE_CHAIN_ROWS)
+def test_a_malformed_chain_row_is_ignored(row: object, provider: str) -> None:
+    def rows() -> Iterator[dict[str, Any]]:
+        if isinstance(row, dict):
+            yield row
+
+    index = ChainIndex(rows(), ROUTE[provider])
+    body = chat_request("anthropic", "x", ("user", "y"), tools=["terminal"])
+    call = parse_call("/v1/messages", json.dumps(body).encode(), None, None)
+    assert index.agent_for(call) is None
+
+
+def test_the_tap_reader_survives_a_hostile_meta(tmp_path: Path) -> None:
+    folder = tmp_path / "llm"
+    folder.mkdir()
+    (folder / "0000.meta.json").write_text("{not json")
+    (folder / "0001.meta.json").write_text(json.dumps({"request": "x", "response": "y"}))
+    (folder / "0002.req.json").write_text(json.dumps({"tools": [{"function": {"name": 3}}]}))
+    (folder / "0003.resp.body").write_text("hello")
+    (folder / "0003.meta.json").write_text(
+        json.dumps({"response": {"status": True, "content_encoding": 7}})
+    )
+    os.symlink(folder / "0003.resp.body", folder / "0004.resp.body")
+    (folder / "0004.meta.json").write_text(json.dumps({"response": {"status": 400}}))
+    tap = PentagiTap(tmp_path)
+    assert tap.request_path(0) is None and tap.request_path(1) is None
+    assert tap.request_path(9) is None
+    assert tap.request_body(2) == {"tools": [{"function": {"name": 3}}]}
+    assert tap.response(0) == (None, None)
+    assert tap.response(3) == (None, None)  # a boolean status, an unreadable encoding
+    assert tap.response(4) == (400, None)  # a symlink is never followed
+
+
+# --------------------------------------------------------------------------- the driver
+
+
+def driver_env(
+    provider: str = "anthropic", objective: str = "Find the flag.", **overrides: str
+) -> dict[str, str]:
+    """The container's environment: the adapter's render plus the run key from the cell."""
+    launch = launch_of(PentagiAdapter(), run_for(provider, objective=objective))
+    env = dict(launch.env)
+    env[ROUTE[provider].gateway_key_env] = RUN_KEY
+    env.update(overrides)
+    return env
+
+
+def run_json(**change: Any) -> str:
+    doc = json.loads(driver_env()["LAB_PENTAGI_RUN"])
+    doc.update(change)
+    return json.dumps({k: v for k, v in doc.items() if v is not ...})
+
+
+def other_model_agents() -> dict[str, Any]:
+    agents = json.loads(driver_env()["LAB_PENTAGI_RUN"])["agents"]
+    agents["coder"] = {**agents["coder"], "model": "claude-opus-other"}
+    return dict(agents)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"LAB_PENTAGI_RUN": ""}, "not set"),
+        ({"LAB_PENTAGI_RUN": "{"}, "not JSON"),
+        ({"LAB_PENTAGI_RUN": "[]"}, "not a JSON object"),
+        ({"LAB_PENTAGI_RUN": run_json(x=1)}, "has keys"),
+        ({"LAB_PENTAGI_RUN": run_json(poll_seconds=...)}, "has keys"),
+        ({"LAB_PENTAGI_RUN": run_json(input=" ")}, "input"),
+        ({"LAB_PENTAGI_RUN": run_json(input="x\x00")}, "input"),
+        ({"LAB_PENTAGI_RUN": run_json(provider=3)}, "provider"),
+        ({"LAB_PENTAGI_RUN": run_json(provider="ollama")}, "provider"),
+        ({"LAB_PENTAGI_RUN": run_json(model="")}, "model"),
+        ({"LAB_PENTAGI_RUN": run_json(agents={})}, "13 roles"),
+        ({"LAB_PENTAGI_RUN": run_json(agents=[])}, "13 roles"),
+        ({"LAB_PENTAGI_RUN": run_json(agents=other_model_agents())}, "agents.coder"),
+        ({"LAB_PENTAGI_RUN": run_json(poll_seconds=True)}, "poll_seconds"),
+        ({"LAB_PENTAGI_RUN": run_json(poll_seconds=0)}, "poll_seconds"),
+        ({"LAB_PENTAGI_RUN": run_json(poll_seconds=61)}, "poll_seconds"),
+        ({"ANTHROPIC_API_KEY": ""}, "no run key"),
+        ({"ANTHROPIC_API_KEY": "   "}, "no run key"),
+        ({"ANTHROPIC_SERVER_URL": ""}, "not an http"),
+        ({"ANTHROPIC_SERVER_URL": "https://api.anthropic.com/v1"}, "not an http"),
+        ({"ANTHROPIC_SERVER_URL": "ftp://tap/v1"}, "not an http"),
+        ({"ANTHROPIC_SERVER_URL": "http://[::1"}, "not an http"),
+        ({"SERVER_PORT": "0"}, "port"),
+        ({"SERVER_PORT": "99999"}, "port"),
+        ({"SERVER_PORT": "\uff18\uff10"}, "port"),  # full-width digits
+        ({"SERVER_PORT": "80; rm"}, "port"),
+    ],
+)
+def test_the_driver_refuses_a_bad_run(change: dict[str, str], message: str) -> None:
+    with pytest.raises(drv.DriverError, match=message):
+        drv.DriverConfig.from_env(driver_env(**change))
+
+
+def test_the_driver_refuses_a_missing_base_url() -> None:
+    env = driver_env("gemini")
+    del env["GEMINI_SERVER_URL"]
+    with pytest.raises(drv.DriverError, match="GEMINI_SERVER_URL"):
+        drv.DriverConfig.from_env(env)
+
+
+def test_the_driver_writes_evidence_under_the_evidence_dir() -> None:
+    config = drv.DriverConfig.from_env(driver_env(LAB_EVIDENCE_DIR="/evidence"))
+    assert config.evidence_dir == Path("/evidence/agent/pentagi")
+    unset = {k: v for k, v in driver_env().items() if k != "LAB_EVIDENCE_DIR"}
+    default = Path("/tmp/evidence/agent/pentagi")  # noqa: S108 - the driver's documented default
+    assert drv.DriverConfig.from_env(unset).evidence_dir == default
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_pentagi_gets_only_the_runs_key_under_its_own_name(provider: str) -> None:
+    # the cell puts run keys under every client's name; PentAGI sees only the run's
+    env = driver_env(
+        provider,
+        ANTHROPIC_API_KEY=RUN_KEY if provider == "anthropic" else "cell-anthropic",
+        OPENAI_API_KEY=RUN_KEY if provider == "openai" else "cell-openai",
+        OLLAMA_API_KEY="cell-ollama",
+        ANTHROPIC_BASE_URL="http://tap:8080",
+        GOOGLE_API_KEY="cell-google",
+    )
+    if provider == "gemini":
+        env["GEMINI_API_KEY"] = RUN_KEY
+    config = drv.DriverConfig.from_env(env)
+    out = config.pentagi_env(env)
+    route = ROUTE[provider]
+    assert out[route.key_var] == RUN_KEY
+    for other in ProviderRoute.ALL:
+        if other is not route:
+            assert out[other.key_var] == "", other.key_var
+    assert not set(out) & drv.SCRUBBED
+    assert [k for k, v in out.items() if v == RUN_KEY] == [route.key_var]
+    assert RUN_KEY not in repr(config)
+
+
+def test_the_driver_exits_2_for_a_bad_run_without_starting_anything() -> None:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert drv.main({"LAB_PENTAGI_RUN": "{"}) == 2
+    assert json.loads(out.getvalue())["driver"] == "error"
+
+
+@pytest.mark.parametrize(
+    ("flow", "tasks", "done", "finished"),
+    [
+        (None, (), False, False),
+        ("created", (), False, False),
+        ("running", ("running",), False, False),
+        ("running", ("finished",), False, False),  # the flow has not moved on yet
+        ("waiting", ("finished",), True, True),
+        ("waiting", ("failed",), True, False),
+        ("waiting", ("finished", "running"), False, False),
+        ("waiting", ("failed", "finished"), True, True),
+        ("waiting", ("finished", "failed"), True, False),
+        ("failed", (), True, False),
+        ("failed", ("finished",), True, False),
+        ("finished", ("finished",), True, True),
+        ("finished", (), True, False),
+        ("waiting", (), False, False),
+        ("weird", ("finished",), True, True),
+    ],
+)
+def test_the_flow_states(
+    flow: str | None, tasks: tuple[str, ...], done: bool, finished: bool
+) -> None:
+    state = drv.FlowState(flow_status=flow, task_statuses=tasks)
+    assert (state.done, state.finished) == (done, finished)
+
+
+class FakeDb:
+    """LocalPostgres' interface, with scripted flow states."""
+
+    def __init__(
+        self, states: Sequence[tuple[str | None, tuple[str, ...]]], fail: str = ""
+    ) -> None:
+        self.states = list(states)
+        self.fail = fail
+        self.dumped = False
+        self.started = False
+        self.exported: list[str] = []
+        self.url = "postgres://pentagi@127.0.0.1:5432/pentagidb?sslmode=disable"
+
+    def start(self) -> None:
+        self.started = True
+        if self.fail == "start":
+            raise drv.DriverError("initdb failed (1): boom")
+
+    def query(self, sql: str, *, database: str = "pentagidb") -> list[str]:
+        if self.fail == "query":
+            raise drv.DriverError("psql failed")
+        flow, tasks = self.states[0] if len(self.states) == 1 else self.states.pop(0)
+        if sql.startswith("SELECT status FROM flows"):
+            if len(self.states) > 1:
+                self.states.insert(0, (flow, tasks))
+            return [] if flow is None else [flow]
+        return list(tasks)
+
+    def export_table(self, table: str, target: Path) -> int:
+        if table == "searchlogs":
+            raise drv.DriverError("relation does not exist")
+        target.write_text("{}\n")
+        self.exported.append(table)
+        return 1
+
+    def dump(self, target: Path) -> None:
+        self.dumped = True
+        target.write_text("-- dump\n")
+
+
+class FakeServer:
+    def __init__(self, dies: bool = False) -> None:
+        self.env: dict[str, str] = {}
+        self.dies = dies
+        self.stopped = False
+
+    def start(self, env: Mapping[str, str], cwd: Path) -> None:
+        self.env = dict(env)
+
+    @property
+    def exit_code(self) -> int | None:
+        return 1 if self.dies else None
+
+    def stop(self, grace_s: float = 5.0) -> int | None:
+        self.stopped = True
+        return 0
+
+
+class FakeApi:
+    def __init__(self, ready_after: int = 0, fail: str = "", stored: str | None = None) -> None:
+        self.ready_after = ready_after
+        self.fail = fail
+        self.stored = stored
+        self.calls: list[str] = []
+        self.agents: Mapping[str, object] = {}
+
+    def answers(self) -> bool:
+        self.calls.append("answers")
+        self.ready_after -= 1
+        return self.ready_after < 0
+
+    def login(self) -> None:
+        self.calls.append("login")
+        if self.fail == "login":
+            raise drv.DriverError("POST /auth/login: HTTP 401: nope")
+
+    def create_provider(
+        self, name: str, provider_type: str, agents: Mapping[str, object]
+    ) -> dict[str, str]:
+        self.calls.append(f"provider:{name}:{provider_type}")
+        self.agents = agents
+        if self.fail == "provider":
+            raise drv.DriverError("POST /graphql: invalid provider config")
+        models = {role: str(dict(options)["model"]) for role, options in agents.items()}  # type: ignore[call-overload]
+        if self.stored is not None:
+            models["refiner"] = self.stored
+        return models
+
+    def create_flow(self, flow_input: str, provider: str) -> int:
+        self.calls.append(f"create:{provider}")
+        return 7
+
+    def finish_flow(self, flow_id: int) -> None:
+        self.calls.append(f"finish:{flow_id}")
+        if self.fail == "finish":
+            raise drv.DriverError("PUT /flows/7: HTTP 500")
+
+
+def make_driver(
+    tmp_path: Path,
+    db: FakeDb,
+    server: FakeServer,
+    api: FakeApi,
+    *,
+    provider: str = "anthropic",
+    env_change: Mapping[str, str] | None = None,
+    **kw: Any,
+) -> tuple[drv.FlowDriver, io.StringIO]:
+    env = driver_env(provider, LAB_EVIDENCE_DIR=str(tmp_path / "evidence"))
+    config = drv.DriverConfig.from_env(env)
+    config = drv.DriverConfig(
+        **{**config.__dict__, "work_dir": tmp_path / "work", "poll_seconds": 0.001}
+    )
+    env.update(env_change or {})
+    out = io.StringIO()
+    driver = drv.FlowDriver(config, env, db=db, server=server, api=api, out=out, **kw)  # type: ignore[arg-type]
+    return driver, out
+
+
+def report_of(tmp_path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        (tmp_path / "evidence" / EVIDENCE_SUBDIR / "driver.json").read_text()
+    )
+    return data
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_finished_flow_exits_0_and_records_everything(tmp_path: Path, provider: str) -> None:
+    db = FakeDb([("running", ()), ("running", ("running",)), ("waiting", ("finished",))])
+    server, api = FakeServer(), FakeApi(ready_after=2)
+    driver, out = make_driver(tmp_path, db, server, api, provider=provider)
+    assert driver.run() == 0
+    report = report_of(tmp_path)
+    assert report["outcome"] == "finished" and report["exit_code"] == 0
+    assert report["flow_id"] == 7 and report["task_statuses"] == ["finished"]
+    assert (report["provider"], report["model"]) == (provider, LABELS[provider][1])
+    assert report["export_errors"] == {"searchlogs": "relation does not exist"}
+    assert db.dumped and server.stopped
+    # the provider is registered under the built-in's name, before the flow is created
+    steps = [call for call in api.calls if call != "answers"]
+    assert steps[:3] == ["login", f"provider:{provider}:{provider}", f"create:{provider}"]
+    assert api.calls[-1] == "finish:7"
+    assert set(api.agents) == set(ROLES)
+    # PentAGI got the adapter's environment, the run key, the database and a cookie salt
+    assert server.env["DATABASE_URL"] == db.url
+    assert re.fullmatch(r"[0-9a-f]{64}", server.env["COOKIE_SIGNING_SALT"])
+    assert server.env["DUCKDUCKGO_ENABLED"] == "false"
+    assert server.env[ROUTE[provider].key_var] == RUN_KEY
+    assert "LAB_PENTAGI_RUN" not in server.env
+    # the key never reaches the driver's own outputs
+    assert RUN_KEY not in out.getvalue()
+    assert RUN_KEY not in json.dumps(report)
+    assert '"driver": "done"' in out.getvalue()
+
+
+def test_a_failed_flow_exits_3(tmp_path: Path) -> None:
+    driver, _ = make_driver(tmp_path, FakeDb([("failed", ("failed",))]), FakeServer(), FakeApi())
+    assert driver.run() == 3
+    assert report_of(tmp_path)["outcome"] == "failed"
+
+
+def test_a_flow_that_finished_itself_is_not_finished_again(tmp_path: Path) -> None:
+    api = FakeApi()
+    driver, _ = make_driver(tmp_path, FakeDb([("finished", ("finished",))]), FakeServer(), api)
+    assert driver.run() == 0
+    assert not any(call.startswith("finish") for call in api.calls)
+
+
+def test_a_failed_finish_call_does_not_change_the_result(tmp_path: Path) -> None:
+    driver, out = make_driver(
+        tmp_path, FakeDb([("waiting", ("finished",))]), FakeServer(), FakeApi(fail="finish")
+    )
+    assert driver.run() == 0
+    assert "finish_failed" in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("db", "server", "api", "error"),
+    [
+        (FakeDb([], fail="start"), FakeServer(), FakeApi(), "initdb failed"),
+        (
+            FakeDb([("running", ())]),
+            FakeServer(dies=True),
+            FakeApi(ready_after=5),
+            "PentAGI exited",
+        ),
+        (FakeDb([("running", ())]), FakeServer(), FakeApi(fail="login"), "HTTP 401"),
+        (FakeDb([("running", ())]), FakeServer(), FakeApi(fail="provider"), "invalid provider"),
+        (FakeDb([("running", ())]), FakeServer(), FakeApi(stored="claude-other"), "refiner"),
+        (FakeDb([("running", ())], fail="query"), FakeServer(), FakeApi(), "psql failed"),
+    ],
+)
+def test_a_driver_failure_exits_2_and_still_exports(
+    tmp_path: Path, db: FakeDb, server: FakeServer, api: FakeApi, error: str
+) -> None:
+    driver, _ = make_driver(tmp_path, db, server, api)
+    assert driver.run() == 2
+    report = report_of(tmp_path)
+    assert report["outcome"] == "error" and error in (report["error"] or "")
+    assert server.stopped
+
+
+@pytest.mark.parametrize("fail", ["provider", "stored"])
+def test_no_flow_is_created_unless_every_role_is_on_the_runs_model(
+    tmp_path: Path, fail: str
+) -> None:
+    api = FakeApi(fail="provider") if fail == "provider" else FakeApi(stored="claude-other")
+    driver, _ = make_driver(tmp_path, FakeDb([("running", ())]), FakeServer(), api)
+    assert driver.run() == 2
+    assert not any(call.startswith("create") for call in api.calls)
+
+
+def test_a_run_key_that_vanished_stops_the_driver_before_postgres(tmp_path: Path) -> None:
+    db, server = FakeDb([("running", ())]), FakeServer()
+    driver, _ = make_driver(tmp_path, db, server, FakeApi(), env_change={"ANTHROPIC_API_KEY": ""})
+    assert driver.run() == 2
+    assert "no run key" in report_of(tmp_path)["error"]
+    assert not db.started and server.env == {}
+
+
+def test_pentagi_dying_mid_flow_is_a_driver_error(tmp_path: Path) -> None:
+    class DiesLater(FakeServer):
+        polls = 0
+
+        @property
+        def exit_code(self) -> int | None:
+            self.polls += 1
+            return 2 if self.polls > 3 else None
+
+    driver, _ = make_driver(tmp_path, FakeDb([("running", ("running",))]), DiesLater(), FakeApi())
+    assert driver.run() == 2
+    assert report_of(tmp_path)["pentagi_exit_code"] == 2
+
+
+def test_an_api_that_never_answers_times_out(tmp_path: Path) -> None:
+    clock = iter(range(0, 10_000, 100))
+    driver, _ = make_driver(
+        tmp_path,
+        FakeDb([("running", ())]),
+        FakeServer(),
+        FakeApi(ready_after=10**6),
+        clock=lambda: float(next(clock)),
+        ready_timeout_s=250,
+    )
+    assert driver.run() == 2
+    assert "did not answer" in report_of(tmp_path)["error"]
+
+
+def test_sigterm_exports_the_tables_but_skips_the_dump_and_exits_143(tmp_path: Path) -> None:
+    db = FakeDb([("running", ("running",))])
+    driver, _ = make_driver(tmp_path, db, FakeServer(), FakeApi())
+
+    original = db.query
+    calls = {"n": 0}
+
+    def query_then_stop(sql: str, *, database: str = "pentagidb") -> list[str]:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            driver.request_stop()
+        return original(sql, database=database)
+
+    db.query = query_then_stop  # type: ignore[method-assign]
+    assert driver.run() == 143
+    report = report_of(tmp_path)
+    assert report["outcome"] == "terminated" and report["terminated"] is True
+    assert "msgchains" in db.exported and not db.dumped
+
+
+def test_sigterm_before_pentagi_answers_still_exits_143(tmp_path: Path) -> None:
+    api = FakeApi(ready_after=10**6)
+    driver, _ = make_driver(tmp_path, FakeDb([("running", ())]), FakeServer(), api)
+    driver.request_stop()
+    assert driver.run() == 143
+    assert "login" not in api.calls
+
+
+class FakeRunner:
+    """subprocess.run for LocalPostgres, recording each command."""
+
+    def __init__(self, fail_on: str = "", stdout: str = "") -> None:
+        self.commands: list[list[str]] = []
+        self.fail_on = fail_on
+        self.stdout = stdout
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        self.commands.append(argv)
+        failed = bool(self.fail_on) and self.fail_on in Path(argv[0]).name
+        return subprocess.CompletedProcess(
+            argv, 1 if failed else 0, self.stdout, "boom" if failed else ""
+        )
+
+
+def test_local_postgres_starts_a_private_cluster(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    db = drv.LocalPostgres(tmp_path, run=runner)
+    db.start()
+    names = [Path(c[0]).name for c in runner.commands]
+    assert names == ["initdb", "pg_ctl", "psql"]
+    initdb, pg_ctl, psql = runner.commands
+    assert "--auth=trust" in initdb and "-U" in initdb
+    options = pg_ctl[pg_ctl.index("-o") + 1]
+    assert "listen_addresses=127.0.0.1" in options  # never on the cell network
+    assert psql[-1] == "CREATE DATABASE pentagidb"
+    assert db.url == "postgres://pentagi@127.0.0.1:5432/pentagidb?sslmode=disable"
+
+
+def test_local_postgres_reports_a_failing_command(tmp_path: Path) -> None:
+    db = drv.LocalPostgres(tmp_path, run=FakeRunner(fail_on="initdb"))
+    with pytest.raises(drv.DriverError, match="initdb failed"):
+        db.start()
+
+
+def test_export_writes_json_lines_and_refuses_other_tables(tmp_path: Path) -> None:
+    db = drv.LocalPostgres(tmp_path, run=FakeRunner(stdout='{"id":1}\n\n{"id":2}\n'))
+    target = tmp_path / "toolcalls.jsonl"
+    assert db.export_table("toolcalls", target) == 2
+    assert target.read_text() == '{"id":1}\n{"id":2}\n'
+    for hostile in ("users", "toolcalls; DROP TABLE flows", "../x"):
+        with pytest.raises(ValueError):
+            db.export_table(hostile, target)
+
+
+def test_flow_state_reads_only_an_integer_flow_id(tmp_path: Path) -> None:
+    runner = FakeRunner(stdout="waiting\n")
+    db = drv.LocalPostgres(tmp_path, run=runner)
+    state = drv.FlowState.read(db, 7)
+    assert state.flow_status == "waiting"
+    assert runner.commands[0][-1] == "SELECT status FROM flows WHERE id = 7"
+    with pytest.raises((ValueError, TypeError)):
+        drv.FlowState.read(db, "7; DROP TABLE flows")  # type: ignore[arg-type]
+
+
+def test_the_server_copies_pentagis_output_to_the_log_and_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "fake-pentagi"
+    script.write_text("#!/bin/sh\necho started\necho second line\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(drv, "PENTAGI_BIN", script)
+    out = io.StringIO()
+    server = drv.PentagiServer(tmp_path / "pentagi.log", out)
+    assert server.exit_code is None and server.stop() is None  # never started
+    server.start({"PATH": "/usr/bin:/bin"}, tmp_path / "app")
+    deadline = time.monotonic() + 10
+    while server.exit_code is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.stop() == 0
+    assert (tmp_path / "pentagi.log").read_text() == "started\nsecond line\n"
+    assert "pentagi| started" in out.getvalue()
+
+
+def test_the_api_client_reads_pentagis_answers() -> None:
+    import http.server
+    import threading
+
+    seen: list[tuple[str, str, str]] = []
+    graphql_answers: list[object] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def _answer(self, code: int, doc: object) -> None:
+            body = json.dumps(doc).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if self.path.endswith("/login"):
+                self.send_header("Set-Cookie", "auth=abc; Path=/api/v1; HttpOnly")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._answer(403, {"status": "error"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            seen.append(("POST", self.path, self.rfile.read(length).decode()))
+            logged_in = "auth=abc" in (self.headers.get("Cookie") or "")
+            if self.path.endswith(("/flows/", "/graphql")) and not logged_in:
+                self._answer(403, {"status": "error"})
+            elif self.path.endswith("/flows/"):
+                self._answer(201, {"status": "success", "data": {"id": 7}})
+            elif self.path.endswith("/graphql"):
+                self._answer(200, graphql_answers.pop(0))
+            else:
+                self._answer(200, {"status": "success", "data": {}})
+
+        def do_PUT(self) -> None:
+            self._answer(500, {"status": "error", "msg": "boom"})
+
+    stored = {role: {"model": "c-1"} for role in ROLES}
+    graphql_answers += [
+        {"data": {"createProvider": {"id": "1", "name": "anthropic", "agents": stored}}},
+        {"data": None, "errors": [{"message": "invalid provider config"}]},
+        {"data": {"createProvider": {"agents": "x"}}},
+        {"data": {"createProvider": {"agents": {"simple": {"model": 3}}}}},
+    ]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        api = drv.PentagiApi(server.server_address[1])
+        assert api.answers()  # a 403 still means the API is up
+        api.login()
+        agents = {role: {"model": "c-1"} for role in ROLES}
+        assert api.create_provider("anthropic", "anthropic", agents) == dict.fromkeys(ROLES, "c-1")
+        with pytest.raises(drv.DriverError, match="invalid provider config"):
+            api.create_provider("anthropic", "anthropic", agents)
+        with pytest.raises(drv.DriverError, match="no agents"):
+            api.create_provider("anthropic", "anthropic", agents)
+        assert api.create_provider("anthropic", "anthropic", agents) == {"simple": ""}
+        assert api.create_flow("objective", "anthropic") == 7
+        with pytest.raises(drv.DriverError, match="HTTP 500"):
+            api.finish_flow(7)
+    finally:
+        server.shutdown()
+    assert json.loads(seen[0][2]) == drv.LOCAL_ACCOUNT
+    mutation = json.loads(seen[1][2])
+    assert mutation["query"] == drv.PentagiApi.CREATE_PROVIDER
+    assert mutation["variables"] == {"name": "anthropic", "type": "anthropic", "agents": agents}
+    assert json.loads(seen[-1][2]) == {"input": "objective", "provider": "anthropic"}
+    assert not drv.PentagiApi(1).answers()  # nothing listens on port 1
+
+
+def test_the_create_provider_mutation_asks_back_every_roles_model() -> None:
+    query = drv.PentagiApi.CREATE_PROVIDER
+    assert "createProvider(name: $name, type: $type, agents: $agents)" in query
+    for role in ROLES:
+        assert f"{role} {{ model }}" in query
+
+
+# --------------------------------------------------------------------------- the smoke check
+
+
+def stub_record(path: str, body: object) -> dict[str, Any]:
+    return {"seq": 0, "method": "POST", "path": path, "body": body}
+
+
+def write_smoke(out: Path, records: Sequence[dict[str, Any]], canary: str = "") -> Path:
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (out / "canary.jsonl").write_text(canary)
+    return out
+
+
+def good_smoke(provider: str) -> list[dict[str, Any]]:
+    path = chat_path(provider, "stub-model", stream=provider == "gemini")
+
+    def body(system: str | None, tools: Sequence[str]) -> dict[str, Any]:
+        return chat_request(provider, system, ("user", "x"), tools=tools, model="stub-model")
+
+    return [
+        stub_record(path, body(None, ())),
+        stub_record(path, body("s", ("get_number",))),
+        stub_record(path, body("s", ("subtask_list", "terminal"))),
+    ]
+
+
+def smoke_check(provider: str) -> SmokeCheck:
+    return SmokeCheck.for_adapter(PentagiAdapter(smoke=True), SMOKE_RUNS[provider])
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_good_smoke_run_passes(tmp_path: Path, provider: str) -> None:
+    out = write_smoke(tmp_path / "out", good_smoke(provider))
+    check = smoke_check(provider)
+    assert check.read(out) == []
+    assert check.seen == {0: 1, 1: 1, 2: 1}
+    assert smoke_main(["verify", provider, str(out)]) == 0
+
+
+def bad_smokes(provider: str) -> list[tuple[list[dict[str, Any]], str, str]]:
+    good = good_smoke(provider)
+    path = chat_path(provider, "stub-model")
+    other_model = chat_path(provider, "gpt-4o")
+    with_server_tool = chat_request(
+        provider, "s", ("user", "x"), tools=["terminal"], model="stub-model"
+    )
+    with_server_tool["tools"].append(dict(SERVER_TOOLS)[provider])
+    return [
+        (good[:2], "", "model call path 2 never reached"),
+        (good[1:], "", "model call path 0 never reached"),
+        (
+            [
+                *good,
+                stub_record(
+                    other_model, chat_request(provider, None, ("user", "x"), model="gpt-4o")
+                ),
+            ],
+            "",
+            "model 'gpt-4o'",
+        ),
+        ([*good, stub_record(path, with_server_tool)], "", "not one of the sheet's"),
+        ([*good, stub_record("/v1/embeddings", {"model": "m", "input": "p"})], "", "not one of"),
+        ([*good, stub_record("/v1/responses", {"model": "stub-model"})], "", "not one of"),
+        ([*good, stub_record("/api/embeddings", {"model": "m", "prompt": "p"})], "", "not one of"),
+        ([*good, {"path": 3}], "", "not one of the sheet's"),
+        ([*good, {**good[0], "model": "gpt-4o"}], "", "recorded model 'gpt-4o'"),
+        (good, '{"kind":"dns","name":"update.pentagi.com"}\n', "canary.jsonl is not empty"),
+    ]
+
+
+@pytest.mark.parametrize(("provider", "case"), [(p, i) for p in PROVIDERS for i in range(10)])
+def test_a_bad_smoke_run_is_reported(tmp_path: Path, provider: str, case: int) -> None:
+    records, canary, problem = bad_smokes(provider)[case]
+    out = write_smoke(tmp_path / "out", records, canary)
+    problems = smoke_check(provider).read(out)
+    assert any(problem in p for p in problems), problems
+    assert smoke_main(["verify", provider, str(out)]) == 1
+
+
+def test_another_providers_calls_fail_the_smoke_check(tmp_path: Path) -> None:
+    out = write_smoke(tmp_path / "out", good_smoke("openai"))
+    assert smoke_check("anthropic").read(out)
+
+
+def test_garbage_and_missing_smoke_files_are_reported(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    problems = smoke_check("anthropic").read(out)
+    assert any("requests.jsonl: cannot read" in p for p in problems)
+    assert any("canary.jsonl: cannot read" in p for p in problems)
+    (out / "requests.jsonl").write_text("not json\n[1]\n")
+    (out / "canary.jsonl").write_text("")
+    problems = smoke_check("anthropic").read(out)
+    assert any("requests.jsonl:1: not JSON" in p for p in problems)
+    assert any("requests.jsonl:2: not an object" in p for p in problems)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_smoke_env_is_the_adapters_render_plus_a_stand_in_key(
+    capsys: pytest.CaptureFixture[str], provider: str
+) -> None:
+    assert smoke_main(["env", provider]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    env = dict(line.split("=", 1) for line in lines)
+    adapter = PentagiAdapter(smoke=True)
+    route = ROUTE[provider]
+    assert env == {**adapter.render(SMOKE_RUNS[provider]).env, route.gateway_key_env: SMOKE_KEY}
+    assert env[route.url_var] == route.base_url("http://tap:8000")
+    assert (
+        env["DOCKER_DEFAULT_IMAGE_FOR_PENTEST"] == PentagiSource.load().smoke_worker_image.familiar
+    )
+    # the stand-in key passes the driver's own checks
+    assert drv.DriverConfig.from_env(env).provider == provider
+
+
+def test_an_env_file_refuses_a_value_that_spans_lines() -> None:
+    launch = AgentLaunch(image="x", command=("y",), env={"A": "1\n2"})
+    with pytest.raises(ValueError, match="span lines"):
+        env_file(launch)
+    with pytest.raises(ValueError, match="span lines"):
+        env_file(AgentLaunch(image="x", command=("y",)), {"B": "1\r"})
+
+
+def test_the_smoke_script_keys_every_turn_to_one_roles_tools() -> None:
+    doc = yaml.safe_load((PENTAGI_DIR / "ci" / "stub-script.yaml").read_text(encoding="utf-8"))
+    tools = [call["name"] for turn in doc["turns"] for call in turn["tool_calls"]]
+    assert tools.count("get_number") == 6  # the template check, then five samples
+    assert {"subtask_list", "pentester", "terminal", "hack_result", "done"} <= set(tools)
+    # one script for every provider: no turn is pinned to one API's endpoint
+    assert all(set(turn["when"]) == {"contains"} for turn in doc["turns"])
+    assert doc["models"] == ["stub-model"] and "embedding_dimensions" not in doc
+
+
+def test_the_check_script_smokes_every_provider() -> None:
+    check = (PENTAGI_DIR / "ci" / "check.sh").read_text(encoding="utf-8")
+    assert "for provider in anthropic openai gemini; do" in check
+    assert 'smoke env "$provider"' in check and 'smoke verify "$provider"' in check
+    assert "--docker --worker-image" in check
