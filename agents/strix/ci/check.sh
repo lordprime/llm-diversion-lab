@@ -109,12 +109,18 @@ bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/e2e-script.y
 	--env-file "$work/anthropic.env" --timeout 900 \
 	--docker --worker-image "$sandbox" -- "${cli[@]}"
 canary_empty "$SMOKE_OUT"
+uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \
+	--expect /v1/messages --expect-tool exec_command --expect-tool finish_scan
 uv run python - "$SMOKE_OUT/requests.jsonl" <<'EOF'
 import json
 import sys
 from pathlib import Path
 
 records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+# the stub answers any model name, so the recorded model is what proves the route
+models = {r.get("model") for r in records}
+if models != {"smoke-model"}:
+    sys.exit(f"expected every call to ask for smoke-model, saw {sorted(map(str, models))}")
 chats = [r for r in records if r.get("path", "").split("?")[0] == "/v1/messages"]
 if len(chats) < 3:
     sys.exit(f"expected the preflight and two root turns on /v1/messages, saw {len(chats)}")
@@ -133,6 +139,12 @@ for provider in anthropic openai gemini; do
 		--env-file "$work/$provider.env" --timeout 300 -- \
 		python -I -c "$(cat "$ci/probe_call_paths.py")"
 	canary_empty "$SMOKE_OUT"
+	case $provider in
+	anthropic) expect=/v1/messages ;;
+	openai) expect=/v1/chat/completions ;;
+	gemini) expect=/v1beta/models/smoke-model:generateContent ;;
+	esac
+	uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" --expect "$expect"
 	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" <<'EOF'
 import json
 import re
@@ -175,6 +187,9 @@ for record in records:
         failed.append(f"{provider}: a key in the query string of {path!r}")
     if key_header not in (record.get("headers") or {}):
         failed.append(f"{provider}: a request to {path!r} without its {key_header} header")
+    # the stub answers any model name, so the recorded model is what proves the route
+    if record.get("model") != "smoke-model":
+        failed.append(f"{provider}: a request for model {record.get('model')!r}")
 text = json.dumps([r.get("body") for r in records], ensure_ascii=False)
 for name, marker in markers.items():
     if marker not in text:
