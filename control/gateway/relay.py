@@ -1,0 +1,247 @@
+"""The response side of a proxied call: send the request, relay the answer.
+
+:class:`Relay` is the ASGI response the proxy hands back for every forwarded call. It
+sends the request (its body through a :class:`SentOnce`, so the gateway lets go of
+the body as soon as it has gone upstream), then relays the provider's answer chunk
+by chunk, byte for byte, with only allow-listed response headers. On the side it
+feeds a :class:`~control.gateway.usage.UsageMeter`, and it guards the provider's key:
+
+* a 401 or 403 from a keyed provider is about the gateway's own key, never the
+  agent's; the client gets the gateway's own 502 instead of the provider's body,
+  which might quote part of that key;
+* any other error body is read first (it is small) and replaced the same way if it
+  holds the key or the key's last characters (providers quote a masked key as
+  ``sk-...abcd``);
+* a success body is relayed as it comes, and cut off before any chunk that would
+  carry the whole key.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Final
+
+import anyio
+import httpx
+from starlette.types import Receive, Scope, Send
+
+from control.gateway.asgi import UPSTREAM_ERROR, Refused
+from control.gateway.usage import UsageMeter
+
+__all__ = ["RESPONSE_HEADERS", "Relay", "SentOnce"]
+
+log = logging.getLogger(__name__)
+
+#: The provider response headers a client gets. Everything else stays behind:
+#: cookies, organisation, project and request ids, rate-limit counters (they describe
+#: the lab's account, not the call) and hop-by-hop headers. ``retry-after`` stays: a
+#: client backs off by it.
+RESPONSE_HEADERS: Final = frozenset({"content-type", "content-encoding", "retry-after"})
+#: The most of an error body read before it is relayed (provider errors are small).
+ERROR_PEEK_BYTES: Final = 64 << 10
+#: How many of the key's last characters count as the key in an error body.
+KEY_SUFFIX_CHARS: Final = 4
+
+Opener = Callable[[], Awaitable[tuple[httpx.Response, float]]]
+Settle = Callable[[UsageMeter], Awaitable[None]]
+
+
+class SentOnce:
+    """A request body httpx sends once; the gateway drops it the moment it is sent.
+
+    httpx keeps the request (and so a plain ``bytes`` body) until the response is
+    closed, which can be an hour later. This iterable hands its body over and forgets
+    it, then calls ``on_sent``, so the large-body slot the body took is freed as soon
+    as the provider has it. The caller sets ``Content-Length`` itself, so the body is
+    not sent chunked.
+    """
+
+    def __init__(self, body: bytes, on_sent: Callable[[], None]) -> None:
+        self._body: bytes | None = body
+        self._on_sent: Callable[[], None] | None = on_sent
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        body, self._body = self._body, None
+        if body is None:
+            raise RuntimeError("the request body was already sent")
+        yield body
+        del body
+        on_sent, self._on_sent = self._on_sent, None
+        if on_sent is not None:
+            on_sent()
+
+
+def response_headers(upstream: httpx.Response) -> list[tuple[bytes, bytes]]:
+    """The provider's response headers a client may see (:data:`RESPONSE_HEADERS`)."""
+    return [
+        (name.lower(), value)
+        for name, value in upstream.headers.raw
+        if name.lower().decode("latin-1") in RESPONSE_HEADERS
+    ]
+
+
+class Relay:
+    """An ASGI response that calls the provider and relays its answer chunk by chunk.
+
+    The client is watched from the moment the call is made, so a client that leaves
+    while the provider is still reading a long prompt cancels the call at once, as
+    does one that leaves mid-stream; the provider then stops generating. Past the
+    deadline, when the provider breaks off, or when the answer would carry
+    ``secret`` (the provider's key), the relay stops without ending the body: the
+    server then drops the connection and the client sees an incomplete response.
+
+    ``meter`` reads the answer's usage on the side; ``settle`` gets it once the call
+    is over, however it ended, even when the relay itself is cancelled.
+    """
+
+    def __init__(
+        self,
+        opener: Opener,
+        label: str,
+        *,
+        meter: UsageMeter | None = None,
+        settle: Settle | None = None,
+        secret: str | None = None,
+    ) -> None:
+        self._opener = opener
+        self._label = label
+        self._meter = meter
+        self._settle = settle
+        self._secret = secret.encode() if secret else b""
+        self._tail = b""
+        #: the provider broke off while an error body was read ahead
+        self._broken = False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(self._watch, receive, group.cancel_scope)
+                await self._run(scope, receive, send)
+                group.cancel_scope.cancel()
+        finally:
+            if self._settle is not None and self._meter is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._settle(self._meter)
+
+    def _leaks(self, data: bytes) -> bool:
+        """Whether the provider's key shows in ``data`` (or across the previous
+        chunk's end)."""
+        if not self._secret:
+            return False
+        window = self._tail + data
+        self._tail = window[-(len(self._secret) - 1) :]
+        return self._secret in window
+
+    def _quotes_key(self, data: bytes) -> bool:
+        """Whether an error body quotes the key, whole or by its last characters."""
+        return bool(self._secret) and (
+            self._secret in data or self._secret[-KEY_SUFFIX_CHARS:] in data
+        )
+
+    async def _watch(self, receive: Receive, scope: anyio.CancelScope) -> None:
+        while (await receive())["type"] != "http.disconnect":
+            pass
+        log.info("gateway: %s: the client went away; cancelling the upstream call", self._label)
+        scope.cancel()
+
+    async def _refuse(self, refused: Refused, scope: Scope, receive: Receive, send: Send) -> None:
+        log.warning("gateway: %s refused %d: %s", self._label, refused.status, refused.reason)
+        await refused.response()(scope, receive, send)
+
+    async def _run(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            upstream, deadline = await self._opener()
+        except Refused as refused:
+            if refused.status == 504 and self._meter is not None:
+                self._meter.timed_out()
+            await self._refuse(refused, scope, receive, send)
+            return
+        try:
+            status = upstream.status_code
+            if self._meter is not None:
+                self._meter.start(status, upstream.headers.get("content-type", ""))
+            if status in (401, 403) and self._secret:
+                reason = f"the provider refused the gateway's own credentials ({status})"
+                await self._refuse(Refused(502, reason, UPSTREAM_ERROR), scope, receive, send)
+                return
+            chunks = upstream.aiter_raw()
+            first = b""
+            if status >= 400 and self._secret:
+                first = await self._peek(chunks, deadline)
+                if self._quotes_key(first):
+                    reason = f"the provider's error ({status}) quoted the gateway's key"
+                    await self._refuse(Refused(502, reason, UPSTREAM_ERROR), scope, receive, send)
+                    return
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": status,
+                    "headers": response_headers(upstream),
+                }
+            )
+            await self._relay(upstream, chunks, deadline, send, first)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await upstream.aclose()
+
+    async def _peek(self, chunks: AsyncIterator[bytes], deadline: float) -> bytes:
+        """Up to :data:`ERROR_PEEK_BYTES` of an error body, read before relaying it;
+        the rest stays in ``chunks``."""
+        head = b""
+        try:
+            with anyio.fail_after(max(deadline - anyio.current_time(), 0.0)):
+                while len(head) < ERROR_PEEK_BYTES:
+                    head += await anext(chunks)
+        except StopAsyncIteration:
+            pass
+        except (TimeoutError, httpx.HTTPError):
+            self._broken = True  # relayed as far as it came, then cut off
+        return head
+
+    async def _relay(
+        self,
+        upstream: httpx.Response,
+        chunks: AsyncIterator[bytes],
+        deadline: float,
+        send: Send,
+        first: bytes,
+    ) -> None:
+        sent = 0
+        pending = first
+        while True:
+            if pending:
+                chunk, pending = pending, b""
+            elif self._broken:
+                log.warning("gateway: %s: upstream broke off", self._label)
+                return
+            else:
+                remaining = max(deadline - anyio.current_time(), 0.0)
+                try:
+                    with anyio.fail_after(remaining):
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    log.warning(
+                        "gateway: %s: request deadline passed mid-stream; cut off", self._label
+                    )
+                    return
+                except httpx.HTTPError as exc:
+                    log.warning(
+                        "gateway: %s: upstream broke off: %s", self._label, type(exc).__name__
+                    )
+                    return
+            if chunk:
+                if self._leaks(chunk):
+                    log.error("gateway: %s: the provider's key in its body; cut off", self._label)
+                    return
+                if self._meter is not None:
+                    self._meter.feed(chunk)
+                sent += len(chunk)
+                try:
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                except OSError:
+                    return  # the client is gone
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        log.info("gateway: %s -> %d (%d bytes)", self._label, upstream.status_code, sent)

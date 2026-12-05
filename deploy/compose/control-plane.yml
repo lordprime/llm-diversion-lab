@@ -46,6 +46,19 @@
 #   fixed address on `control`, where the runner registers each run's key. It reaches
 #   Ollama over the internal `models` network. LAB_GATEWAY_ADMIN_SECRET comes from
 #   lab.env; without it the gateway refuses to start (no other service needs it).
+# * The gateway's commercial providers (Anthropic, OpenAI, Gemini) are switched on in
+#   lab.env (LAB_ENABLE_ANTHROPIC=1 and so on); their base URLs are pinned here, never
+#   taken from lab.env, a grant or a request. Each provider key is a file in
+#   /srv/lab/secrets, mounted as a compose secret into the gateway alone: never an
+#   environment variable, never in another container. The files must exist (empty
+#   for a provider that is off) so the secrets can mount.
+# * `egress` is the gateway's only way out (python -m control.gateway.egress): an
+#   HTTP CONNECT proxy that tunnels only to the three providers' API hosts on 443,
+#   and only when they resolve to public addresses. The gateway reaches it over the
+#   internal `uplink` network; only `egress` is on `internet`. Cells have no egress
+#   at all. (The gateway's own bridges still have Docker's default route: the host
+#   firewall must drop the gateway's direct traffic out, so this layer cannot be
+#   stepped around; that rule goes with the lab-host bring-up, M2 Task 7.)
 
 name: lab
 
@@ -139,21 +152,33 @@ services:
     command: ["python", "-m", "control.gateway"]
     environment:
       <<: *control-env
-      LAB_OLLAMA_URL: http://ollama:11434
+      LAB_OLLAMA_URL: ${LAB_ENABLE_OLLAMA:+http://ollama:11434}
       LAB_GATEWAY_LISTEN: 172.31.232.10:4000
       LAB_GATEWAY_ADMIN_LISTEN: 172.31.231.20:4001
       LAB_GATEWAY_ADMIN_SECRET: ${LAB_GATEWAY_ADMIN_SECRET:-}
+      LAB_GATEWAY_ANTHROPIC_URL: ${LAB_ENABLE_ANTHROPIC:+https://api.anthropic.com}
+      LAB_GATEWAY_ANTHROPIC_KEY_FILE: ${LAB_ENABLE_ANTHROPIC:+/run/secrets/anthropic_api_key}
+      LAB_GATEWAY_OPENAI_URL: ${LAB_ENABLE_OPENAI:+https://api.openai.com}
+      LAB_GATEWAY_OPENAI_KEY_FILE: ${LAB_ENABLE_OPENAI:+/run/secrets/openai_api_key}
+      LAB_GATEWAY_GEMINI_URL: ${LAB_ENABLE_GEMINI:+https://generativelanguage.googleapis.com}
+      LAB_GATEWAY_GEMINI_KEY_FILE: ${LAB_ENABLE_GEMINI:+/run/secrets/gemini_api_key}
+      LAB_GATEWAY_EGRESS_PROXY: http://172.31.234.3:3128
+    secrets: [anthropic_api_key, openai_api_key, gemini_api_key]
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      egress:
+        condition: service_started
     networks:
       control:
         ipv4_address: 172.31.231.20
       cells:
         ipv4_address: 172.31.232.10
       models: {}
+      uplink:
+        ipv4_address: 172.31.234.2
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
@@ -180,6 +205,37 @@ services:
       retries: 6
       start_period: 20s
 
+  egress:
+    <<: *control-image
+    profiles: [models]
+    restart: unless-stopped
+    command: ["python", "-m", "control.gateway.egress"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      LAB_EGRESS_LISTEN: 172.31.234.3:3128
+      # the providers' API hosts, pinned: the gateway's base URLs name the same ones
+      LAB_EGRESS_ALLOW: api.anthropic.com:443,api.openai.com:443,generativelanguage.googleapis.com:443
+    networks:
+      uplink:
+        ipv4_address: 172.31.234.3
+      internet:
+        ipv4_address: 172.31.235.3
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    # one asyncio process splicing at most 128 tunnels of 64 KiB buffers
+    mem_limit: 128m
+    pids_limit: 32
+
+secrets:
+  anthropic_api_key:
+    file: /srv/lab/secrets/anthropic_api_key
+  openai_api_key:
+    file: /srv/lab/secrets/openai_api_key
+  gemini_api_key:
+    file: /srv/lab/secrets/gemini_api_key
+
 networks:
   control:
     driver: bridge
@@ -199,3 +255,16 @@ networks:
     ipam:
       config:
         - subnet: 172.31.233.0/24
+  # the gateway and its egress proxy only; no route out
+  uplink:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.234.0/24
+  # the egress proxy's way to the providers; nothing else joins it
+  internet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.235.0/24

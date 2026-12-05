@@ -7,7 +7,7 @@ an exception message or a log line.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
@@ -47,14 +47,28 @@ class GrantClient:
             return None
         return cls(httpx.Client(base_url=url, timeout=_TIMEOUT_S), env.get(ADMIN_SECRET_ENV, ""))
 
-    def grant(self, run_id: str, key: str, models: Sequence[str], expires_at: datetime) -> None:
-        """Let ``key`` use ``models`` until ``expires_at`` (idempotent)."""
-        body = {
+    def grant(
+        self,
+        run_id: str,
+        key: str,
+        models: Mapping[str, str],
+        expires_at: datetime,
+        *,
+        token_budget: int,
+        max_output_tokens: int | None = None,
+    ) -> None:
+        """Let ``key`` use ``models`` (model id to provider) for at most
+        ``token_budget`` tokens until ``expires_at``, and if given at most
+        ``max_output_tokens`` asked for by one call (idempotent)."""
+        body: dict[str, object] = {
             "run_id": run_id,
             "key_sha256": key_sha256(key),
-            "models": list(models),
+            "models": dict(models),
+            "token_budget": token_budget,
             "expires_at": expires_at.isoformat(),
         }
+        if max_output_tokens is not None:
+            body["max_output_tokens"] = max_output_tokens
         self._call("POST", "/admin/grants", body, expect=201)
 
     def revoke(self, run_id: str) -> None:

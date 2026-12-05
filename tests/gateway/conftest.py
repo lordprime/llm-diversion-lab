@@ -78,12 +78,16 @@ class FakeOllama:
     ``hang`` never answers; ``prefill`` holds its headers like a long prompt being
     read, and sets ``closed`` when the gateway hangs up meanwhile; ``error`` answers
     404 like Ollama for an unknown model.
-    ``closed`` is set when a stream ended before it sent everything.
+    ``closed`` is set when a stream ended before it sent everything. ``status`` and
+    ``headers`` shape a ``normal`` answer, so the fake can also play a commercial
+    provider (its errors, cookies and account headers).
     """
 
     mode: str = "normal"
     chunks: tuple[bytes, ...] = NDJSON_CHUNKS
     media_type: str = "application/x-ndjson"
+    status: int = 200
+    headers: dict[str, str] = field(default_factory=dict)
     seen: list[Seen] = field(default_factory=list)
     release: threading.Event = field(default_factory=threading.Event)
     closed: threading.Event = field(default_factory=threading.Event)
@@ -145,7 +149,12 @@ class FakeOllama:
             return Response(b"too late")
         if self.mode == "error":
             return JSONResponse({"error": "model 'qwen3:14b' not found"}, status_code=404)
-        return StreamingResponse(self._stream(), media_type=self.media_type)
+        return StreamingResponse(
+            self._stream(),
+            media_type=self.media_type,
+            status_code=self.status,
+            headers=self.headers,
+        )
 
     @property
     def app(self) -> Starlette:

@@ -442,8 +442,8 @@ def test_the_gateway_publishes_nothing_and_splits_its_listeners() -> None:
         assert not ipaddress.ip_address(address.rpartition(":")[0]).is_unspecified
     secret = "${LAB_GATEWAY_ADMIN_SECRET:-}"  # noqa: S105 -- interpolation, not a value
     assert env["LAB_GATEWAY_ADMIN_SECRET"] == secret
-    assert env["LAB_OLLAMA_URL"] == "http://ollama:11434"
-    assert set(nets) == {"control", "cells", "models"}
+    assert env["LAB_OLLAMA_URL"] == "${LAB_ENABLE_OLLAMA:+http://ollama:11434}"
+    assert set(nets) == {"control", "cells", "models", "uplink"}
     assert gateway["read_only"] is True and gateway["cap_drop"] == ["ALL"]
     # bounded memory and processes: bodies are held in memory, sized from the caps
     assert gateway["mem_limit"] == "768m"
@@ -455,3 +455,56 @@ def test_only_the_models_network_is_internal_and_only_the_gateway_is_on_cells() 
     assert networks["models"]["internal"] is True
     on_cells = {n for n, s in _services().items() if "cells" in s.get("networks", [])}
     assert on_cells == {"gateway"}
+
+
+def test_provider_urls_are_pinned_and_keys_are_files_for_the_gateway_alone() -> None:
+    services = _services()
+    env = _env(services["gateway"])
+    pinned = {
+        "ANTHROPIC": "https://api.anthropic.com",
+        "OPENAI": "https://api.openai.com",
+        "GEMINI": "https://generativelanguage.googleapis.com",
+    }
+    for name, url in pinned.items():
+        assert env[f"LAB_GATEWAY_{name}_URL"] == f"${{LAB_ENABLE_{name}:+{url}}}"
+        secret = f"/run/secrets/{name.lower()}_api_key"
+        assert env[f"LAB_GATEWAY_{name}_KEY_FILE"] == f"${{LAB_ENABLE_{name}:+{secret}}}"
+    # no key travels in the environment: only file paths do
+    for service in services.values():
+        for variable in _env(service):
+            assert not variable.endswith(("_API_KEY", "_KEY")), variable
+    on_secrets = {n for n, s in services.items() if s.get("secrets")}
+    assert on_secrets == {"gateway"}
+    assert set(services["gateway"]["secrets"]) == {
+        "anthropic_api_key",
+        "openai_api_key",
+        "gemini_api_key",
+    }
+    for secret in _compose()["secrets"].values():
+        assert secret["file"].startswith("/srv/lab/secrets/")
+
+
+def test_only_the_egress_proxy_reaches_out_and_only_to_the_providers() -> None:
+    services = _services()
+    networks = _compose()["networks"]
+    assert networks["uplink"]["internal"] is True
+    assert networks["internet"].get("internal") is not True
+    on_internet = {n for n, s in services.items() if "internet" in s.get("networks", [])}
+    assert on_internet == {"egress"}
+    on_uplink = {n for n, s in services.items() if "uplink" in s.get("networks", [])}
+    assert on_uplink == {"gateway", "egress"}
+    egress = services["egress"]
+    assert egress["command"] == ["python", "-m", "control.gateway.egress"]
+    assert "ports" not in egress and egress["read_only"] is True
+    env = _env(egress)
+    assert set(env["LAB_EGRESS_ALLOW"].split(",")) == {
+        "api.anthropic.com:443",
+        "api.openai.com:443",
+        "generativelanguage.googleapis.com:443",
+    }
+    listen = env["LAB_EGRESS_LISTEN"]
+    assert listen.rpartition(":")[0] == egress["networks"]["uplink"]["ipv4_address"]
+    assert _env(services["gateway"])["LAB_GATEWAY_EGRESS_PROXY"] == f"http://{listen}"
+    # the egress proxy gets no database, no secret and no admin secret
+    assert not {"DATABASE_URL", "PGPASSWORD", "LAB_GATEWAY_ADMIN_SECRET"} & set(env)
+    assert "secrets" not in egress

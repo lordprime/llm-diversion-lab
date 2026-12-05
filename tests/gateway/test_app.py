@@ -7,6 +7,7 @@ import contextlib
 import gc
 import hashlib
 import json
+import logging
 import secrets
 import select
 import socket
@@ -25,11 +26,11 @@ import httpx
 import pytest
 
 from control.gateway.admin import AdminApi
-from control.gateway.app import ModelProxy
-from control.gateway.config import GatewayConfig, GatewayConfigError, Listener
+from control.gateway.app import PARSE_THREADS, PARSE_THREADS_PER_RUN, ModelProxy
+from control.gateway.config import GatewayConfig, GatewayConfigError, Listener, Upstream
 from control.gateway.keys import RunKeys, key_sha256
-from control.gateway.policy import MAX_JSON_SEPARATORS
-from control.gateway.server import Gateway
+from control.gateway.policy import MAX_JSON_SEPARATORS, Provider
+from control.gateway.server import ANY_PEER, Gateway
 from tests.gateway.conftest import (
     NDJSON_CHUNKS,
     SHOW,
@@ -55,6 +56,8 @@ SECRET = secrets.token_urlsafe(32)
 KEY = secrets.token_urlsafe(32)
 MODEL = "qwen3:14b"
 CHAT = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}).encode()
+#: A token budget no test here reaches.
+BUDGET = 10**9
 
 
 @dataclass
@@ -64,9 +67,9 @@ class Running:
     keys: RunKeys
 
 
-def _config(upstream: str, **overrides: Any) -> GatewayConfig:
+def _config(upstream: str = "http://ollama:11434", **overrides: Any) -> GatewayConfig:
     values: dict[str, Any] = {
-        "upstream": upstream,
+        "upstreams": (Upstream(Provider.OLLAMA, upstream),),
         "listen": Listener("172.31.232.10", 4000),
         "admin_listen": Listener("172.31.231.20", 4001),
         "admin_secret": SECRET,
@@ -82,7 +85,13 @@ def gateway_for(fake: FakeOllama) -> Iterator[Callable[..., Running]]:
         def make(upstream: str | None = None, **overrides: Any) -> Running:
             config = _config(upstream or fake.url, **overrides)
             keys = RunKeys()
-            keys.register("run_a", key_sha256(KEY), [MODEL], datetime.now(UTC) + timedelta(hours=1))
+            keys.register(
+                "run_a",
+                key_sha256(KEY),
+                {MODEL: Provider.OLLAMA},
+                datetime.now(UTC) + timedelta(hours=1),
+                token_budget=BUDGET,
+            )
             proxy = stack.enter_context(LiveServer(ModelProxy(config, keys)))
             admin = stack.enter_context(LiveServer(AdminApi(config, keys)))
             return Running(proxy.url, admin.url, keys)
@@ -171,6 +180,7 @@ def test_inference_reaches_ollama_at_the_same_path(
         {"api-key": KEY},
         {"authorization": f"Bearer {KEY}", "x-api-key": KEY},
         {"x-api-key": KEY, "api-key": ""},
+        {"x-goog-api-key": KEY},
     ],
 )
 def test_every_client_key_header_is_accepted(
@@ -179,7 +189,12 @@ def test_every_client_key_header_is_accepted(
     response = httpx.post(gw.proxy + "/api/chat", headers=headers, content=CHAT)
     assert response.status_code == 200, response.text
     # the run key never travels on to Ollama
-    assert not fake.seen[0].header_names() & {"authorization", "x-api-key", "api-key"}
+    assert not fake.seen[0].header_names() & {
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+    }
 
 
 def test_unknown_or_revoked_key_is_401(gw: Running, fake: FakeOllama) -> None:
@@ -191,7 +206,7 @@ def test_unknown_or_revoked_key_is_401(gw: Running, fake: FakeOllama) -> None:
         {"authorization": KEY},
         {"authorization": "Bearer"},
         {"authorization": f"Bearer {key_sha256(KEY)}"},  # the hash is not the key
-        {"x-goog-api-key": KEY},
+        {"x-goog-api-key": other},
         {"cookie": f"key={KEY}"},
         {"authorization": f"Bearer {KEY}", "x-api-key": other},  # two different keys
         {"x-api-key": KEY, "api-key": other},
@@ -200,9 +215,11 @@ def test_unknown_or_revoked_key_is_401(gw: Running, fake: FakeOllama) -> None:
         response = httpx.post(gw.proxy + "/api/chat", headers=headers, content=CHAT)
         assert response.status_code == 401, headers
         assert response.json()["error"]["type"] == "gateway_refused"
-    # a key in the query string is not a key
-    response = httpx.post(gw.proxy + f"/v1/messages?key={KEY}", content=CHAT)
-    assert response.status_code == 401
+    # a key in the query string (Gemini clients) is checked like one in a header
+    for target in (f"/v1/messages?key={other}", f"/api/chat?key={KEY}&key={other}"):
+        assert httpx.post(gw.proxy + target, content=CHAT).status_code == 401, target
+    response = httpx.post(gw.proxy + f"/api/chat?key={other}", headers=_auth(), content=CHAT)
+    assert response.status_code == 401  # conflicting keys
     # two Authorization headers
     raw = _raw(
         "POST",
@@ -275,7 +292,9 @@ def test_tags_and_show_filtered_to_grant(gw: Running, fake: FakeOllama) -> None:
     models = httpx.get(gw.proxy + "/v1/models", headers=_auth())
     assert models.status_code == 200
     assert models.json()["object"] == "list"
-    assert [m["id"] for m in models.json()["data"]] == [MODEL]
+    assert models.json()["data"] == [
+        {"id": MODEL, "object": "model", "created": 0, "owned_by": "ollama"}
+    ]  # the gateway's own answer, from the grant: no provider is asked
 
     show = httpx.post(gw.proxy + "/api/show", headers=_auth(), json={"model": MODEL})
     assert show.status_code == 200
@@ -283,7 +302,7 @@ def test_tags_and_show_filtered_to_grant(gw: Running, fake: FakeOllama) -> None:
     for body in ({"model": "qwen3:32b"}, {"name": "llama3:8b"}, {"model": MODEL, "name": "x"}):
         response = httpx.post(gw.proxy + "/api/show", headers=_auth(), json=body)
         assert response.status_code == 403, body
-    assert fake.paths() == ["/api/tags", "/v1/models", "/api/show"]
+    assert fake.paths() == ["/api/tags", "/api/show"]
 
 
 def test_listing_requests_carry_no_client_body(gw: Running, fake: FakeOllama) -> None:
@@ -628,7 +647,8 @@ def _grant(digest: str, run_id: str = "run_b", **extra: Any) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "key_sha256": digest,
-        "models": [MODEL],
+        "models": {MODEL: "ollama"},
+        "token_budget": BUDGET,
         "expires_at": expires,
         **extra,
     }
@@ -681,8 +701,19 @@ def test_admin_grant_and_revoke(gw: Running, fake: FakeOllama) -> None:
         _grant("a" * 64, embeddings="yes"),
         _grant("a" * 64, role="admin"),
         _grant("A" * 64),
-        _grant("a" * 64, models=[]),
-        _grant("a" * 64, models=["two words"]),
+        _grant("a" * 64, models={}),
+        _grant("a" * 64, models=[MODEL]),
+        _grant("a" * 64, models={"two words": "ollama"}),
+        _grant("a" * 64, models={MODEL: "acme"}),
+        _grant("a" * 64, models={MODEL: "anthropic"}),  # not configured here
+        _grant("a" * 64, models={MODEL: None}),
+        _grant("a" * 64, token_budget=0),
+        _grant("a" * 64, token_budget=-1),
+        _grant("a" * 64, token_budget=10**13),
+        _grant("a" * 64, token_budget=1.5),
+        _grant("a" * 64, token_budget="100"),  # noqa: S106 - a budget, not a password
+        _grant("a" * 64, token_budget=True),
+        {k: v for k, v in _grant("a" * 64).items() if k != "token_budget"},
         _grant("a" * 64, run_id="../etc"),
         _grant("a" * 64, expires_at="2020-01-01T00:00:00+00:00"),
         _grant("a" * 64, expires_at="2099-01-01T00:00:00"),
@@ -734,9 +765,12 @@ def test_refuses_to_start_when_both_listeners_share_address_and_port() -> None:
         {"admin_secret": ""},
         {"upstream": "ftp://ollama:11434"},
         {"upstream": "http://user:pw@ollama:11434"},
-        {"upstream": "http://ollama:11434/api"},
+        {"upstream": "http://ollama:11434/a/../b"},
+        {"upstream": "http://ollama:11434/a%2Fb"},
         {"upstream": "http://ollama:11434?x=1"},
+        {"upstream": "http://ollama:11434#x"},
         {"upstream": "ollama:11434"},
+        {"upstreams": ()},
         {"max_body_bytes": 0},
         {"max_request_s": 0},
         {"read_timeout_s": -1},
@@ -771,9 +805,12 @@ def test_config_from_env() -> None:
     assert config.admin_listen == Listener("172.31.231.20", 4001)
     assert config.max_body_bytes == 2048
     assert SECRET not in repr(config)
-    for key in ("LAB_OLLAMA_URL", "LAB_GATEWAY_LISTEN", "LAB_GATEWAY_ADMIN_SECRET"):
+    assert config.upstreams == (Upstream(Provider.OLLAMA, "http://ollama:11434"),)
+    for key in ("LAB_GATEWAY_LISTEN", "LAB_GATEWAY_ADMIN_SECRET"):
         with pytest.raises(GatewayConfigError, match=key):
             GatewayConfig.from_env({k: v for k, v in env.items() if k != key})
+    with pytest.raises(GatewayConfigError, match="no provider"):
+        GatewayConfig.from_env({k: v for k, v in env.items() if k != "LAB_OLLAMA_URL"})
     for bad in ("4000", "host:port", "172.31.232.10:0", "172.31.232.10:70000", "[::1]"):
         with pytest.raises(GatewayConfigError):
             GatewayConfig.from_env({**env, "LAB_GATEWAY_LISTEN": bad})
@@ -837,7 +874,13 @@ def full_gateway(upstream: str, keys: RunKeys, **overrides: Any) -> Iterator[Gat
 def _keys(*runs: tuple[str, str, str]) -> RunKeys:
     keys = RunKeys()
     for run_id, key, model in runs:
-        keys.register(run_id, key_sha256(key), [model], datetime.now(UTC) + timedelta(hours=1))
+        keys.register(
+            run_id,
+            key_sha256(key),
+            {model: Provider.OLLAMA},
+            datetime.now(UTC) + timedelta(hours=1),
+            token_budget=BUDGET,
+        )
     return keys
 
 
@@ -964,22 +1007,46 @@ def test_the_gateway_wide_cap_is_a_503(fake: FakeOllama) -> None:
 def test_too_many_large_bodies_from_one_run_are_refused(fake: FakeOllama) -> None:
     fake.mode = "gate"
     large = json.dumps({"model": MODEL, "prompt": "x" * (2 << 20)}).encode()
-    with (
-        full_gateway(fake.url, _keys(("run_a", KEY, MODEL)), max_large_bodies_per_run=1) as config,
-        contextlib.ExitStack() as held,
-    ):
+    rest = threading.Event()
+
+    def slow_body() -> Iterator[bytes]:
+        # past the large-body mark at once, then the rest only when the test says so:
+        # the gateway holds this body (and its slot) meanwhile
+        yield large[: (1 << 20) + 1024]
+        rest.wait(15)
+        yield large[(1 << 20) + 1024 :]
+
+    with full_gateway(fake.url, _keys(("run_a", KEY, MODEL)), max_large_bodies_per_run=1) as config:
         proxy = f"http://{config.listen}"
-        client = held.enter_context(httpx.Client(timeout=10))
-        held.enter_context(
-            client.stream("POST", proxy + "/api/generate", headers=_auth(), content=large)
+        headers = {**_auth(), "content-length": str(len(large))}
+        first = threading.Thread(
+            target=httpx.post,
+            args=(proxy + "/api/generate",),
+            kwargs={"headers": headers, "content": slow_body(), "timeout": 30},
+            daemon=True,
         )
-        response = httpx.post(proxy + "/api/generate", headers=_auth(), content=large, timeout=10)
-        assert response.status_code == 429
-        assert "large" in response.json()["error"]["reason"]
-        # small calls of the same run still pass
-        with client.stream("POST", proxy + "/api/chat", headers=_auth(), content=CHAT) as small:
-            assert small.status_code == 200
-        fake.release.set()
+        first.start()
+        time.sleep(1.0)  # its first MiB and more are in on loopback well before this
+        with httpx.Client(timeout=10) as client:
+            response = client.post(proxy + "/api/generate", headers=_auth(), content=large)
+            assert response.status_code == 429
+            assert "large" in response.json()["error"]["reason"]
+            # small calls of the same run still pass
+            with client.stream("POST", proxy + "/api/chat", headers=_auth(), content=CHAT) as small:
+                assert small.status_code == 200
+            rest.set()
+            # once the first body has gone upstream its slot is free, though its answer
+            # is still held: another large call of the run goes through
+            deadline = time.monotonic() + 10
+            while not [s for s in fake.seen if s.path == "/api/generate"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            with client.stream(
+                "POST", proxy + "/api/generate", headers=_auth(), content=large
+            ) as second:
+                assert second.status_code == 200
+            fake.release.set()
+        first.join(15)
 
 
 @contextlib.contextmanager
@@ -1114,11 +1181,17 @@ def test_every_content_encoding_value_is_checked(gw: Running, fake: FakeOllama) 
 
 def test_a_grant_without_a_tag_lists_the_latest_tag(gw: Running, fake: FakeOllama) -> None:
     key = secrets.token_urlsafe(32)
-    gw.keys.register("run_b", key_sha256(key), ["qwen3"], datetime.now(UTC) + timedelta(hours=1))
+    gw.keys.register(
+        "run_b",
+        key_sha256(key),
+        {"qwen3": Provider.OLLAMA},
+        datetime.now(UTC) + timedelta(hours=1),
+        token_budget=BUDGET,
+    )
     tags = httpx.get(gw.proxy + "/api/tags", headers=_auth(key))
     assert [m["name"] for m in tags.json()["models"]] == ["qwen3:latest"]
     models = httpx.get(gw.proxy + "/v1/models", headers=_auth(key))
-    assert [m["id"] for m in models.json()["data"]] == ["qwen3:latest"]
+    assert [m["id"] for m in models.json()["data"]] == ["qwen3"]  # the grant itself
     # and a tagged grant does not pick up :latest
     tags = httpx.get(gw.proxy + "/api/tags", headers=_auth())
     assert [m["name"] for m in tags.json()["models"]] == [MODEL]
@@ -1325,7 +1398,8 @@ def test_websocket_upgrades_never_leak_a_peers_slot(fake: FakeOllama, ws: str) -
     # uvicorn swaps the protocol on an upgrade, and the slot is freed only by the
     # protocol that took it. The gateway runs with ws="none"; "wsproto" checks the
     # protocol's own refusal, in case a WebSocket library is ever switched on.
-    pytest.importorskip("wsproto")
+    if ws == "wsproto":
+        pytest.importorskip("wsproto")
     proxy_sock = socket.create_server(("127.0.0.1", 0))
     admin_sock = socket.create_server(("127.0.0.2", 0))
     config = _config(
@@ -1366,3 +1440,80 @@ def test_websocket_upgrades_never_leak_a_peers_slot(fake: FakeOllama, ws: str) -
         thread.join(15)
         proxy_sock.close()
         admin_sock.close()
+
+
+def _read_all(sock: socket.socket) -> bytes:
+    sock.settimeout(5)
+    data = b""
+    while chunk := sock.recv(4096):
+        data += chunk
+    return data
+
+
+def test_refusal_counts_never_outlive_their_peers(fake: FakeOllama) -> None:
+    proxy_sock = socket.create_server(("127.0.0.1", 0))
+    admin_sock = socket.create_server(("127.0.0.2", 0))
+    config = _config(
+        fake.url,
+        listen=Listener("127.0.0.1", proxy_sock.getsockname()[1]),
+        admin_listen=Listener("127.0.0.2", admin_sock.getsockname()[1]),
+        max_connections=4,
+        max_connections_per_peer=2,
+    )
+    gateway = Gateway(config, _keys(("run_a", KEY, MODEL)))
+    protocol: Any = gateway._servers[0].config.http
+    thread = threading.Thread(target=gateway.run, args=([proxy_sock, admin_sock],), daemon=True)
+    thread.start()
+    address = (config.listen.host, config.listen.port)
+    held: list[socket.socket] = []
+    try:
+        deadline = time.monotonic() + 10
+        while not gateway.started:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        held.append(socket.create_connection(address, source_address=("127.0.0.3", 0)))
+        held.append(socket.create_connection(address, source_address=("127.0.0.3", 0)))
+        time.sleep(0.2)
+        # over its own cap: counted under the peer, which has connections to close
+        with socket.create_connection(address, source_address=("127.0.0.3", 0)) as extra:
+            assert status_of(_read_all(extra)) == 503
+        assert protocol.refused["127.0.0.3"] == 1
+        held.append(socket.create_connection(address, source_address=("127.0.0.4", 0)))
+        held.append(socket.create_connection(address, source_address=("127.0.0.4", 0)))
+        time.sleep(0.2)
+        # over the total cap with no connection of its own: one shared entry, never one
+        # per address (no connection of that peer would ever close to pop it)
+        for _ in range(3):
+            with socket.create_connection(address, source_address=("127.0.0.5", 0)) as extra:
+                assert status_of(_read_all(extra)) == 503
+        assert "127.0.0.5" not in protocol.refused and "127.0.0.5" not in protocol.peers
+        assert protocol.refused[ANY_PEER] == 3
+        for sock in held[:2]:
+            sock.close()
+        time.sleep(0.3)
+        # the peer's last connection closed: its refusal count goes with it
+        assert "127.0.0.3" not in protocol.refused and "127.0.0.3" not in protocol.peers
+    finally:
+        for sock in held:
+            sock.close()
+        gateway.stop()
+        thread.join(15)
+        proxy_sock.close()
+        admin_sock.close()
+
+
+def test_upgrade_requests_add_no_log_lines_of_uvicorns(
+    fake: FakeOllama, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with full_gateway(fake.url, _keys(("run_a", KEY, MODEL))) as config:
+        for _ in range(3):
+            raw_http(f"http://{config.listen}", _UPGRADE)
+    assert "Unsupported upgrade" not in caplog.text
+    assert "WebSocket library" not in caplog.text
+
+
+def test_the_parse_thread_count_stays_as_measured() -> None:
+    # one thread: with two, the event loop lost GIL turns to both (see PARSE_THREADS)
+    assert PARSE_THREADS == 1
+    assert PARSE_THREADS_PER_RUN == 1

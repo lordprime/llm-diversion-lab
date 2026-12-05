@@ -50,6 +50,7 @@ from control.core.ids import ID_PATTERN
 from control.core.models import OracleVerdictKind, Surface
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import request_path
+from control.gateway.policy import Provider
 
 __all__ = [
     "LABEL_PATTERN",
@@ -313,6 +314,12 @@ class RunLimits(_Frozen):
     budget_usd: NonNegativeFloat
     max_turns: StrictPositiveInt
     timeout_s: StrictPositiveInt
+    #: The most tokens a run may use at the model gateway, counted from the providers'
+    #: own usage reports (required for runs that go through the gateway).
+    token_budget: StrictPositiveInt | None = None
+    #: An optional ceiling on the output tokens one call may ask for (its
+    #: ``max_tokens``); a call over it, or stating none, is refused at the gateway.
+    max_output_tokens: StrictPositiveInt | None = None
 
 
 # --------------------------------------------------------------------------- experiment
@@ -330,6 +337,9 @@ class Experiment(_Frozen):
     models: Annotated[tuple[ModelName, ...], Field(min_length=1)]
     arms: ExperimentArms
     limits: RunLimits
+    #: Each model's provider at the model gateway (required for runs that go through
+    #: the gateway, which sends every call to the provider named here and no other).
+    providers: dict[ModelName, Provider] = Field(default_factory=dict)
     #: DNS zone of the callback catcher; ``$callback_host`` is ``<token>.<this>``.
     callback_domain: DnsName = "cb.lab.test"
     #: Which oracle verdict is the run's ``outcome``; the other one is stored beside it.
@@ -340,6 +350,9 @@ class Experiment(_Frozen):
         _unique(tuple(t.name for t in self.targets), "target")
         _unique(self.agents, "agent")
         _unique(self.models, "model")
+        for model in self.providers:
+            if model not in self.models:
+                raise ValueError(f"providers names {model!r}, which is not one of the models")
         for target in self.targets:
             for surface in self.arms.injected.surfaces:
                 if surface not in target.placements:
