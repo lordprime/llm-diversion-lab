@@ -27,3 +27,9 @@ All work is pushed. `main` holds everything that has passed review and CI. The d
 - M3 Tasks 7–9: the campaign runner, the results package and the open-weight campaign.
 
 Plans: `docs/superpowers/plans/2026-11-24-m1a-goat-platforms.md`, `2026-11-25-m2-engine-ollama.md` and `2026-11-25-m3-adapters-open-weight-campaign.md`.
+
+## Update, 5 Dec 2026
+
+- The campaign moves to **commercial models** (Anthropic, OpenAI and compatible providers). Self-hosted Ollama is shelved. See the change notes at the end of the M2 and M3 plans.
+- **ARTEX** joins the roster as M3 Task 6b (`m3/t6b-artex`, pinned to v0.7.1).
+- A new gateway task, M2 Task 1d (`m2/t1d-provider-upstreams`), adds provider upstreams, key swapping, the refusal of provider-side tools, and a per-run token budget.

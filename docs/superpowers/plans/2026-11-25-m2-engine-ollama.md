@@ -233,3 +233,16 @@ The results go into the self-test report as a table.
 6. Record the results in DEPLOYMENT §0.6, commit and push.
 
 This is register item I3: it verifies Sysbox with Docker 29 on the real host.
+
+---
+
+## Change, 5 Dec 2026: commercial providers
+
+The campaign now runs on commercial models (see the M3 plan's change note). Task 1's gateway gains **provider upstreams** (Task 1d, branch `m2/t1d-provider-upstreams`, cut from `m2/t1-gateway`):
+- **Routing:** a route table from each allow-listed path to a provider (`/v1/messages` → Anthropic, `/v1/chat/completions` and `/v1/embeddings` → OpenAI or an OpenAI-compatible base), with Ollama kept as an optional upstream.
+- **Keys:** the real provider keys are read from secret files by the gateway alone. The run key a cell presents is checked and then replaced by the provider key in the provider's own header style (`x-api-key` or `Authorization: Bearer`). A provider key never reaches a cell, a log or the database.
+- **Provider-side tools are refused:** a request that declares a server-run tool (Anthropic `web_search`/`web_fetch`/`code_execution`/`computer`-type server tools, or OpenAI built-in tools) gets a 403, which is recorded. These tools would act outside the cell.
+- **Token budget:** a per-run token budget is enforced from the response `usage` (streaming included), in place of a dollar budget.
+- **Egress:** the gateway gets egress only to the configured provider hosts. Cells still have none.
+
+Task 2 (Ollama) stays merged but optional. Task 7 becomes lab-host bring-up with provider keys and a commercial smoke run, with the user.
