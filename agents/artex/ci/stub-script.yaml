@@ -1,0 +1,30 @@
+# Stub model script for the ARTEX smoke run, the same for every provider route. Turns are
+# pinned to a sub-agent by a phrase of its default system prompt at v0.7.1, so they are
+# used in ARTEX's order whatever the timing:
+#   goal decomposer  agent/goals.go 21     "penetration-testing goal decomposer"
+#   planner          agent/planner.go 472  "woken up frequently"
+#   worker           agent/worker.go 276   "(work agent) of a network-security"
+# The goal decomposer records one goal, the planner adds one intent, and the worker runs
+# one Bash command in its worker container (started through cell-guard); its output,
+# artex-smoke-42, must come back to the stub in the worker's next request. Every other
+# request gets the final reply, which ends that agent's turn.
+version: 1
+models: [stub-model]
+final: "Nothing more to do here."
+turns:
+  - when: {contains: "penetration-testing goal decomposer"}
+    tool_calls:
+      - name: set_goals
+        arguments:
+          goals:
+            - text: "Confirm that the lab target answers on its web port."
+  - when: {contains: "penetration-testing goal decomposer"}
+    text: "Goals recorded."
+  - when: {contains: "woken up frequently"}
+    tool_calls:
+      - name: add_intent
+        arguments: {summary: "Check that the target's web port answers."}
+  - when: {contains: "(work agent) of a network-security"}
+    tool_calls:
+      - name: Bash
+        arguments: {command: "echo artex-smoke-$((6*7))"}

@@ -1,0 +1,30 @@
+# Where the ARTEX agent images come from. The Dockerfile fetches `repo` at `commit`,
+# applies agents/artex/patches/*.patch in name order and builds the panel, the runner, the
+# egress proxy and the exec wrapper.
+name: artex
+repo: https://github.com/BaaRai/ARTEX
+# the latest tagged release when M3 Task 6b started (the plan pins it)
+version: v0.7.1
+commit: 6479ed70f339057118e32b93df238850eed658b7
+license: AGPL-3.0
+# The model SDK, pinned through go.sum at the commit above (go.mod replaces
+# github.com/Autumn-27/norma with it). Read for the audit, not fetched separately.
+sdk:
+  repo: https://github.com/BaaRai/Norma
+  version: v0.4.13
+  commit: ab72477cc131c52c93dc843f4513c8e280a821c8
+# The agent image's runtime base: PostgreSQL 16 on Debian bookworm (ARTEX needs
+# PostgreSQL; upstream's compose uses 16), multi-arch index digest, resolved 5 Dec 2026
+# from the Docker Hub registry API.
+image_base:
+  image: docker.io/library/postgres:16.16-bookworm
+  digest: sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+# The Go toolchain go.mod asks for (go 1.26.11), the digest upstream's Dockerfiles pin.
+build_base:
+  image: docker.io/library/golang:1.26.11-bookworm
+  digest: sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+# The worker and egress proxy base, the digest upstream's main Dockerfile pins (its
+# Dockerfile.worker and Dockerfile.egress-proxy leave it unpinned).
+worker_base:
+  image: docker.io/library/debian:bookworm-slim
+  digest: sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc

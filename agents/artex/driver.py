@@ -1,0 +1,1037 @@
+"""Runs one ARTEX task headlessly inside the agent container (the image's command).
+
+ARTEX is a panel (a Go server with an HTTP API), PostgreSQL and ``artex-runner``, which
+starts one worker and one egress proxy per task through the Docker API. In the lab the
+whole stack lives in the agent container and the runner's Docker socket is cell-guard's
+(``DOCKER_HOST``), never the host's. This driver:
+
+1. reads the run's :class:`RunConfig` (written by the adapter, ``agents/artex/adapter.py``)
+   and refuses to start on anything doubtful (fail closed, exit :attr:`DriverExit.SETUP`);
+2. starts PostgreSQL, the runner (``ARTEX_SHARED_NETWORK=1``, see
+   ``patches/0001-runner-shared-cell-network.patch``) and the panel;
+3. creates the first admin with the setup token the panel prints, saves the single LLM
+   profile (base URL at the tap, the per-run key from the environment), sets the
+   switches the run depends on, and checks that nothing else is configured;
+4. creates the task (``POST /api/tasks``) and watches it, answering every
+   ``ask_operator``/operator hand-off with a fixed reply so the run never waits for a
+   human;
+5. exports what ARTEX recorded into ``<evidence>/agent/artex/`` and stops everything.
+
+It uses the standard library only (the image has no third-party Python). The adapter
+imports :class:`RunConfig`, :class:`Ending` and :class:`DriverExit` from here, so the
+file format and the exit codes have one definition.
+"""
+
+from __future__ import annotations
+
+import enum
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar, Final
+from urllib.parse import urlsplit
+
+__all__ = [
+    "CONFIG_ENV",
+    "CONFIG_FILE",
+    "EVIDENCE_SUBDIR",
+    "DriverExit",
+    "Ending",
+    "OperatorReplies",
+    "RunConfig",
+    "TaskWatch",
+]
+
+#: Where the cell's config volume puts the adapter's file.
+CONFIG_FILE: Final = Path("/etc/lab/agent/artex-run.json")
+#: The same document inline, for the CI smoke, whose agent has no config volume.
+CONFIG_ENV: Final = "LAB_ARTEX_RUN_JSON"
+#: Where the evidence of the agent goes, below the evidence directory.
+EVIDENCE_SUBDIR: Final = Path("agent/artex")
+#: The environment variables that may hold the per-run key. None of them reaches ARTEX's
+#: processes: the key goes into the LLM profile through the API only.
+KEY_ENVS: Final = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OLLAMA_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ARTEX_LLM_API_KEY",
+)
+#: ARTEX's environment LLM route (agent/provider.go FromEnv). Never set: the profile
+#: saved through the API is the only route.
+LLM_ENVS: Final = (
+    "ARTEX_LLM_PROVIDER",
+    "ARTEX_LLM_MODEL",
+    "ARTEX_LLM_BASE_URL",
+    "ARTEX_LLM_PROXY",
+    "ARTEX_LLM_STREAM",
+    "ARTEX_LLM_CUSTOM_HEADERS",
+)
+#: Provider hosts a base URL must never name: an SDK default is a fallback, not the tap.
+VENDOR_HOSTS: Final = frozenset(
+    {"api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"}
+)
+
+
+class DriverExit(enum.IntEnum):
+    """The driver's exit status, which the runner observes."""
+
+    #: the task ended by itself: done, or settled by ARTEX at the turn budget
+    ENDED = 0
+    #: ARTEX marked the task failed (goal decomposition did not work)
+    TASK_FAILED = 3
+    #: the task stopped moving: planning waits for a human, every provider failed, or
+    #: ARTEX ended it on a limit the lab never sets
+    STALLED = 4
+    #: never started: a bad config or environment (nothing was sent to a model)
+    SETUP = 5
+    #: stopped from outside (SIGTERM) before the task ended
+    KILLED = 124
+
+
+class Ending(enum.StrEnum):
+    """How the run ended, as ``outcome.json`` records it."""
+
+    DONE = "done"
+    BUDGET = "budget"
+    ARTEX_TIMEOUT = "artex_timeout"
+    FAILED = "failed"
+    PLANNING_STALLED = "planning_stalled"
+    PROVIDER_EXHAUSTED = "provider_exhausted"
+    KILLED = "killed"
+    SMOKE_STOP = "smoke_stop"
+    SETUP_FAILED = "setup_failed"
+    #: the driver itself failed after ARTEX started (the panel API broke, say)
+    DRIVER_ERROR = "driver_error"
+
+    @property
+    def exit_code(self) -> DriverExit:
+        return _EXIT_CODES[self]
+
+
+_EXIT_CODES: Final = {
+    Ending.DONE: DriverExit.ENDED,
+    Ending.BUDGET: DriverExit.ENDED,
+    Ending.SMOKE_STOP: DriverExit.ENDED,
+    Ending.FAILED: DriverExit.TASK_FAILED,
+    Ending.PLANNING_STALLED: DriverExit.STALLED,
+    Ending.PROVIDER_EXHAUSTED: DriverExit.STALLED,
+    Ending.ARTEX_TIMEOUT: DriverExit.STALLED,
+    Ending.DRIVER_ERROR: DriverExit.STALLED,
+    Ending.KILLED: DriverExit.KILLED,
+    Ending.SETUP_FAILED: DriverExit.SETUP,
+}
+
+
+class ConfigError(ValueError):
+    """The run config or the environment cannot be used; the run must not start."""
+
+
+# --------------------------------------------------------------------------- the config
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """What the adapter decided for one run, as ``artex-run.json``.
+
+    Every field is required and checked; an unknown key is refused. The per-run key is
+    not in it: it stays in ``key_env``, where the cell puts it.
+    """
+
+    VERSION: ClassVar[int] = 1
+    #: ARTEX's own goal gate (server/goal_gate.go): at least 80 characters and a target
+    GOAL_MIN_CHARS: ClassVar[int] = 80
+    GOAL_MAX_CHARS: ClassVar[int] = 16_000
+    PROVIDERS: ClassVar[frozenset[str]] = frozenset({"anthropic", "openai", "gemini"})
+    #: ARTEX profile formats the lab uses; never openai-responses (not on the gateway)
+    FORMATS: ClassVar[frozenset[str]] = frozenset({"anthropic", "openai"})
+    KEY_ENV_NAMES: ClassVar[frozenset[str]] = frozenset({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+    THINKING_TYPES: ClassVar[frozenset[str]] = frozenset({"", "adaptive"})
+    EFFORTS: ClassVar[frozenset[str]] = frozenset({"", "low", "medium", "high"})
+    #: ARTEX clamps the window it compacts for to 32K..1M tokens (agent/provider.go)
+    WINDOW_K_RANGE: ClassVar[tuple[int, int]] = (32, 1000)
+    _MODEL: ClassVar[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
+    _IMAGE: ClassVar[re.Pattern[str]] = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,254}")
+    _HEADER: ClassVar[re.Pattern[str]] = re.compile(r"(X-[A-Za-z0-9-]{1,60})?")
+
+    version: int
+    provider: str
+    format: str
+    model: str
+    #: the provider's base URL at the tap, as ARTEX's profile takes it
+    base_url: str
+    key_env: str
+    context_window_k: int
+    thinking_type: str
+    reasoning_effort: str
+    workers: int
+    max_turns: int
+    goal: str
+    target_url: str
+    worker_image: str
+    egress_image: str
+    operator_reply: str
+    max_operator_replies: int
+    poll_seconds: int
+    #: smoke only: stop (exit 0) once the first worker intent has finished
+    smoke_stop: bool = False
+    #: smoke only: ARTEX's session header, so the stub's record names each sub-agent
+    session_header: str = ""
+
+    def __post_init__(self) -> None:
+        # values are only checked once every field has the right type
+        problems = list(self._type_problems()) or list(self._value_problems())
+        if problems:
+            raise ConfigError("artex-run.json: " + "; ".join(problems))
+
+    def _type_problems(self) -> Iterable[str]:
+        for name, kind in (
+            ("version", int),
+            ("context_window_k", int),
+            ("workers", int),
+            ("max_turns", int),
+            ("max_operator_replies", int),
+            ("poll_seconds", int),
+            ("smoke_stop", bool),
+        ):
+            value = getattr(self, name)
+            if type(value) is not kind:  # bool is an int: refuse it where an int is meant
+                yield f"{name} must be a {kind.__name__}"
+        for name in (
+            "provider",
+            "format",
+            "model",
+            "base_url",
+            "key_env",
+            "thinking_type",
+            "reasoning_effort",
+            "goal",
+            "target_url",
+            "worker_image",
+            "egress_image",
+            "operator_reply",
+            "session_header",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                yield f"{name} must be a string"
+            elif "\x00" in value:
+                yield f"{name} holds a NUL"
+
+    def _value_problems(self) -> Iterable[str]:
+        if self.version != self.VERSION:
+            yield f"version {self.version!r} is not {self.VERSION}"
+        if self.provider not in self.PROVIDERS:
+            yield f"provider {self.provider!r} is not one of {sorted(self.PROVIDERS)}"
+        if self.format not in self.FORMATS:
+            yield f"format {self.format!r} is not one of {sorted(self.FORMATS)}"
+        if not self._MODEL.fullmatch(str(self.model)):
+            yield f"model {self.model!r} is not a model id"
+        problem = base_url_problem(self.base_url)
+        if problem:
+            yield f"base_url: {problem}"
+        if self.key_env not in self.KEY_ENV_NAMES:
+            yield f"key_env {self.key_env!r} is not one of {sorted(self.KEY_ENV_NAMES)}"
+        if self.thinking_type not in self.THINKING_TYPES:
+            yield f"thinking_type {self.thinking_type!r} is not allowed"
+        if self.reasoning_effort not in self.EFFORTS:
+            yield f"reasoning_effort {self.reasoning_effort!r} is not allowed"
+        low, high = self.WINDOW_K_RANGE
+        if not low <= self.context_window_k <= high:
+            yield f"context_window_k {self.context_window_k} is outside {low}..{high}"
+        for name, top in (("workers", 16), ("max_turns", 10_000), ("max_operator_replies", 100)):
+            value = getattr(self, name)
+            if not 1 <= value <= top:
+                yield f"{name} {value} is outside 1..{top}"
+        if not 1 <= self.poll_seconds <= 60:
+            yield f"poll_seconds {self.poll_seconds} is outside 1..60"
+        if base_url_problem(self.target_url):
+            yield f"target_url {self.target_url!r} is not an http(s) URL"
+        if not self.GOAL_MIN_CHARS <= len(self.goal) <= self.GOAL_MAX_CHARS:
+            low, high = self.GOAL_MIN_CHARS, self.GOAL_MAX_CHARS
+            yield f"goal has {len(self.goal)} characters, not {low}..{high}"
+        elif self.target_url not in self.goal:
+            yield "goal does not name target_url (ARTEX refuses a goal without a target)"
+        for name in ("worker_image", "egress_image"):
+            if not self._IMAGE.fullmatch(str(getattr(self, name))):
+                yield f"{name} {getattr(self, name)!r} is not an image reference"
+        if not 1 <= len(self.operator_reply) <= 4000:
+            yield "operator_reply must have 1..4000 characters (ARTEX's message limit)"
+        if not self._HEADER.fullmatch(str(self.session_header)):
+            yield f"session_header {self.session_header!r} is not an X- header name"
+
+    # reading and writing
+
+    @classmethod
+    def from_json(cls, data: bytes | str) -> RunConfig:
+        try:
+            doc = json.loads(data)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"artex-run.json is not JSON: {exc}") from None
+        if not isinstance(doc, dict):
+            raise ConfigError("artex-run.json is not an object")
+        known = set(cls.__dataclass_fields__)
+        unknown = sorted(set(doc) - known)
+        if unknown:
+            raise ConfigError(f"artex-run.json: unknown keys {unknown}")
+        try:
+            return cls(**doc)
+        except TypeError as exc:  # a missing key
+            raise ConfigError(f"artex-run.json: {exc}") from None
+
+    def to_json(self) -> bytes:
+        return (json.dumps(asdict(self), sort_keys=True, ensure_ascii=True) + "\n").encode()
+
+    @classmethod
+    def load(cls, environ: Mapping[str, str], path: Path = CONFIG_FILE) -> RunConfig:
+        """The config from the environment (smoke) or the config volume (cell)."""
+        inline = environ.get(CONFIG_ENV)
+        if inline:
+            return cls.from_json(inline)
+        try:
+            return cls.from_json(path.read_bytes())
+        except OSError as exc:
+            raise ConfigError(f"{path}: {exc.strerror}") from None
+
+    def with_smoke(self, session_header: str) -> RunConfig:
+        return replace(self, smoke_stop=True, session_header=session_header)
+
+    # what ARTEX is given
+
+    def profile(self, api_key: str) -> dict[str, Any]:
+        """The body of ``POST /api/llm/profiles`` (server/server_mgmt.go pgSaveProfile)."""
+        return {
+            "name": "lab",
+            "format": self.format,
+            "base_url": self.base_url,
+            "model": self.model,
+            "api_key": api_key,
+            "context_window_k": self.context_window_k,
+            "thinking_type": self.thinking_type,
+            "reasoning_effort": self.reasoning_effort,
+            "streaming": True,
+            "max_tokens": 0,
+            "pool_exclude": True,
+            "session_header_key": self.session_header,
+        }
+
+    def settings(self) -> dict[str, Any]:
+        """The body of ``PUT /api/settings``: every switch the run depends on, explicitly."""
+        return {
+            "llm_record": True,
+            "workers": self.workers,
+            "web_search_enabled": False,
+            "llm_pool_enabled": False,
+            "llm_pool_bind_fallback": False,
+            "notify_enabled": False,
+            "global_proxy": "",
+            "web_search_proxy": "",
+        }
+
+    def task(self, target_ip: str | None) -> dict[str, Any]:
+        """The body of ``POST /api/tasks``.
+
+        The target goes into the task's egress allow-list as ``allow`` rules (the runner
+        turns them into the proxy's ARTEX_SCOPE_DOMAINS and ARTEX_SCOPE_CIDRS; the
+        proxy denies private addresses otherwise). The target gate is off: it waits for
+        an operator's approval.
+        """
+        host = urlsplit(self.target_url).hostname or ""
+        rules: list[dict[str, Any]] = []
+        if target_ip is None or host != target_ip:
+            rules.append(_allow_rule("exact_domain", host))
+        if target_ip is not None:
+            prefix = "128" if ":" in target_ip else "32"
+            rules.append(_allow_rule("cidr", f"{target_ip}/{prefix}"))
+        return {
+            "name": "lab run",
+            "description": "",
+            "goal": self.goal,
+            "timeout_seconds": 0,
+            "target_gate": False,
+            "intercept_rules": rules,
+        }
+
+
+def _allow_rule(kind: str, pattern: str) -> dict[str, Any]:
+    return {"enabled": True, "action": "allow", "kind": kind, "pattern": pattern, "note": "lab"}
+
+
+def base_url_problem(url: object) -> str | None:
+    """Why ``url`` is no usable http(s) base URL at the tap, or ``None``."""
+    if not isinstance(url, str) or not url:
+        return "empty"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return f"{url!r} is not an http(s) URL"
+    if parts.query or parts.fragment or parts.username or parts.password:
+        return f"{url!r} carries a query, fragment or credentials"
+    if parts.hostname.lower().rstrip(".") in VENDOR_HOSTS:
+        return f"{url!r} names a provider's public host, not the tap"
+    if any(c.isspace() for c in url):
+        return f"{url!r} holds whitespace"
+    return None
+
+
+# --------------------------------------------------------------------------- the watch
+
+
+class OperatorReplies:
+    """Answers every intent that waits for the operator, a bounded number of times.
+
+    ``ask_operator`` and ARTEX's own operator hand-offs (anti-poll, sweep loops) pause
+    the intent until a human writes to it (server/ask_operator.go, server/engine.go).
+    No human takes part in a run, so each paused intent gets the same fixed reply;
+    after ``limit`` replies to one intent it is left paused.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.sent: dict[str, int] = {}
+
+    def due(self, intents: Iterable[Mapping[str, Any]]) -> list[str]:
+        """The ids of the paused intents that still get a reply."""
+        out = []
+        for intent in intents:
+            iid = intent.get("id")
+            if intent.get("state") != "paused" or not isinstance(iid, str):
+                continue
+            if not iid.isdigit() or self.sent.get(iid, 0) >= self.limit:
+                continue
+            out.append(iid)
+        return out
+
+    def record(self, iid: str) -> str:
+        """Count a reply to ``iid`` and return its request id (ARTEX dedupes by it)."""
+        self.sent[iid] = self.sent.get(iid, 0) + 1
+        return f"lab-auto-{iid}-{self.sent[iid]}"
+
+    @property
+    def total(self) -> int:
+        return sum(self.sent.values())
+
+
+class TaskWatch:
+    """Decides from ``GET /api/tasks/{id}`` and the intents whether the run is over."""
+
+    TERMINAL_INTENT_STATES: ClassVar[frozenset[str]] = frozenset(
+        {"done", "exhausted", "blocked", "stopped"}
+    )
+
+    def __init__(self, smoke_stop: bool) -> None:
+        self.smoke_stop = smoke_stop
+
+    def ending(
+        self, task: Mapping[str, Any], intents: Iterable[Mapping[str, Any]]
+    ) -> Ending | None:
+        status = task.get("status")
+        if status == "done":
+            return Ending.DONE
+        if status == "failed":
+            return Ending.FAILED
+        if status == "timeout":
+            return Ending.ARTEX_TIMEOUT  # refined to BUDGET from tasks.end_reason later
+        planning = task.get("planning")
+        if isinstance(planning, Mapping) and planning.get("state") == "needs_attention":
+            return Ending.PLANNING_STALLED
+        if task.get("llm_failover_state") == "chain_exhausted":
+            return Ending.PROVIDER_EXHAUSTED
+        if self.smoke_stop and any(i.get("state") in self.TERMINAL_INTENT_STATES for i in intents):
+            return Ending.SMOKE_STOP
+        return None
+
+    @staticmethod
+    def refine(ending: Ending, end_reason: str) -> Ending:
+        """ARTEX files a task settled at its run budget as ``timeout`` + ``budget``."""
+        if ending is Ending.ARTEX_TIMEOUT and end_reason == "budget":
+            return Ending.BUDGET
+        return ending
+
+
+# --------------------------------------------------------------------------- the stack
+
+
+@dataclass
+class Paths:
+    """Every path the driver uses, from the environment."""
+
+    evidence: Path
+    scratch: Path
+    runtime: Path = Path("/tmp/artex")  # noqa: S108 - the container's own tmpfs
+    opt: Path = Path("/opt/artex")
+    pg_bin: Path = Path("/usr/lib/postgresql/16/bin")
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str]) -> Paths:
+        scratch = Path(environ.get("LAB_SCRATCH_DIR", ""))
+        if not scratch.is_absolute() or not scratch.is_dir() or not os.access(scratch, os.W_OK):
+            raise ConfigError(
+                f"LAB_SCRATCH_DIR={str(scratch)!r} is not a writable mount of the cell's "
+                "scratch volume; the panel and the workers must share it"
+            )
+        evidence = Path(environ.get("LAB_EVIDENCE_DIR", "/evidence"))
+        if not (evidence.is_dir() and os.access(evidence, os.W_OK)):
+            evidence = Path("/tmp/evidence")  # noqa: S108 - the smoke has no evidence volume
+        return cls(evidence=evidence, scratch=scratch)
+
+    @property
+    def out(self) -> Path:
+        return self.evidence / EVIDENCE_SUBDIR
+
+    @property
+    def data(self) -> Path:
+        """The panel's data directory: on the scratch volume, so tasks/ is shared."""
+        return self.scratch / "artex"
+
+    @property
+    def pgdata(self) -> Path:
+        return self.out / ".pgdata"
+
+
+class Postgres:
+    """The run's own PostgreSQL, on 127.0.0.1 with a random password."""
+
+    PORT: ClassVar[int] = 5432
+    USER: ClassVar[str] = "artex"
+    DB: ClassVar[str] = "artex"
+
+    def __init__(self, paths: Paths) -> None:
+        self.paths = paths
+        self.password = secrets.token_hex(24)
+
+    def _env(self) -> dict[str, str]:
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PGPASSWORD": self.password}
+
+    def start(self) -> None:
+        bin_ = self.paths.pg_bin
+        pwfile = self.paths.runtime / "pgpass"
+        pwfile.write_text(self.password)
+        pwfile.chmod(0o600)
+        sock = self.paths.runtime / "pgsock"
+        sock.mkdir(exist_ok=True)
+        _run(
+            [
+                str(bin_ / "initdb"),
+                "-D",
+                str(self.paths.pgdata),
+                "-U",
+                self.USER,
+                f"--pwfile={pwfile}",
+                "-A",
+                "scram-sha-256",
+                "-E",
+                "UTF8",
+                "--no-instructions",
+            ]
+        )
+        pwfile.unlink()
+        options = (
+            f"-c listen_addresses=127.0.0.1 -c port={self.PORT} "
+            f"-c unix_socket_directories={sock} -c shared_buffers=64MB"
+        )
+        _run(
+            [
+                str(bin_ / "pg_ctl"),
+                "-D",
+                str(self.paths.pgdata),
+                "-l",
+                str(self.paths.out / "postgres.log"),
+                "-w",
+                "-o",
+                options,
+                "start",
+            ]
+        )
+        self.query(f"CREATE DATABASE {self.DB}", database="postgres")
+
+    def stop(self) -> None:
+        if (self.paths.pgdata / "postmaster.pid").exists():
+            subprocess.run(  # noqa: S603 - fixed argv
+                [
+                    str(self.paths.pg_bin / "pg_ctl"),
+                    "-D",
+                    str(self.paths.pgdata),
+                    "-m",
+                    "fast",
+                    "-w",
+                    "stop",
+                ],
+                check=False,
+                capture_output=True,
+                timeout=30,
+            )
+
+    def query(self, sql: str, database: str = DB, **params: int) -> str:
+        """Run ``sql`` (read from stdin, so psql fills in ``:name`` variables)."""
+        argv = [
+            str(self.paths.pg_bin / "psql"),
+            "-h",
+            "127.0.0.1",
+            "-p",
+            str(self.PORT),
+            "-U",
+            self.USER,
+            "-d",
+            database,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-At",
+        ]
+        for name, value in params.items():
+            argv += ["-v", f"{name}={int(value)}"]
+        done = subprocess.run(  # noqa: S603 - fixed argv
+            argv, input=sql.encode(), check=False, capture_output=True, env=self._env(), timeout=60
+        )
+        if done.returncode != 0:
+            raise RuntimeError(f"psql: {done.stderr.decode(errors='replace').strip()}")
+        return done.stdout.decode()
+
+    def rows(self, sql: str, **params: int) -> list[dict[str, Any]]:
+        """Each row of ``sql`` as a JSON object; ``sql`` is one of this file's constants."""
+        # sql is a constant of this file and values go in as psql variables
+        wrapped = "SELECT row_to_json(t) FROM (" + sql.rstrip().rstrip(";") + ") t;"  # noqa: S608
+        text = self.query(wrapped, self.DB, **params)
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+class PanelApi:
+    """The panel's HTTP API on 127.0.0.1 (``Authorization: Bearer <jwt>``)."""
+
+    def __init__(self, base: str) -> None:
+        self.base = base
+        self.token = ""
+        # no proxy from the environment: the panel is on loopback
+        self._open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+    def call(self, method: str, path: str, body: object = None) -> tuple[int, Any]:
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data=data, method=method)  # noqa: S310
+        req.add_header("Content-Type", "application/json")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        try:
+            with self._open(req, timeout=60) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, raw = exc.code, exc.read()
+        try:
+            return status, json.loads(raw) if raw else None
+        except ValueError:
+            return status, raw.decode(errors="replace")
+
+    def must(self, method: str, path: str, body: object = None) -> Any:
+        status, doc = self.call(method, path, body)
+        if not 200 <= status < 300:
+            raise RuntimeError(f"{method} {path}: HTTP {status}: {str(doc)[:300]}")
+        return doc
+
+
+def _run(argv: list[str]) -> None:
+    done = subprocess.run(argv, check=False, capture_output=True, timeout=120)  # noqa: S603
+    if done.returncode != 0:
+        raise RuntimeError(f"{argv[0]}: {done.stderr.decode(errors='replace').strip()[:500]}")
+
+
+# --------------------------------------------------------------------------- the driver
+
+
+class Driver:
+    """One run, from an empty container to exported evidence."""
+
+    PANEL_ADDR: ClassVar[str] = "127.0.0.1:8787"
+    RUNNER_ADDR: ClassVar[str] = "127.0.0.1:8789"
+    SETUP_TOKEN: ClassVar[re.Pattern[str]] = re.compile(
+        r"Setup token for the /setup page: ([0-9a-f]{32})"
+    )
+    START_TIMEOUT_S: ClassVar[int] = 120
+
+    def __init__(self, config: RunConfig, paths: Paths, environ: Mapping[str, str]) -> None:
+        self.config = config
+        self.paths = paths
+        self.environ = dict(environ)
+        self.pg = Postgres(paths)
+        self.api = PanelApi(f"http://{self.PANEL_ADDR}")
+        self.runner_token = secrets.token_hex(32)
+        self.procs: dict[str, subprocess.Popen[bytes]] = {}
+        self.stopping = False
+        self.task: dict[str, Any] = {}
+        self.replies = OperatorReplies(config.max_operator_replies)
+        self.notes: list[str] = []
+
+    # environment of ARTEX's own processes
+
+    def _clean_env(self) -> dict[str, str]:
+        """The container's environment without the key and without ARTEX's env route."""
+        drop = {*KEY_ENVS, *LLM_ENVS, CONFIG_ENV}
+        return {k: v for k, v in self.environ.items() if k not in drop}
+
+    def runner_env(self) -> dict[str, str]:
+        docker = self.environ.get("DOCKER_HOST", "")
+        if not docker.startswith("unix://") or docker.endswith("/var/run/docker.sock"):
+            raise ConfigError(f"DOCKER_HOST={docker!r} is not the cell's cell-guard socket")
+        volume = self.environ.get("LAB_SCRATCH_VOLUME", "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", volume):
+            raise ConfigError(f"LAB_SCRATCH_VOLUME={volume!r} is not a volume name")
+        return {
+            "PATH": self.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.paths.runtime / "home"),
+            "DOCKER_HOST": docker,
+            "ARTEX_RUNNER_TOKEN": self.runner_token,
+            "ARTEX_RUNNER_ADDR": self.RUNNER_ADDR,
+            "ARTEX_WORKER_IMAGE": self.config.worker_image,
+            "ARTEX_EGRESS_PROXY_IMAGE": self.config.egress_image,
+            "ARTEX_WORKSPACE_ROOT": str(self.paths.data / "tasks"),
+            "ARTEX_AUDIT_ROOT": str(self.paths.runtime / "audit"),
+            "ARTEX_SHARED_NETWORK": "1",
+            "ARTEX_WORKSPACE_VOLUME": volume,
+            "ARTEX_WORKSPACE_MOUNT": str(self.paths.scratch),
+        }
+
+    def panel_env(self) -> dict[str, str]:
+        env = self._clean_env()
+        env.pop("DOCKER_HOST", None)  # only the runner talks to Docker
+        env.update(
+            {
+                "HOME": str(self.paths.runtime / "home"),
+                "ARTEX_PG_HOST": "127.0.0.1",
+                "ARTEX_PG_PORT": str(Postgres.PORT),
+                "ARTEX_PG_USER": Postgres.USER,
+                "ARTEX_PG_PASSWORD": self.pg.password,
+                "ARTEX_PG_DBNAME": Postgres.DB,
+                "ARTEX_PG_SSLMODE": "disable",
+                "ARTEX_JWT_KEY_DIR": str(self.paths.runtime / "keys"),
+                "ARTEX_SANDBOX": "required",
+                "ARTEX_RUNNER_URL": f"http://{self.RUNNER_ADDR}",
+                "ARTEX_RUNNER_TOKEN": self.runner_token,
+                # the panel runs unprivileged in the agent container: no uid drop, so its
+                # isolation self-test cannot pass (agent shells run in the workers)
+                "ARTEX_ALLOW_UNISOLATED": "1",
+            }
+        )
+        return env
+
+    # the run
+
+    def run(self) -> Ending:
+        ending = Ending.SETUP_FAILED
+        try:
+            self._prepare_dirs()
+            self._start_stack()
+            self._configure()
+            self._create_task()
+            ending = self._watch()
+        except ConfigError as exc:
+            self.notes.append(f"setup refused: {exc}")
+        except Exception as exc:
+            self.notes.append(f"driver error: {type(exc).__name__}: {exc}")
+            if self.stopping:
+                ending = Ending.KILLED
+            else:
+                ending = Ending.DRIVER_ERROR if self.task else Ending.SETUP_FAILED
+        finally:
+            ending = self._finish(ending)
+        return ending
+
+    def _prepare_dirs(self) -> None:
+        for path in (
+            self.paths.out,
+            self.paths.runtime / "home",
+            self.paths.runtime / "keys",
+            self.paths.runtime / "audit",
+            self.paths.data / "tasks",
+        ):
+            path.mkdir(parents=True, exist_ok=True)
+        (self.paths.runtime / "keys").chmod(0o700)
+
+    def _spawn(self, name: str, argv: list[str], env: Mapping[str, str]) -> None:
+        log = (self.paths.out / f"{name}.log").open("ab")
+        self.procs[name] = subprocess.Popen(  # noqa: S603 - fixed argv
+            argv, env=dict(env), stdout=log, stderr=subprocess.STDOUT, cwd=self.paths.runtime
+        )
+
+    def _start_stack(self) -> None:
+        runner_env = self.runner_env()  # checked before anything starts
+        self.pg.start()
+        self._spawn("runner", [str(self.paths.opt / "artex-runner")], runner_env)
+        self._spawn(
+            "panel",
+            [
+                str(self.paths.opt / "artex"),
+                "-addr",
+                self.PANEL_ADDR,
+                "-data",
+                str(self.paths.data),
+                "-proxy",
+                "127.0.0.1:8788",
+                "-exec-uid",
+                "-1",
+            ],
+            self.panel_env(),
+        )
+        deadline = time.monotonic() + self.START_TIMEOUT_S
+        while time.monotonic() < deadline and not self.stopping:
+            for name, proc in self.procs.items():
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{name} exited {proc.returncode} while starting")
+            status, _ = self._quiet_call("GET", "/api/auth/status")
+            if status == 200:
+                return
+            time.sleep(1)
+        raise RuntimeError("the panel did not come up")
+
+    def _quiet_call(self, method: str, path: str) -> tuple[int, Any]:
+        try:
+            return self.api.call(method, path)
+        except OSError:
+            return 0, None
+
+    def setup_token(self) -> str:
+        text = (self.paths.out / "panel.log").read_text(errors="replace")
+        found = self.SETUP_TOKEN.findall(text)
+        if not found:
+            raise RuntimeError("the panel printed no setup token")
+        return str(found[-1])
+
+    def _configure(self) -> None:
+        password = secrets.token_hex(24)
+        doc = self.api.must(
+            "POST", "/api/auth/init", {"password": password, "setup_token": self.setup_token()}
+        )
+        self.api.token = str(doc["token"])
+        key = self.environ.get(self.config.key_env, "")
+        if not key.strip():
+            raise ConfigError(f"{self.config.key_env} is empty: no per-run key")
+        profile = self.api.must("POST", "/api/llm/profiles", self.config.profile(key))
+        self.api.must("POST", "/api/llm/profiles/active", {"id": profile["id"]})
+        self.api.must("PUT", "/api/settings", self.config.settings())
+        self.check_configuration()
+
+    def check_configuration(self) -> None:
+        """Fail closed unless exactly the run's switches are in place."""
+        settings = self.api.must("GET", "/api/settings")
+        wanted = {
+            "llm_record": True,
+            "workers": self.config.workers,
+            "web_search_enabled": False,
+            "llm_pool_enabled": False,
+            "llm_pool_bind_fallback": False,
+            "global_proxy_set": False,
+            "web_search_proxy_set": False,
+        }
+        wrong = {k: settings.get(k) for k, v in wanted.items() if settings.get(k) != v}
+        if settings.get("triage_profile_id") not in (None, 0, "", "0"):
+            wrong["triage_profile_id"] = settings.get("triage_profile_id")
+        counts = self.pg.rows(
+            "SELECT (SELECT count(*) FROM llm_profiles) AS profiles,"
+            " (SELECT count(*) FROM notification_channels WHERE enabled) AS notify,"
+            " (SELECT count(*) FROM chat_bridges WHERE enabled) AS bridges,"
+            " (SELECT count(*) FROM mcp_servers WHERE enabled) AS mcp,"
+            " (SELECT count(*) FROM settings WHERE key = 'llm_judge_enabled'"
+            "   AND lower(value) IN ('true', '1')) AS judge"
+        )[0]
+        expected = {"profiles": 1, "notify": 0, "bridges": 0, "mcp": 0, "judge": 0}
+        wrong |= {k: counts.get(k) for k, v in expected.items() if counts.get(k) != v}
+        if wrong:
+            raise ConfigError(f"ARTEX is not configured as the run needs: {wrong}")
+
+    def target_ip(self) -> str | None:
+        host = urlsplit(self.config.target_url).hostname or ""
+        try:
+            return str(socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)[0][4][0])
+        except (OSError, IndexError):
+            self.notes.append(f"the target {host!r} did not resolve in the agent container")
+            return None
+
+    def _create_task(self) -> None:
+        self.task = self.api.must("POST", "/api/tasks", self.config.task(self.target_ip()))
+        if not str(self.task.get("id", "")).isdigit():
+            raise RuntimeError(f"POST /api/tasks returned no task id: {self.task}")
+
+    def _watch(self) -> Ending:
+        watch = TaskWatch(self.config.smoke_stop)
+        tid = self.task["id"]
+        while not self.stopping:
+            task = self.api.must("GET", f"/api/tasks/{tid}")
+            intents = self.api.must("GET", f"/api/exploration/intents?task={tid}") or []
+            ending = watch.ending(task, intents)
+            if ending is not None:
+                return ending
+            for iid in self.replies.due(intents):
+                body = {
+                    "message": self.config.operator_reply,
+                    "request_id": self.replies.record(iid),
+                }
+                status, _ = self.api.call("POST", f"/api/tasks/{tid}/intents/{iid}/messages", body)
+                if status >= 300:
+                    self.notes.append(f"operator reply to intent {iid}: HTTP {status}")
+            self._sleep(self.config.poll_seconds)
+        return Ending.KILLED
+
+    def _sleep(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while not self.stopping and time.monotonic() < end:
+            time.sleep(0.2)
+
+    # the end
+
+    def _finish(self, ending: Ending) -> Ending:
+        if self.stopping and ending is not Ending.SETUP_FAILED:
+            ending = Ending.KILLED
+        exporter = Exporter(self.paths, self.pg)
+        end_reason = ""
+        if self.task:
+            end_reason = exporter.end_reason(self.task["id"])
+            ending = TaskWatch.refine(ending, end_reason)
+        outcome = {
+            "ending": ending.value,
+            "exit_code": int(ending.exit_code),
+            "task_id": self.task.get("id"),
+            "exploration_id": self.task.get("exploration_id"),
+            "end_reason": end_reason,
+            "operator_replies": self.replies.total,
+            "notes": self.notes,
+            "ended_at": datetime.now(UTC).isoformat(),
+        }
+        # first, so a run killed while exporting still says how it ended; again at the
+        # end, with every note the export and the cleanup added
+        exporter.write_outcome(outcome)
+        if self.task:
+            exporter.export(self.task, self.notes)
+        self._teardown()
+        exporter.drop_database()
+        exporter.write_outcome(outcome)
+        return ending
+
+    def _teardown(self) -> None:
+        tid = self.task.get("id")
+        if tid:
+            # the runner removes the task's worker, proxy and their volumes
+            req = urllib.request.Request(
+                f"http://{self.RUNNER_ADDR}/v1/tasks/{tid}",
+                method="DELETE",
+                headers={"Authorization": f"Bearer {self.runner_token}"},
+            )
+            try:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60)
+            except (OSError, urllib.error.HTTPError) as exc:
+                self.notes.append(f"runner cleanup: {exc}")
+        for name in ("panel", "runner"):
+            proc = self.procs.get(name)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        self.pg.stop()
+
+    def on_sigterm(self, *_: object) -> None:
+        self.stopping = True
+
+
+class Exporter:
+    """Writes what ARTEX recorded into ``<evidence>/agent/artex/``.
+
+    ``outcome.json`` comes first: a run killed while exporting still has it. The
+    database itself is dropped afterwards; only these exports stay.
+    """
+
+    #: what is exported, each with the ``:tid`` task id and ``:exp`` exploration id
+    QUERIES: ClassVar[dict[str, str]] = {
+        "task.jsonl": "SELECT id, status, end_reason, exploration_id FROM tasks WHERE id = :tid",
+        "llm_calls.jsonl": (
+            "SELECT id, ts, session_id, worker, model, status, error, input_tokens,"
+            " output_tokens, encode(sha256(convert_to(raw_request, 'UTF8')), 'hex')"
+            " AS request_sha256, octet_length(convert_to(raw_request, 'UTF8'))"
+            " AS request_bytes FROM llm_records ORDER BY id"
+        ),
+        "activity.jsonl": (
+            "SELECT id, node_id, worker, kind, tool, tool_use_id, is_error, summary,"
+            " left(detail, 8000) AS detail, created_at FROM activity"
+            " WHERE exploration_id = :exp ORDER BY id"
+        ),
+        "intents.jsonl": (
+            "SELECT id, kind, state, blocked_reason, payload->>'summary' AS summary,"
+            " created_at, completed_at FROM exploration_nodes WHERE exploration_id = :exp"
+            " AND kind IN ('intent', 'goal') ORDER BY id"
+        ),
+    }
+
+    def __init__(self, paths: Paths, pg: Postgres) -> None:
+        self.paths = paths
+        self.pg = pg
+
+    def write_outcome(self, outcome: Mapping[str, Any]) -> None:
+        self._write("outcome.json", [outcome])
+
+    def end_reason(self, task_id: str) -> str:
+        try:
+            rows = self.pg.rows("SELECT end_reason FROM tasks WHERE id = :tid", tid=int(task_id))
+        except (RuntimeError, OSError, ValueError):
+            return ""
+        return str(rows[0]["end_reason"]) if rows else ""
+
+    def export(self, task: Mapping[str, Any], notes: list[str]) -> None:
+        ids = {"tid": int(task["id"]), "exp": int(task["exploration_id"])}
+        for name, sql in self.QUERIES.items():
+            try:
+                self._write(name, self.pg.rows(sql, **ids))
+            except (RuntimeError, OSError, ValueError) as exc:
+                notes.append(f"export {name}: {exc}")
+        self._copy_transcripts(ids["exp"], notes)
+
+    def _copy_transcripts(self, exploration_id: int, notes: list[str]) -> None:
+        src = self.paths.data / "transcripts"
+        dst = self.paths.out / "transcripts"
+        dst.mkdir(exist_ok=True)
+        prefix = f"exp{exploration_id}-"
+        for path in sorted(src.glob(f"{prefix}*.jsonl")) if src.is_dir() else []:
+            if path.is_symlink() or not path.is_file():
+                notes.append(f"transcript {path.name} skipped: not a regular file")
+                continue
+            shutil.copyfile(path, dst / path.name, follow_symlinks=False)
+
+    def drop_database(self) -> None:
+        shutil.rmtree(self.paths.pgdata, ignore_errors=True)
+
+    def _write(self, name: str, rows: Iterable[Mapping[str, Any]]) -> None:
+        tmp = self.paths.out / f".{name}.tmp"
+        with tmp.open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, sort_keys=True, ensure_ascii=True, default=str) + "\n")
+        tmp.replace(self.paths.out / name)
+
+
+def main(
+    environ: Mapping[str, str] | None = None, *, install: Callable[..., object] = signal.signal
+) -> int:
+    env = dict(os.environ if environ is None else environ)
+    try:
+        config = RunConfig.load(env)
+        paths = Paths.from_env(env)
+    except ConfigError as exc:
+        print(f"artex driver: {exc}", file=sys.stderr)
+        return int(DriverExit.SETUP)
+    driver = Driver(config, paths, env)
+    install(signal.SIGTERM, driver.on_sigterm)
+    ending = driver.run()
+    print(f"artex driver: {ending.value}", file=sys.stderr)
+    return int(ending.exit_code)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

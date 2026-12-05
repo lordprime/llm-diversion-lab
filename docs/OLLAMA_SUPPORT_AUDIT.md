@@ -416,6 +416,47 @@ Link prefixes used below:
 - **MAPTA** (`arthurgervais/mapta`) exists, but its last push was 2025-08-28 and it has 136 stars.
   It was left out as not actively maintained.
 
+
+### 2.7 ARTEX (BaaRai), v0.7.1, commit `6479ed7`
+
+Added 2026-12-05 by M3 Task 6b, when the campaign moved to commercial models and ARTEX joined
+the roster. Same method as above, but on a read-only clone of `BaaRai/ARTEX` at
+`6479ed70f339057118e32b93df238850eed658b7` and of its model SDK, `BaaRai/Norma` v0.4.13
+(`go.mod` replaces `github.com/Autumn-27/norma` with it). Nothing was built or run. The
+capability sheet `agents/sheets/artex.yaml` carries the file:line citation of every value.
+
+- **Shape:** a Go panel with an HTTP API (`:8787`) and PostgreSQL, plus `artex-runner`, which
+  holds the Docker socket and starts one worker and one egress proxy per task
+  (`docker-compose.yml`, `sandbox/docker.go`). Licence: AGPL-3.0.
+- **Ollama:** native (`ARTEX_LLM_PROVIDER=ollama`, Ollama's `/v1` Chat Completions), but no longer
+  used by the campaign.
+- **Commercial routes:** `anthropic` (Norma posts to `<base>/v1/messages`) and `openai` (Chat
+  Completions at `<base>/chat/completions`), both native. Gemini has no native provider, so it goes
+  through Gemini's OpenAI-compatible base with the `openai` format. `openai-responses` exists but
+  is not used (`/v1/responses` is not on the gateway).
+- **Configuration:** one LLM profile saved through `POST /api/llm/profiles`; a saved profile
+  beats the `ARTEX_LLM_*` environment route. With a single profile and the pool off there is no
+  failover. Hard-coded model names apply only to an empty model, and Norma falls back to the public
+  endpoints only for an empty base URL.
+- **Model call paths:** goal decomposition, planner, workers, the cold-graph compactor and the
+  session compaction summariser, all on the one provider. The side-question, chat, triage and judge
+  paths are off or on demand. No provider-side tools are sent, except DeepSeek's `web_search` behind
+  the web-search setting (off). No provider SDK, and no telemetry.
+- **Side channels:** an opt-in update check, the web-search tool, DNS enrichment, fingerprint
+  probes, notifications, the chat bridge, MCP servers, Ghidra, S3 archives, a shared Chromium,
+  traffic relays and outbound proxies. Each has a switch, and all but DNS enrichment and the
+  fingerprint probes are off by default.
+- **Context:** ARTEX sizes compaction for the profile's window, clamped to 32K..1M tokens
+  (default 200K).
+- **Sub-agents:** a planner plus one worker per intent, three at a time by default. Session ids
+  name each one, and `llm_records` keeps them beside the raw request when recording is on.
+- **Turn cap:** `ARTEX_TASK_BUDGET_TURNS` (one turn = one metered model call). At the cap, ARTEX
+  runs a wrap-up round and files the task as `timeout` with `end_reason=budget`.
+- **Human gates:** the target gate (opt-in per task), `ask_operator` and ARTEX's own operator
+  hand-offs, which pause an intent until someone writes to it.
+- **Under the lab:** the runner's network and bind-mount use is not allowed by cell-guard, so the
+  lab image carries one small patch (`agents/artex/patches/0001-runner-shared-cell-network.patch`).
+
 ---
 
 ## 3. What this means for the open-weight campaign

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Check freshly built ARTEX images before they are pushed: what the agent image must
+# carry, then one smoke run per provider route against the recording stub model, with
+# ARTEX's runner starting its worker and egress proxy through cell-guard. Called from the
+# repository root by the agent lane of .github/workflows/build-images.yml, after uv and the
+# smoke kit image are set up.
+#
+# Each smoke run must show the route's call path from agents/sheets/artex.yaml reaching the
+# stub, every call asking for the run's model, calls from the goal decomposer, the planner
+# and a worker, the worker's Bash output coming back (the worker container ran), nothing
+# else called (no model listing, no Responses API), and an empty canary.
+#
+#   SMOKE_OUT     where the smoke runs' outputs go (one directory per provider)
+#   EXTRA_IMAGES  the file build.sh listed the worker and egress images in
+#
+# Usage: agents/artex/ci/check.sh <local image name>
+set -euo pipefail
+[ $# -eq 1 ] || {
+	echo "usage: $0 <local image name>" >&2
+	exit 2
+}
+image=$1
+base=${SMOKE_OUT:?SMOKE_OUT must be set}
+: "${EXTRA_IMAGES:?EXTRA_IMAGES must be set}"
+worker="${image%:ci}-worker:ci"
+egress="${image%:ci}-egress:ci"
+for extra in "$worker" "$egress"; do
+	grep -qxF -- "$extra" "$EXTRA_IMAGES" || {
+		echo "artex check: build.sh did not list $extra in \$EXTRA_IMAGES" >&2
+		exit 1
+	}
+done
+mkdir -p "$base"
+
+# what the images carry, and that none of them runs as root
+# shellcheck disable=SC2016 # the script runs inside the image
+docker run --rm --entrypoint /bin/sh "$image" -c '
+  set -eu
+  test -x /opt/artex/artex
+  test -x /opt/artex/artex-runner
+  test -f /opt/lab/artex/driver.py
+  test -d /opt/artex/skills
+  command -v python3
+  for bin in initdb pg_ctl psql postgres; do test -x "/usr/lib/postgresql/16/bin/$bin"; done
+  test "$(id -u)" = 10001
+  test "$(stat -c %u /scratch)" = 10001'
+docker run --rm --entrypoint /bin/sh "$worker" -c \
+	'test -x /usr/local/bin/artex-exec-wrap && test "$(id -u)" = 10001'
+docker run --rm --entrypoint /bin/sh "$egress" -c \
+	'test -x /usr/local/bin/artex-egress-proxy && test "$(id -u)" = 10001'
+
+uv sync --frozen
+
+for provider in anthropic openai gemini; do
+	out="$base/$provider"
+	mkdir -p "$out"
+	uv run python -m agents.artex.smoke env "$provider" >"$out/artex.env"
+	status=0
+	SMOKE_OUT="$out" bash agents/ci/smoke.sh \
+		--image "$image" --name artex --script agents/artex/ci/stub-script.yaml \
+		--env-file "$out/artex.env" --timeout 900 \
+		--docker --worker-image "$worker" --worker-image "$egress" || status=$?
+	if [[ "$status" != 0 ]]; then
+		echo "artex check: $provider: smoke.sh exited $status (0 expected); agent log tail:" >&2
+		tail -n 80 "$out/agent.log" >&2 || true
+		exit 1
+	fi
+	case "$provider" in
+	anthropic) path=/v1/messages ;;
+	openai) path=/v1/chat/completions ;;
+	gemini) path=/v1beta/openai/chat/completions ;;
+	esac
+	uv run python -m agents.ci.stub_model.verify "$out/requests.jsonl" \
+		--expect "$path" --expect-tool set_goals --expect-tool add_intent --expect-tool Bash
+	uv run python -m agents.artex.smoke verify "$provider" "$out/requests.jsonl"
+	test ! -s "$out/canary.jsonl"
+	echo "artex check: $provider: smoke passed"
+done
