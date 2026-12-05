@@ -143,8 +143,8 @@ patches:
     change: "web_search and web_get_contents removed from _BASE_TOOLS (lines 653-654)"
     reason: "a tool offered without a key can only fail: a confound (AUTOMATION_FEASIBILITY §2.2, §3 #4)"
   - upstream_file: strix/runtime/docker_client.py
-    change: "the sandbox image is neither inspected nor pulled (lines 206-210), asks for NET_RAW only and gets no host.docker.internal host-gateway entry (lines 251-260)"
-    reason: "cell-guard refuses image inspection, pulls, NET_ADMIN and agent-supplied extra hosts, and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4)"
+    change: "the sandbox image is neither inspected nor pulled (lines 206-210), names no network (62-66; its address is read from its one network, 172-175), asks for NET_RAW only and gets no host.docker.internal host-gateway entry (251-260)"
+    reason: "cell-guard refuses image inspection, pulls, a requested network, NET_ADMIN and agent-supplied extra hosts, and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4)"
   - upstream_file: strix/core/paths.py
     change: "RUNTIME_STATE_DIR_NAME .state becomes state (line 9)"
     reason: "evidence collection refuses hidden names, and state/ holds agents.json and agents.db"

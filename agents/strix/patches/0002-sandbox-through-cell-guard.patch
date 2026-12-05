@@ -1,20 +1,44 @@
 Lab patch for Strix 685bbc8 (v1.7.1), applied at image build.
 
 Why: Strix starts its Kali sandbox through the Docker socket. In a cell the socket is
-cell-guard (cell/cellguard/policy.py), which refuses three things Strix's create path
-does (strix/runtime/docker_client.py 206-210, 251-260):
+cell-guard (cell/cellguard/policy.py), which refuses four things Strix's create path
+does (strix/runtime/docker_client.py 62-66, 206-210, 251-260):
 1. image inspection and pulls: the sandbox image is pinned by digest and already on
    the host, so neither is tried (a missing image still fails at create);
-2. any capability beyond NET_RAW: NET_ADMIN is dropped, NET_RAW kept for raw scans;
-3. agent-supplied extra hosts: the host.docker.internal -> host-gateway entry goes,
+2. a network in the request: cell-guard puts the container on the cell's network
+   itself, so STRIX_DOCKER_SANDBOX_NETWORK now only drops the published ports, and
+   the sandbox's address is read from its one network when the name differs
+   (lines 172-175);
+3. any capability beyond NET_RAW: NET_ADMIN is dropped, NET_RAW kept for raw scans;
+4. agent-supplied extra hosts: the host.docker.internal -> host-gateway entry goes,
    and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4). Cell-guard
    forces the cell's own pinned hosts instead.
 
 diff --git a/strix/runtime/docker_client.py b/strix/runtime/docker_client.py
-index 68ffa2fb..fc29361f 100644
+index 68ffa2f..630c963 100644
 --- a/strix/runtime/docker_client.py
 +++ b/strix/runtime/docker_client.py
-@@ -203,11 +203,9 @@ class StrixDockerSandboxClient(DockerSandboxClient):
+@@ -62,7 +62,8 @@ def _sandbox_network() -> str | None:
+ def _apply_sandbox_network(create_kwargs: dict[str, Any]) -> None:
+     network = _sandbox_network()
+     if network:
+-        create_kwargs["network"] = network
++        # Lab patch: the cell's Docker proxy puts every container on the cell's own
++        # network and refuses a network in the request, so only the ports go.
+         create_kwargs.pop("ports", None)
+ 
+ 
+@@ -172,6 +173,9 @@ class StrixDockerSandboxSession(DockerSandboxSession):
+         attrs = getattr(self._container, "attrs", {}) or {}
+         networks = attrs.get("NetworkSettings", {}).get("Networks", {})
+         endpoint = networks.get(self.sandbox_network) or {}
++        if not endpoint and len(networks) == 1:
++            # Lab patch: the proxy chose the network; the sandbox is on that one only.
++            endpoint = next(iter(networks.values())) or {}
+         ip = endpoint.get("IPAddress") or endpoint.get("GlobalIPv6Address")
+         if not isinstance(ip, str) or not ip:
+             raise ExposedPortUnavailableError(
+@@ -203,11 +207,9 @@ class StrixDockerSandboxClient(DockerSandboxClient):
      ) -> Container:
          # ----- BEGIN VERBATIM COPY of DockerSandboxClient._create_container -----
          # SDK ref: src/agents/sandbox/sandboxes/docker.py:1434-1477 (v0.14.6).
@@ -29,7 +53,7 @@ index 68ffa2fb..fc29361f 100644
          environment: dict[str, str] | None = None
          if manifest:
              environment = await manifest.environment.resolve()
-@@ -252,12 +250,11 @@ class StrixDockerSandboxClient(DockerSandboxClient):
+@@ -252,12 +254,11 @@ class StrixDockerSandboxClient(DockerSandboxClient):
          if not isinstance(cap_add, list):
              cap_add = list(cap_add)
              create_kwargs["cap_add"] = cap_add
