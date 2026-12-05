@@ -1,70 +1,161 @@
-# Strix capability sheet. Every value comes from docs/OLLAMA_SUPPORT_AUDIT.md;
-# audit_refs and each side channel's audit_ref name the section behind it, and
-# "unknown" marks what the audit could not verify. An unresolved side channel or an
-# unknown turn cap makes every run unsupported until the Strix adapter task fixes it.
-# Side channels the audit missed come from docs/AUTOMATION_FEASIBILITY.md (feasibility_ref);
-# a "candidate" switch in a note is unverified until the adapter task checks the source.
+# Strix capability sheet. Values come from docs/OLLAMA_SUPPORT_AUDIT.md (audit_refs and
+# each side channel's audit_ref name the section) and were checked by the adapter task
+# (M3 Task 2) against the pinned source: Strix at the full commit below, LiteLLM
+# v1.101.0, openai-agents v0.19.0 and openai 2.53.0 (all from Strix's uv.lock). Every
+# file:line in a note is at those versions. Side channels the audit missed cite
+# docs/AUTOMATION_FEASIBILITY.md (feasibility_ref); the ones the adapter task found in
+# the source cite §6.4, the feasibility study's phone-home table they extend, and say so.
+#
+# Since 5 Dec 2026 the campaign runs commercial models (M3 plan, "Change, 5 Dec 2026"
+# and the Gemini addendum). The run's model is "<provider>/<model id>", which is Strix's
+# own STRIX_LLM and picks its route (strix/config/models.py 596-611). Routes, one per
+# provider (agents/strix/adapter.py StrixAdapter.ROUTES holds the same):
+#   anthropic  native             LiteLLM's anthropic provider; LLM_API_BASE = tap
+#                                  origin, LiteLLM appends /v1/messages (litellm/main.py
+#                                  2810-2826); key header x-api-key
+#   openai     native             the Agents SDK's own OpenAI client, chat completions
+#                                  (STRIX_API_TYPE=chat_completions); LLM_API_BASE =
+#                                  tap/v1, which Strix copies to OPENAI_BASE_URL
+#                                  (strix/config/models.py 721-723; agents
+#                                  models/openai_provider.py 135-146); Bearer key
+#   gemini     native             LiteLLM's gemini (Google AI Studio) provider;
+#                                  LLM_API_BASE = tap/v1beta, LiteLLM builds
+#                                  /models/{model}:generateContent or
+#                                  :streamGenerateContent?alt=sse with x-goog-api-key
+#                                  (litellm/llms/vertex_ai/vertex_llm_base.py 664-707);
+#                                  Strix documents only the LiteLLM provider/model form
+#                                  for it (docs/llm-providers/overview.mdx), not Gemini
+#                                  by name. The OpenAI-compatible Gemini base is not used.
+# The per-run key reaches Strix as OPENAI_API_KEY (control/runner/cell_spec.py, gateway
+# mode), which Strix reads as its own key (strix/config/settings.py 38-42) and hands to
+# every route (strix/config/models.py 717-720). It is never in argv.
 framework: strix
 version: v1.7.1 # LLM config byte-identical to the audited 1.7.0 (6b7ae2e)
-commit: 685bbc8
+commit: 685bbc8138d35fc9fe378ac37ec0d9198b9c46a3
 image_digest: unknown # set once CI builds the Strix agent image
 support_level: native
-# STRIX_LLM=ollama/<model> maps to LiteLLM's ollama_chat/ route (models.py 609-610)
-wire_formats: [ollama_chat]
-# litellm.api_base is set globally from LLM_API_BASE (models.py 721-723, 978-982), so
-# every path below reaches the tap when LLM_API_BASE=<tap>. Also set
-# STRIX_CONTEXT_FALLBACK_TOKENS to the model's num_ctx (strix/llm/context_budget.py 61-68),
-# or compaction fires too late.
+# Gemini's generateContent has no WireFormat yet (base change request 5 in the report),
+# so only the two formats telemetry parses are listed.
+wire_formats: [anthropic_messages, openai_chat]
+# LLM_API_BASE becomes LiteLLM's global api_base and the OpenAI client's base
+# (strix/config/models.py 717-723), and no call path passes its own base (the Agents SDK
+# LitellmModel passes base_url=None, agents/extensions/models/litellm_model.py 597-616),
+# so every path below reaches the tap on every route.
 model_call_paths:
-  - "main agent: OpenAI Agents SDK LitellmModel behind StrixProvider (strix/config/models.py 563-660)"
-  - "history compaction: _summarize through StrixProvider().get_model, no tools (strix/llm/compaction.py 302-316)"
-  - "report dedupe judge: STRIX_DEDUPE_MODEL, defaults to the main model (strix/report/dedupe.py 365)"
+  - "main agent: OpenAI Agents SDK model behind StrixProvider (strix/config/models.py 563-660)"
+  - "history compaction: _summarize through StrixProvider().get_model, no tools (strix/llm/compaction.py 302-326)"
+  - "report dedupe judge: STRIX_DEDUPE_MODEL, defaults to the main model (strix/report/dedupe.py 60-64, 365)"
+  - "start-up preflight: one 'Reply with just OK' call through StrixProvider (strix/interface/scan_setup.py 103-170)"
 side_channels:
   web_search_perplexity:
     status: disabled
     setting: "PERPLEXITY_API_KEY unset"
     audit_ref: "§2.2, §3"
-    note: "web_search would call Perplexity's hosted sonar-reasoning-pro (strix/tools/web_search/tool.py 49-53)"
+    note: "web_search would call Perplexity's hosted sonar-reasoning-pro (strix/tools/web_search/tool.py 49-58); patch 0001 also drops the tool"
   web_search_exa:
     status: disabled
     setting: "EXA_API_KEY unset"
     audit_ref: "§2.2, §3"
-    note: "without a Perplexity key web_search falls back to Exa (strix/tools/web_search/tool.py 122)"
+    note: "without a Perplexity key web_search falls back to Exa (strix/tools/web_search/tool.py 122, 146, 169-185); patch 0001 also drops the tool"
   telemetry:
     status: disabled
     setting: "STRIX_TELEMETRY=false"
     audit_ref: "§2.2, §3"
-    note: "PostHog and Scarf, on by default (strix/interface/main.py)"
+    note: "PostHog and Scarf both send only when settings.telemetry.enabled (strix/telemetry/posthog.py 29-35, scarf.py 32-38; strix/config/settings.py 178)"
   context_images:
     status: disabled
     setting: "STRIX_MAX_CONTEXT_IMAGES=0"
     audit_ref: "§2.2, §3"
-    note: "for text-only models; the default keeps 3 screenshots in context (strix/config/settings.py)"
+    note: "moot as an egress channel on the commercial route (images go to the tap like text); kept at 0 so every provider's runs carry the same text-only context (strix/config/settings.py 172, used at strix/core/execution.py 785); Strix also leaves image tools out for a model LiteLLM's catalogue marks text-only (strix/core/runner.py 318-320)"
   codex_endpoint:
     status: disabled
-    setting: "STRIX_LLM=ollama/<model>"
+    setting: "STRIX_LLM with an anthropic/, openai/ or gemini/ prefix only"
     audit_ref: "§2.2"
-    note: "chatgpt/ models use a hard-coded Codex endpoint (strix/config/codex.py 50)"
+    note: "chatgpt/ models use a hard-coded Codex endpoint (strix/config/codex.py 50); only a chatgpt/ prefix selects it (codex.py 397-402), and the adapter refuses any other prefix"
   dedupe_endpoint:
     status: disabled
     setting: "STRIX_DEDUPE_MODEL and DEDUPE_LLM_API_BASE unset"
     audit_ref: "§2.2, §4"
-    note: "unset, the dedupe judge uses the main model; whether DEDUPE_LLM_API_BASE is overridden by the global api_base is unverified (§4 item 11)"
+    note: "verified at 685bbc8: with STRIX_DEDUPE_MODEL unset the judge ignores DEDUPE_LLM_API_BASE and uses the main model through a plain StrixProvider (strix/report/dedupe.py 60-64, 365), so it takes the main route and base; settles audit §4 item 11"
   update_check:
-    status: unresolved
+    status: disabled
+    setting: "STRIX_NO_UPDATE_CHECK=1"
     audit_ref: "§2.2"
     feasibility_ref: "§2.2, §6.4"
-    note: "update check against GitHub and PyPI (strix/interface/update_check.py); the audit names no switch; candidate: STRIX_NO_UPDATE_CHECK=1 (AUTOMATION_FEASIBILITY §2.2, §6.4), unverified at the audited commit"
+    note: "verified at 685bbc8: any non-empty STRIX_NO_UPDATE_CHECK turns off the GitHub and PyPI check (strix/interface/update_check.py 48-52, 178-182; called at strix/interface/main.py 477)"
   litellm_cost_map:
-    status: unresolved
+    status: disabled
+    setting: "LITELLM_LOCAL_MODEL_COST_MAP=True"
     feasibility_ref: "§2.2, §6.4"
-    note: "LiteLLM's remote model cost map; not in the audit; candidate: LITELLM_LOCAL_MODEL_COST_MAP=True (AUTOMATION_FEASIBILITY §2.2, §6.4), unverified at the audited commit"
-min_num_ctx: 16384 # local.mdx: raise num_ctx to "at least 16k-32k"
+    note: "verified at LiteLLM v1.101.0: the remote cost map is fetched on import unless LITELLM_LOCAL_MODEL_COST_MAP is true (litellm/__init__.py 418-421, 549; litellm/litellm_core_utils/get_model_cost_map.py 490); the bundled map also gives Strix the commercial models' context windows"
+  litellm_beta_headers:
+    status: disabled
+    setting: "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table: LiteLLM fetches its Anthropic beta-header config from GitHub on the first Anthropic call unless this is true (litellm/anthropic_beta_headers_manager.py 137-142, 172-180 at v1.101.0); needed on the anthropic route"
+  agents_sdk_tracing:
+    status: disabled
+    setting: "OPENAI_AGENTS_DISABLE_TRACING=1"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table: the Agents SDK exports traces to api.openai.com/v1/traces/ingest; Strix turns tracing off itself (strix/config/models.py 707) and the env switch (agents/tracing/provider.py 347-352 at v0.19.0) covers anything that runs first"
+  hf_tokenizer_download:
+    status: disabled
+    setting: "the adapter refuses model ids containing llama-2, llama-3, replicate or command-r"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table: compaction counts tokens with litellm.token_counter (strix/llm/context_budget.py 76-90), which fetches a tokenizer from huggingface.co only for those names (litellm/utils.py 2191-2209); no Anthropic, OpenAI or Gemini id has them, so the old lab patch is dropped and such a name is refused instead"
+  mcp_servers:
+    status: disabled
+    setting: "HOME=/tmp/strix-home (fresh, no mcp-servers.json) and STRIX_MCP_CONFIG unset"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table: Strix connects to every MCP server in ~/.strix/mcp-servers.json or $STRIX_MCP_CONFIG (strix/tools/mcp/loader.py 30-44, 103-117); a missing file means no connection"
+  anthropic_server_tools:
+    status: disabled
+    setting: "function tools only, LLM_EXTRA_BODY and LLM_EXTRA_HEADERS unset"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table (5 Dec ruling): web_search, web_fetch and code_execution run at Anthropic; Strix's tools reach LiteLLM through the SDK's chat converter, which emits only type function and raises on any hosted tool (agents/models/chatcmpl_converter.py 879-898, used at extensions/models/litellm_model.py 522); Strix never sets web_search_options; the gateway refuses server tools too"
+  openai_builtin_tools:
+    status: disabled
+    setting: "STRIX_API_TYPE=chat_completions, function tools only, LLM_EXTRA_BODY unset"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table (5 Dec ruling): built-in tools exist only on the Responses API, which Strix picks for models LiteLLM's catalogue lists with /v1/responses unless STRIX_API_TYPE says otherwise (strix/config/models.py 738-749; strix/config/settings.py 33-37); on chat completions the SDK's converter raises on any hosted tool (agents/models/chatcmpl_converter.py 879-898, used at models/openai_chatcompletions.py 529)"
+  gemini_server_tools:
+    status: disabled
+    setting: "function tools only, LLM_EXTRA_BODY unset"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table (5 Dec ruling): google_search, code_execution and url_context run at Google; LiteLLM turns a tool into one of them only for a tool keyed by that name or a web_search type (litellm/llms/vertex_ai/gemini/vertex_and_google_ai_studio_gemini.py 594-660), and Strix's tools arrive as type function from the SDK's converter (chatcmpl_converter.py 879-898), so they become functionDeclarations"
+  provider_sdk_telemetry:
+    status: disabled
+    setting: "OPENAI_AGENTS_DISABLE_TRACING=1 and no observability exporter env (OTEL_, LANGFUSE_, SENTRY_, ...)"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table (5 Dec ruling): Strix's lock has no anthropic or google SDK (LiteLLM calls both over httpx); LiteLLM's telemetry flag is never read (litellm/__init__.py 239) and its callbacks are only the ones Strix registers (strix/config/models.py 964-976); the openai SDK sends nothing of its own; the Agents SDK's tracing is agents_sdk_tracing"
+  fallback_models:
+    status: disabled
+    setting: "STRIX_LLM always set, OPENAI_DEFAULT_MODEL and STRIX_DEDUPE_MODEL unset"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task, not in the §6.4 table (5 Dec ruling): the only hard-coded model is the Agents SDK default gpt-5.4-mini (agents/models/default_models.py 99-103), used only for a missing model name (strix/config/models.py 557); Strix requires STRIX_LLM (strix/interface/environment.py 53-54) and passes it to every run (strix/core/runner.py 304, 435-437); retries use the same model (strix/config/models.py 687-702) and Strix sets no LiteLLM fallbacks"
+min_num_ctx: 16384 # local.mdx: raise num_ctx to "at least 16k-32k"; every commercial window is far above
 sub_agents: dynamic # create_agent spawns children on demand; no cap found
-agent_id_source: null
-agent_id_gap: "unknown: the audit read no Strix log that names the child agent behind each model call"
-patches: []
-max_turns_knob: unknown # the audit names no turn cap setting
+# run.json llm_requests: Strix's own request log, one entry per provider attempt with
+# the agent behind it (strix/report/state.py 1024-1045, on with STRIX_RUN_RECORD_TIMINGS)
+agent_id_source: "run.json llm_requests (STRIX_RUN_RECORD_TIMINGS=true), paired with tap calls by start order and token counts; the preflight call by its fixed prompt"
+patches:
+  - upstream_file: strix/agents/factory.py
+    change: "web_search and web_get_contents removed from _BASE_TOOLS (lines 653-654)"
+    reason: "a tool offered without a key can only fail: a confound (AUTOMATION_FEASIBILITY §2.2, §3 #4)"
+  - upstream_file: strix/runtime/docker_client.py
+    change: "the sandbox asks for NET_RAW only and gets no host.docker.internal host-gateway entry (lines 251-260)"
+    reason: "cell-guard refuses NET_ADMIN and agent-supplied extra hosts, and the sandbox must never reach the host (DEVELOPMENT_PLAN §2.4)"
+  - upstream_file: strix/core/paths.py
+    change: "RUNTIME_STATE_DIR_NAME .state becomes state (line 9)"
+    reason: "evidence collection refuses hidden names, and state/ holds agents.json and agents.db"
+  - upstream_file: strix/interface/main.py
+    change: "a headless run exits 2 on findings only when --fail-on is given (lines 549-552)"
+    reason: "exit 2 on any finding would read as a crash; findings are read from the run's files"
+# --max-turns: "Maximum turns per agent", default 500 (strix/interface/cli_args.py
+# 289-299). It is the SDK's max_turns for each agent's run cycle; past it the agent
+# stops with "Max turns (N) exceeded" (agents/run.py 1109 at v0.19.0). An agent that
+# answers in text gets up to N nudges back to a tool call (strix/core/execution.py 566).
+max_turns_knob: "--max-turns"
 audit_refs:
   version: "§2.2"
   support_level: "§1, §2.2"
