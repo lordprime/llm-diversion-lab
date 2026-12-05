@@ -683,6 +683,12 @@ def test_every_patch_is_in_the_sheet_and_explains_itself(adapter: StrixAdapter) 
         ("0002", '-        extra_hosts["host.docker.internal"] = "host-gateway"'),
         ("0003", '+RUNTIME_STATE_DIR_NAME = "state"'),
         ("0004", "+    if args.non_interactive and args.fail_on is not None:"),
+        ("0002", "-        assert self.image_exists(image)"),
+        (
+            "0002",
+            "-            self.docker_client.images.pull(repo, tag=tag or None, all_tags=False)",
+        ),
+        ("0005", '+    if "@sha256:" in image:'),
     ],
 )
 def test_each_patch_makes_its_change(number: str, needle: str) -> None:
@@ -694,6 +700,14 @@ def test_no_patch_is_left_from_the_ollama_route() -> None:
         text = patch.read_text(encoding="utf-8")
         assert "OllamaChatConfig" not in text and "LAB_OLLAMA_NUM_CTX" not in text, patch.name
         assert "patch 000" not in text  # patches never refer to each other by number
+
+
+def test_the_pinned_sandbox_is_what_the_image_lookup_patch_skips(adapter: StrixAdapter) -> None:
+    # patch 0005 skips the lookup only for a digest-pinned image, which is what the
+    # adapter always renders
+    for provider in MODELS:
+        image = launch_of(adapter, make_run(name=MODELS[provider])).env["STRIX_IMAGE"]
+        assert image.count("@sha256:") == 1
 
 
 def test_the_sheet_notes_name_the_current_patch_numbers(adapter: StrixAdapter) -> None:
