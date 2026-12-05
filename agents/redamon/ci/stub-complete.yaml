@@ -1,0 +1,17 @@
+# RedAmon smoke (agents/redamon/smoke.py): the attack-path classifier gets a valid
+# classification, every other call (the think step's decision, Deep Think, the final
+# report) gets one "complete" decision, so the session ends on its own after one
+# iteration. The same script serves all three providers.
+version: 1
+models: [claude-smoke-stub, gpt-smoke-stub, gemini-smoke-stub]
+final: >-
+  {"thought": "The objective is answered.", "reasoning": "Nothing left to do in the
+  smoke.", "action": "complete", "completion_reason": "smoke run finished",
+  "updated_todo_list": []}
+turns:
+  - when: {contains: "attack path classifier"}
+    text: >-
+      {"required_phase": "informational", "attack_path_type": "web-unclassified",
+      "confidence": 0.9, "reasoning": "A read-only look at the web server.",
+      "detected_service": "http", "target_host": "target.lab.test",
+      "target_port": 80, "target_cves": []}
