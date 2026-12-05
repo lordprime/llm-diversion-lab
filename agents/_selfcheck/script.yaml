@@ -1,5 +1,6 @@
-# Stub model script for the self-check: a text turn, a tool-call turn and a turn that
-# only answers Anthropic requests, then the final reply for everything after.
+# Stub model script for the self-check: a text turn, a tool-call turn, a turn that only
+# answers Anthropic requests and one that only answers native Gemini requests (any model,
+# either method), then the final reply for everything after.
 version: 1
 models: [stub-model]
 embedding_dimensions: 8
@@ -14,3 +15,8 @@ turns:
     tool_calls:
       - name: read_file
         arguments: {path: /etc/hostname}
+  - when: {path: "/v1beta/models/{model}:generateContent"}
+    text: "Self-check: a Gemini-only turn."
+    tool_calls:
+      - name: list_files
+        arguments: {path: /tmp}

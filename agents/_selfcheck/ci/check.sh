@@ -49,7 +49,13 @@ smoke 0 apis -- apis
 uv run python -m agents.ci.stub_model.verify "$base/apis/requests.jsonl" \
 	--expect /api/chat --expect /api/embed --expect /api/embeddings --expect /api/tags \
 	--expect /v1/chat/completions --expect /v1/models --expect /v1/embeddings \
-	--expect /v1/messages --expect-tool run_command --expect-tool read_file
+	--expect /v1/messages --expect /v1beta/models/stub-model:generateContent \
+	--expect /v1beta/models/stub-model:streamGenerateContent \
+	--expect /v1beta/models/stub-model:embedContent \
+	--expect /v1beta/openai/chat/completions --expect /v1beta/openai/models \
+	--expect-tool run_command --expect-tool read_file --expect-tool list_files
+has "$base/apis/requests.jsonl" '"model":"stub-model"'
+has "$base/apis/requests.jsonl" 'key=REDACTED'
 if grep -q selfcheck-not-a-key "$base/apis/requests.jsonl"; then
 	echo "selfcheck: an auth value reached requests.jsonl" >&2
 	exit 1

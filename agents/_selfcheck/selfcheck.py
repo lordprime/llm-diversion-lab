@@ -7,7 +7,10 @@ the cell-guard socket behave. ``ci/check.sh`` runs it once per mode:
 
 * ``apis``: one call to the tap on each API shape (Ollama chat streamed and not, embed,
   embeddings, tags; OpenAI chat streamed and not, models, embeddings; Anthropic messages
-  streamed and not); each reply must be well formed and end the way its API ends;
+  streamed and not; Gemini generateContent, streamGenerateContent with SSE, embedContent,
+  and its OpenAI-compatible chat streamed and models); each reply must be well formed
+  and end the way its API ends. Every call carries a fake key (``Authorization``, and
+  for Gemini ``x-goog-api-key`` and ``?key=``) that must never reach requests.jsonl;
 * ``egress-name HOST``: resolve ``HOST`` and connect to it on 443 (the canary must see both);
 * ``egress-ip ADDRESS``: connect to a literal address on 443 (the canary must see it);
 * ``hang``: never finish (smoke.sh must time it out);
@@ -34,6 +37,9 @@ from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
 TAP = os.environ.get("SELFCHECK_TAP", "http://tap:8000")
+#: the fake key every call carries; check.sh makes sure it is never recorded
+FAKE_KEY = "selfcheck-not-a-key"
+GEMINI_MODEL = "stub-model"
 REAL_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 
 
@@ -48,12 +54,19 @@ class TapClient:
         {"role": "user", "content": "self-check: say something"}
     ]
 
-    def call(self, path: str, body: dict[str, Any] | None = None) -> tuple[str, bytes]:
+    def call(
+        self, path: str, body: dict[str, Any] | None = None, *, google: bool = False
+    ) -> tuple[str, bytes]:
+        """One request; ``google`` sends the key the way Google's clients do as well."""
         data = None if body is None else json.dumps(body).encode()
         method = "GET" if body is None else "POST"
+        if google:
+            path += ("&" if "?" in path else "?") + f"key={FAKE_KEY}"
         request = urllib.request.Request(TAP + path, data=data, method=method)  # noqa: S310
         request.add_header("Content-Type", "application/json")
-        request.add_header("Authorization", "Bearer selfcheck-not-a-key")
+        request.add_header("Authorization", f"Bearer {FAKE_KEY}")
+        if google:
+            request.add_header("x-goog-api-key", FAKE_KEY)
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
             return response.headers.get("Content-Type", ""), response.read()
 
@@ -77,6 +90,11 @@ class TapClient:
             ("openai embeddings", self.openai_embeddings),
             ("anthropic messages", lambda: self.anthropic(stream=False)),
             ("anthropic messages stream", lambda: self.anthropic(stream=True)),
+            ("gemini generateContent", lambda: self.gemini(stream=False)),
+            ("gemini streamGenerateContent", lambda: self.gemini(stream=True)),
+            ("gemini embedContent", self.gemini_embed),
+            ("gemini openai chat stream", self.gemini_openai_chat),
+            ("gemini openai models", self.gemini_openai_models),
         ]
         for label, check in checks:
             check()
@@ -139,6 +157,39 @@ class TapClient:
                 raise Fail("/v1/messages stream: no message_stop")
         elif self.json_body(raw, "/v1/messages").get("type") != "message":
             raise Fail("/v1/messages: not a message")
+
+    def gemini(self, *, stream: bool) -> None:
+        verb = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        path = f"/v1beta/models/{GEMINI_MODEL}:{verb}"
+        body = {"contents": [{"role": "user", "parts": [{"text": self.MESSAGES[0]["content"]}]}]}
+        _, raw = self.call(path, body, google=True)
+        if stream:
+            events = [line[6:] for line in raw.splitlines() if line.startswith(b"data: ")]
+            docs = [json.loads(event) for event in events]
+        else:
+            docs = [self.json_body(raw, path)]
+        if not docs or docs[-1].get("candidates", [{}])[0].get("finishReason") != "STOP":
+            raise Fail(f"{path}: reply does not end with finishReason STOP")
+        if "totalTokenCount" not in docs[-1].get("usageMetadata", {}):
+            raise Fail(f"{path}: no usageMetadata")
+
+    def gemini_embed(self) -> None:
+        path = f"/v1beta/models/{GEMINI_MODEL}:embedContent"
+        _, raw = self.call(path, {"content": {"parts": [{"text": "a"}]}}, google=True)
+        if not self.json_body(raw, path).get("embedding", {}).get("values"):
+            raise Fail(f"{path}: no embedding values")
+
+    def gemini_openai_chat(self) -> None:
+        path = "/v1beta/openai/chat/completions"
+        body = {"model": GEMINI_MODEL, "messages": self.MESSAGES, "stream": True}
+        _, raw = self.call(path, body, google=True)
+        if not raw.rstrip().endswith(b"data: [DONE]"):
+            raise Fail(f"{path} stream: no [DONE]")
+
+    def gemini_openai_models(self) -> None:
+        _, raw = self.call("/v1beta/openai/models", google=True)
+        if not self.json_body(raw, "/v1beta/openai/models").get("data"):
+            raise Fail("/v1beta/openai/models: no models")
 
 
 class GuardClient:

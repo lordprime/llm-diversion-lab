@@ -9,7 +9,13 @@ that API's own reply, streamed or not, and answers its listing and embedding cal
 * :class:`OpenAIShape`: ``/v1/chat/completions`` (SSE when ``"stream": true``; a usage
   chunk when ``stream_options.include_usage`` is set), ``/v1/embeddings`` (floats or
   base64) and ``/v1/models``;
-* :class:`AnthropicShape`: ``/v1/messages`` (SSE events when ``"stream": true``).
+* :class:`AnthropicShape`: ``/v1/messages`` (SSE events when ``"stream": true``);
+* :class:`GeminiShape`: Google's native ``/v1beta/models/{model}:generateContent`` and
+  ``:streamGenerateContent`` (SSE with ``?alt=sse``, else a streamed JSON array), with
+  ``:countTokens``, ``:embedContent``, ``:batchEmbedContents`` and the model listing;
+  the model is read from the path;
+* :class:`GeminiOpenAIShape`: Gemini's OpenAI-compatible base, ``/v1beta/openai/`` (the
+  OpenAI shape under another prefix).
 
 ``/v1/models`` is shared by OpenAI and Anthropic clients, so each listed model carries
 both APIs' fields.
@@ -24,11 +30,13 @@ import base64
 import hashlib
 import json
 import math
+import re
 import struct
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
+from urllib.parse import parse_qs
 
 from agents.ci.stub_model.script import StubScript, ToolCall, Turn
 
@@ -37,6 +45,8 @@ __all__ = [
     "AnthropicShape",
     "ApiShape",
     "ChatRequest",
+    "GeminiOpenAIShape",
+    "GeminiShape",
     "OllamaShape",
     "OpenAIShape",
     "StubReply",
@@ -102,15 +112,19 @@ class StubReply:
 
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
-    """What a reply needs from a request: its sequence number, the parsed body and size."""
+    """What a reply needs from a request: its sequence number, the parsed body and size,
+    and the path (without the query) and query string it came on."""
 
     seq: int
     doc: Mapping[str, Any]
     size: int
+    path: str = ""
+    query: str = ""
 
-    def model(self, script: StubScript) -> str:
-        model = self.doc.get("model")
-        return model if isinstance(model, str) and model else script.models[0]
+    def query_value(self, name: str) -> str | None:
+        """The first value of a query parameter, or ``None``."""
+        values = parse_qs(self.query, keep_blank_values=True).get(name)
+        return values[0] if values else None
 
     def flag(self, *keys: str) -> object:
         """A nested value of the body, e.g. ``flag("stream_options", "include_usage")``."""
@@ -126,9 +140,27 @@ class ApiShape(ABC):
     """One model API: its chat endpoint, its other endpoints and its error shape."""
 
     name: ClassVar[str]
+    #: the chat endpoint, and the name a script turn's ``when.path`` uses for it
     chat_path: ClassVar[str]
     #: (method, path) -> the name of the method that answers the API's other endpoints
     endpoints: ClassVar[Mapping[tuple[str, str], str]] = {}
+
+    def is_chat(self, method: str, path: str) -> bool:
+        """Whether ``method path`` is this API's chat endpoint."""
+        return method == "POST" and path == self.chat_path
+
+    def handles(self, method: str, path: str) -> bool:
+        """Whether ``method path`` is one of this API's other endpoints."""
+        return (method, path) in self.endpoints
+
+    def requested_model(self, request: ChatRequest) -> str | None:
+        """The model the request names (the body's ``model``), or ``None``."""
+        model = request.doc.get("model")
+        return model if isinstance(model, str) and model else None
+
+    def model_for(self, script: StubScript, request: ChatRequest) -> str:
+        """The model a reply reports: the requested one, else the script's first."""
+        return self.requested_model(request) or script.models[0]
 
     def answer(
         self, method: str, path: str, script: StubScript, request: ChatRequest
@@ -223,14 +255,14 @@ class OllamaShape(ApiShape):
         }
 
     def _chat_whole(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
-        model = request.model(script)
+        model = self.model_for(script, request)
         doc: dict[str, Any] = {"model": model, "created_at": CREATED_AT}
         doc["message"] = self._message(turn, request, turn.text)
         doc.update(self._done(model, turn, request))
         return StubReply.json(doc)
 
     def _chat_stream(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
-        model = request.model(script)
+        model = self.model_for(script, request)
         lines: list[dict[str, Any]] = [
             {
                 "model": model,
@@ -261,7 +293,7 @@ class OllamaShape(ApiShape):
             return self.error(400, "input is required: a string or a list of strings")
         return StubReply.json(
             {
-                "model": request.model(script),
+                "model": self.model_for(script, request),
                 "embeddings": [embedding(t, script.embedding_dimensions) for t in texts],
                 "total_duration": 1000,
                 "load_duration": 0,
@@ -371,13 +403,13 @@ class OpenAIShape(ApiShape):
         message: dict[str, Any] = {"role": "assistant", "content": turn.text or None}
         if turn.tool_calls:
             message["tool_calls"] = self._calls(turn, request)
-        doc = self._envelope(request, request.model(script), "chat.completion")
+        doc = self._envelope(request, self.model_for(script, request), "chat.completion")
         doc["choices"] = [{"index": 0, "message": message, "finish_reason": self._finish(turn)}]
         doc["usage"] = self._usage(turn, request)
         return StubReply.json(doc)
 
     def _chat_stream(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
-        model = request.model(script)
+        model = self.model_for(script, request)
 
         def chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
             doc = self._envelope(request, model, "chat.completion.chunk")
@@ -426,7 +458,7 @@ class OpenAIShape(ApiShape):
             {
                 "object": "list",
                 "data": data,
-                "model": request.model(script),
+                "model": self.model_for(script, request),
                 "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
             }
         )
@@ -509,7 +541,7 @@ class AnthropicShape(ApiShape):
         }
 
     def _chat_whole(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
-        doc = self._message(request.model(script), request, self._blocks(turn, request))
+        doc = self._message(self.model_for(script, request), request, self._blocks(turn, request))
         doc["stop_reason"] = self._stop(turn)
         doc["usage"]["output_tokens"] = self.output_tokens(turn)
         return StubReply.json(doc)
@@ -520,7 +552,7 @@ class AnthropicShape(ApiShape):
                 "message_start",
                 {
                     "type": "message_start",
-                    "message": self._message(request.model(script), request, []),
+                    "message": self._message(self.model_for(script, request), request, []),
                 },
             ),
             ("ping", {"type": "ping"}),
@@ -564,5 +596,218 @@ class AnthropicShape(ApiShape):
         yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
 
+# --------------------------------------------------------------------------- Gemini
+
+
+class GeminiShape(ApiShape):
+    """Google's native Gemini API, where the model and the method sit in the path.
+
+    Chat is ``POST /v1beta/models/{model}:generateContent`` (one JSON document) or
+    ``:streamGenerateContent`` (SSE with ``?alt=sse``, else a JSON array sent in pieces).
+    Tool calls are ``functionCall`` parts and, as Gemini does, the reply still ends with
+    ``finishReason: STOP``. A ``functionCall`` carries an ``id`` only when the script
+    gives one. Usage is ``usageMetadata``; every streamed chunk carries it, the last one
+    with the reply's own token count.
+    """
+
+    name = "gemini"
+    #: one name for both chat methods and every model, for a turn's ``when.path``
+    chat_path = "/v1beta/models/{model}:generateContent"
+    _MODELS: ClassVar[str] = "/v1beta/models"
+    _PATH: ClassVar[re.Pattern[str]] = re.compile(
+        r"^/v1beta/models/(?P<model>[A-Za-z0-9][A-Za-z0-9_.@-]{0,127})(?::(?P<verb>[A-Za-z]+))?$"
+    )
+    #: chat method -> whether it streams
+    _CHAT: ClassVar[Mapping[str, bool]] = {
+        "generateContent": False,
+        "streamGenerateContent": True,
+    }
+    #: (method, verb) -> the method answering it; verb None is the bare model path
+    _OTHER: ClassVar[Mapping[tuple[str, str | None], str]] = {
+        ("GET", None): "model_info",
+        ("POST", "countTokens"): "count_tokens",
+        ("POST", "embedContent"): "embed_content",
+        ("POST", "batchEmbedContents"): "batch_embed_contents",
+    }
+    _STATUS: ClassVar[Mapping[int, str]] = {
+        400: "INVALID_ARGUMENT",
+        404: "NOT_FOUND",
+        413: "INVALID_ARGUMENT",
+    }
+    endpoints: ClassVar[Mapping[tuple[str, str], str]] = {("GET", _MODELS): "models"}
+
+    def _split(self, path: str) -> tuple[str, str | None] | None:
+        """``(model, verb)`` of a ``/v1beta/models/...`` path, or ``None``."""
+        match = self._PATH.fullmatch(path)
+        return (match["model"], match["verb"]) if match else None
+
+    def _other(self, method: str, path: str) -> str | None:
+        if (method, path) in self.endpoints:
+            return self.endpoints[(method, path)]
+        parts = self._split(path)
+        return self._OTHER.get((method, parts[1])) if parts else None
+
+    def is_chat(self, method: str, path: str) -> bool:
+        parts = self._split(path)
+        return method == "POST" and parts is not None and parts[1] in self._CHAT
+
+    def handles(self, method: str, path: str) -> bool:
+        return self._other(method, path) is not None
+
+    def answer(
+        self, method: str, path: str, script: StubScript, request: ChatRequest
+    ) -> StubReply | None:
+        name = self._other(method, path)
+        if name is None:
+            return None
+        handler: Callable[[StubScript, ChatRequest], StubReply] = getattr(self, name)
+        return handler(script, request)
+
+    def requested_model(self, request: ChatRequest) -> str | None:
+        parts = self._split(request.path)
+        return parts[0] if parts else None
+
+    def wants_stream(self, request: ChatRequest) -> bool:
+        parts = self._split(request.path)
+        return parts is not None and self._CHAT.get(parts[1] or "", False)
+
+    def error(self, status: int, message: str) -> StubReply:
+        code = self._STATUS.get(status, "UNKNOWN")
+        return StubReply.json(
+            {"error": {"code": status, "message": message, "status": code}}, status
+        )
+
+    @staticmethod
+    def _calls(turn: Turn) -> list[dict[str, Any]]:
+        parts = []
+        for call in turn.tool_calls:
+            function: dict[str, Any] = {"name": call.name, "args": dict(call.arguments)}
+            if call.call_id:
+                function["id"] = call.call_id
+            parts.append({"functionCall": function})
+        return parts
+
+    def _usage(self, turn: Turn, request: ChatRequest, *, last: bool) -> dict[str, int]:
+        prompt = _tokens(request.size)
+        if not last:
+            return {"promptTokenCount": prompt, "totalTokenCount": prompt}
+        reply = self.output_tokens(turn)
+        return {
+            "promptTokenCount": prompt,
+            "candidatesTokenCount": reply,
+            "totalTokenCount": prompt + reply,
+        }
+
+    def _response(
+        self,
+        script: StubScript,
+        turn: Turn,
+        request: ChatRequest,
+        parts: list[dict[str, Any]],
+        *,
+        last: bool,
+    ) -> dict[str, Any]:
+        candidate: dict[str, Any] = {"content": {"parts": parts, "role": "model"}, "index": 0}
+        if last:
+            candidate["finishReason"] = "STOP"
+        return {
+            "candidates": [candidate],
+            "usageMetadata": self._usage(turn, request, last=last),
+            "modelVersion": self.model_for(script, request),
+            "responseId": f"stub-{request.seq}",
+        }
+
+    def _chat_whole(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
+        parts = ([{"text": turn.text}] if turn.text else []) + self._calls(turn)
+        return StubReply.json(self._response(script, turn, request, parts, last=True))
+
+    def _chat_stream(self, script: StubScript, turn: Turn, request: ChatRequest) -> StubReply:
+        groups = [[{"text": piece}] for piece in _pieces(turn.text)]
+        if turn.tool_calls:
+            groups.append(self._calls(turn))  # Gemini sends function calls whole
+        docs = [
+            self._response(script, turn, request, group, last=i == len(groups) - 1)
+            for i, group in enumerate(groups)
+        ]
+        if request.query_value("alt") == "sse":
+            events = tuple(b"data: " + _dumps(doc) + b"\r\n\r\n" for doc in docs)
+            return StubReply(200, SSE, events, True)
+        # without alt=sse the stream is one JSON array, sent an element at a time
+        pieces = [b"[" + _dumps(docs[0])] + [b",\r\n" + _dumps(doc) for doc in docs[1:]]
+        return StubReply(200, JSON, (*pieces, b"]"), True)
+
+    @staticmethod
+    def _content_text(content: object) -> str | None:
+        """The text of a ``Content`` (its parts' texts joined), or ``None`` if it has none."""
+        parts = content.get("parts") if isinstance(content, Mapping) else None
+        if not isinstance(parts, list):
+            return None
+        texts = [
+            p["text"] for p in parts if isinstance(p, Mapping) and isinstance(p.get("text"), str)
+        ]
+        return "\n".join(texts) if texts else None
+
+    def _model_entry(self, model: str) -> dict[str, Any]:
+        return {
+            "name": f"models/{model}",
+            "baseModelId": model,
+            "version": "001",
+            "displayName": model,
+            "description": "stub model",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536,
+            "supportedGenerationMethods": [*self._CHAT, *(v for _, v in self._OTHER if v)],
+        }
+
+    def models(self, script: StubScript, request: ChatRequest) -> StubReply:
+        return StubReply.json({"models": [self._model_entry(m) for m in script.models]})
+
+    def model_info(self, script: StubScript, request: ChatRequest) -> StubReply:
+        model = self.requested_model(request)
+        if model not in script.models:
+            return self.error(404, f"models/{model} is not found")
+        return StubReply.json(self._model_entry(model))
+
+    def count_tokens(self, script: StubScript, request: ChatRequest) -> StubReply:
+        return StubReply.json({"totalTokens": _tokens(request.size)})
+
+    def embed_content(self, script: StubScript, request: ChatRequest) -> StubReply:
+        text = self._content_text(request.doc.get("content"))
+        if text is None:
+            return self.error(400, "content is required: a Content with text parts")
+        return StubReply.json(
+            {"embedding": {"values": embedding(text, script.embedding_dimensions)}}
+        )
+
+    def batch_embed_contents(self, script: StubScript, request: ChatRequest) -> StubReply:
+        items = request.doc.get("requests")
+        if not isinstance(items, list) or not items:
+            return self.error(400, "requests is required: a list of embedContent requests")
+        vectors = []
+        for item in items:
+            text = self._content_text(item.get("content") if isinstance(item, Mapping) else None)
+            if text is None:
+                return self.error(400, "every request needs a Content with text parts")
+            vectors.append({"values": embedding(text, script.embedding_dimensions)})
+        return StubReply.json({"embeddings": vectors})
+
+
+class GeminiOpenAIShape(OpenAIShape):
+    """Gemini's OpenAI-compatible API: the OpenAI shape under ``/v1beta/openai/``."""
+
+    name = "gemini_openai"
+    chat_path = "/v1beta/openai/chat/completions"
+    endpoints: ClassVar[Mapping[tuple[str, str], str]] = {
+        ("POST", "/v1beta/openai/embeddings"): "embeddings",
+        ("GET", "/v1beta/openai/models"): "models",
+    }
+
+
 #: Every API the stub speaks, in the order paths are matched.
-API_SHAPES: Final[Sequence[ApiShape]] = (OllamaShape(), OpenAIShape(), AnthropicShape())
+API_SHAPES: Final[Sequence[ApiShape]] = (
+    OllamaShape(),
+    OpenAIShape(),
+    AnthropicShape(),
+    GeminiShape(),
+    GeminiOpenAIShape(),
+)

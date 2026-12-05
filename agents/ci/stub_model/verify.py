@@ -10,6 +10,11 @@ through the lab's telemetry parsers (:func:`control.telemetry.wire.parse_call`, 
 code that reads a real run's tap evidence), every ``--expect`` path was called at least
 once and every ``--expect-tool`` name was handed to the agent in a tool call. Otherwise
 it prints one line per problem and exits 1 (2 for a file it cannot read).
+
+Native Gemini replies (``/v1beta/models/<model>:generateContent``) have no telemetry
+parser yet, so for them the tool names come from the stub's own record (``tool_calls``).
+A Gemini path is expected exactly as called, model included, e.g.
+``--expect /v1beta/models/gemini-2.5-flash:streamGenerateContent``.
 """
 
 from __future__ import annotations
@@ -35,11 +40,13 @@ _FIELDS: Final = frozenset(
         "method",
         "path",
         "api",
+        "model",
         "headers",
         "body_format",
         "body",
         "stream",
         "turn",
+        "tool_calls",
         "status",
         "response_content_type",
         "response",
@@ -67,7 +74,12 @@ class RequestLog:
                 except ValueError:
                     problems.append(f"line {number}: not JSON")
                     continue
-                if not isinstance(record, dict) or set(record) != _FIELDS:
+                if (
+                    not isinstance(record, dict)
+                    or set(record) != _FIELDS
+                    or not isinstance(record["tool_calls"], list)
+                    or not all(isinstance(name, str) for name in record["tool_calls"])
+                ):
                     problems.append(f"line {number}: not a stub request record")
                     continue
                 records.append(record)
@@ -106,6 +118,10 @@ class RequestLog:
             if call.parse_error:
                 problems.append(f"seq {record['seq']} {record['path']}: {call.parse_error}")
             tools.update(t.name for t in call.tool_calls)
+        # replies no telemetry parser reads (native Gemini): the stub's own account
+        for record in self.records:
+            if detect_format(str(record["path"])) is None:
+                tools.update(record["tool_calls"])
         seen = self.paths()
         problems += [f"never called: {p}" for p in expect_paths if not seen[p]]
         problems += [f"tool call never sent: {t}" for t in expect_tools if t not in tools]

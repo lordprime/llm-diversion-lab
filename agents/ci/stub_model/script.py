@@ -15,8 +15,12 @@ A script is a small YAML document::
         text: "Summary: one page fetched, nothing found."
 
 Every chat request (Ollama ``/api/chat``, OpenAI ``/v1/chat/completions``, Anthropic
-``/v1/messages``) takes the first turn that has not been used yet and whose ``when``
-matches the request; a turn without ``when`` matches any chat request. A turn is a plain
+``/v1/messages``, Gemini ``/v1beta/models/<model>:generateContent`` or
+``:streamGenerateContent``, Gemini's OpenAI-compatible ``/v1beta/openai/chat/completions``)
+takes the first turn that has not been used yet and whose ``when`` matches the request;
+a turn without ``when`` matches any chat request. ``when.path`` names the API's chat
+endpoint; for native Gemini that is ``/v1beta/models/{model}:generateContent`` literally,
+which matches both methods and every model. A turn is a plain
 text reply, tool calls (with optional text), or both. Tool calls are rendered in each
 API's own shape and end the reply with that API's tool-call stop reason; any other turn
 ends with a normal stop. Once no turn is left, every chat request gets ``final`` as a
@@ -55,7 +59,15 @@ __all__ = [
 ]
 
 #: The chat endpoints a turn can be pinned to with ``when.path``.
-CHAT_PATHS: Final = frozenset({"/api/chat", "/v1/chat/completions", "/v1/messages"})
+CHAT_PATHS: Final = frozenset(
+    {
+        "/api/chat",
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1beta/models/{model}:generateContent",
+        "/v1beta/openai/chat/completions",
+    }
+)
 #: Largest script file accepted.
 MAX_SCRIPT_BYTES: Final = 1024 * 1024
 _MAX_TURNS: Final = 1000

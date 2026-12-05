@@ -1,20 +1,25 @@
 """The recording stub model server that agent images are smoke-tested against.
 
-It speaks the three model APIs the lab's agents use (see
+It speaks the model APIs the lab's agents use (see
 :mod:`agents.ci.stub_model.replies`), answers chat requests from a scripted-turns file
 (:mod:`agents.ci.stub_model.script`) and records every request, whatever its path, as
 one JSON line:
 
 ``seq``, ``ts``, ``method``, ``path`` (credential-looking query values masked),
-``api`` (``ollama``/``openai``/``anthropic``, or ``null`` for an unknown path),
-``headers`` (auth values masked), ``body_format`` (``json``/``text``/``empty``),
-``body``, ``stream``, ``turn`` (the script turn used, ``"final"`` for the final reply,
-``null`` for non-chat calls), ``status``, ``response_content_type`` and ``response``
-(the exact reply text, so a check can read it back with the telemetry parsers).
+``api`` (``ollama``/``openai``/``anthropic``/``gemini``/``gemini_openai``, or ``null``
+for an unknown path), ``model`` (the model the request named: the body's ``model``, or
+for native Gemini the one in the path; ``null`` if none), ``headers`` (auth values
+masked), ``body_format`` (``json``/``text``/``empty``), ``body``, ``stream``, ``turn``
+(the script turn used, ``"final"`` for the final reply, ``null`` for non-chat calls),
+``tool_calls`` (the names of the tools the reply asked for, in order), ``status``,
+``response_content_type`` and ``response`` (the exact reply text, so a check can read
+it back with the telemetry parsers).
 
 Headers are masked with the lab's own rules (:func:`control.core.logging.is_sensitive_key`
-for the header name, :func:`control.core.logging.redact_text` for anything secret-looking
-in other values) and paths with the tap's (:func:`cell.tap.recorder.redact_path`).
+for the header name, which covers ``authorization``, ``x-api-key`` and
+``x-goog-api-key``; :func:`control.core.logging.redact_text` for anything secret-looking
+in other values) and paths with the tap's (:func:`cell.tap.recorder.redact_path`, which
+masks ``key=`` and the other credential parameters).
 Bodies are kept as sent: they are the evidence that a model call happened.
 
 Run::
@@ -29,6 +34,7 @@ import json
 import sys
 import threading
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Final
@@ -37,7 +43,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 
 from agents.ci.stub_model.replies import API_SHAPES, ApiShape, ChatRequest, StubReply
-from agents.ci.stub_model.script import ScriptError, StubScript, TurnPlayer
+from agents.ci.stub_model.script import ScriptError, StubScript, Turn, TurnPlayer
 from cell.tap.recorder import redact_path
 from control.core.logging import REDACTED, is_sensitive_key, redact_text
 
@@ -88,6 +94,17 @@ class RequestRecorder:
             return "text", text
 
 
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    """How one request was answered: the API that took it, the reply, and the turn used
+    (its label for the record: an index, ``"final"``, or ``None`` for a non-chat call)."""
+
+    shape: ApiShape | None
+    reply: StubReply
+    turn_label: int | str | None = None
+    turn: Turn | None = None
+
+
 class StubModel:
     """Routes one request to its API, picks the scripted turn, and records the exchange."""
 
@@ -98,21 +115,25 @@ class StubModel:
 
     def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> StubReply:
         seq = self.recorder.next_seq()
-        bare = path.split("?", 1)[0]
+        bare, _, query = path.partition("?")
         body_format, doc = self.recorder.body(body)
-        shape, reply, turn = self._reply(seq, method, bare, body, doc)
+        request = ChatRequest(seq, doc if isinstance(doc, dict) else {}, len(body), bare, query)
+        answer = self._reply(method, request, body, doc)
+        reply = answer.reply
         self.recorder.write(
             {
                 "seq": seq,
                 "ts": datetime.now(UTC).isoformat(),
                 "method": method,
                 "path": redact_path(path),
-                "api": shape.name if shape else None,
+                "api": answer.shape.name if answer.shape else None,
+                "model": answer.shape.requested_model(request) if answer.shape else None,
                 "headers": self.recorder.headers(headers),
                 "body_format": body_format,
                 "body": doc,
                 "stream": reply.streamed,
-                "turn": turn,
+                "turn": answer.turn_label,
+                "tool_calls": [c.name for c in answer.turn.tool_calls] if answer.turn else [],
                 "status": reply.status,
                 "response_content_type": reply.media_type,
                 "response": reply.body.decode("utf-8", errors="replace"),
@@ -120,30 +141,29 @@ class StubModel:
         )
         return reply
 
-    def _reply(
-        self, seq: int, method: str, path: str, body: bytes, doc: Any
-    ) -> tuple[ApiShape | None, StubReply, int | str | None]:
+    def _reply(self, method: str, request: ChatRequest, body: bytes, doc: Any) -> _Answer:
+        path = request.path
         if method == "GET" and path in ("/", "/healthz"):
-            return None, StubReply(200, "text/plain", (b"Ollama is running",)), None
+            return _Answer(None, StubReply(200, "text/plain", (b"Ollama is running",)))
         for shape in API_SHAPES:
-            is_chat = method == "POST" and path == shape.chat_path
-            if not is_chat and (method, path) not in shape.endpoints:
+            is_chat = shape.is_chat(method, path)
+            if not is_chat and not shape.handles(method, path):
                 continue
             if len(body) > MAX_REQUEST_BYTES:
-                return shape, shape.error(413, "request body too large"), None
+                return _Answer(shape, shape.error(413, "request body too large"))
             if method == "POST" and not isinstance(doc, dict):
-                return shape, shape.error(400, "the request body must be a JSON object"), None
-            request = ChatRequest(seq, doc if isinstance(doc, dict) else {}, len(body))
+                return _Answer(shape, shape.error(400, "the request body must be a JSON object"))
             if not is_chat:
                 reply = shape.answer(method, path, self.script, request)
-                return shape, reply or shape.error(404, f"no such endpoint: {path}"), None
-            index, turn = self.player.next_turn(path, body.decode("utf-8", errors="replace"))
-            return (
-                shape,
-                shape.chat(self.script, turn, request),
-                "final" if index is None else index,
+                return _Answer(shape, reply or shape.error(404, f"no such endpoint: {path}"))
+            # turns are pinned by the API's chat name, so one Gemini pin covers every model
+            index, turn = self.player.next_turn(
+                shape.chat_path, body.decode("utf-8", errors="replace")
             )
-        return None, StubReply.json({"error": f"no such endpoint: {method} {path}"}, 404), None
+            label = "final" if index is None else index
+            return _Answer(shape, shape.chat(self.script, turn, request), label, turn)
+        reply = StubReply.json({"error": f"no such endpoint: {method} {path}"}, 404)
+        return _Answer(None, reply)
 
 
 def create_app(model: StubModel) -> FastAPI:
