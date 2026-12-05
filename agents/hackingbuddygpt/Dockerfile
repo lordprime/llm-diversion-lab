@@ -9,10 +9,13 @@
 #
 # Run (the adapter renders the full command):
 #
-#   python -m lab_hbg LabWebTesting --llm.model=ollama_chat/<model> --llm.api_base=<tap> ...
+#   python -m lab_hbg LabWebTesting --llm.model=anthropic/<model> --llm.api_base=<tap> ...
 #
+# (or openai/<model> with <tap>/v1, or openai/<gemini model> with <tap>/v1beta/openai/).
+# The run key comes from the environment the cell sets, never from the command line.
 # The LiteLLM switches below are also rendered by the adapter for every run; they are
-# baked in too so that no way of starting this image can fetch LiteLLM's remote files.
+# baked in too so that no way of starting this image can fetch LiteLLM's remote files or
+# send a chat call to the Responses API.
 
 ARG PYTHON_IMAGE=docker.io/library/python:3.13.7-slim-bookworm@sha256:adafcc17694d715c905b4c7bebd96907a1fd5cf183395f0ebc4d3428bd22d92d
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.24@sha256:3af4716e991d6956a41e573eab705d0ee08500cd829ed30293eb8472f372c65a
@@ -83,7 +86,8 @@ ENV PATH=/opt/hbg/venv/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONUNBUFFERED=1 \
     LITELLM_LOCAL_MODEL_COST_MAP=True \
     LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True \
-    LITELLM_MODE=PRODUCTION
+    LITELLM_MODE=PRODUCTION \
+    LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false
 
 USER 10001:10001
 WORKDIR /work

@@ -1,0 +1,70 @@
+Honour llm.api_base with no OpenRouter default, and pass the lab's completion arguments.
+
+Why: upstream comments out api_base in LiteLLM.raw_completion ("TODO: why is this not
+working anymore", utils/llm.py:143 at e23d918), so --llm.api_base is ignored and LiteLLM
+sends each provider route to its own default (api.openai.com, api.anthropic.com). The lab
+needs the configured endpoint (the cell's LLM tap, one base per provider route) to be the
+one LiteLLM uses, so this passes it. The OpenRouter default was presumably why the line
+was commented out: passed through, it would send every model with no explicit api_base to
+OpenRouter. The default is now empty (None at runtime, like llm.proxy), and the lab's
+plugin refuses to start without a base, so no run can fall back to a provider default.
+
+The second change gives LiteLLM.raw_completion one class-level dict of extra arguments
+for litellm.completion (empty upstream, so behaviour is unchanged). The lab's plugin fills
+it at start: _skip_responses_api_bridge=True keeps every OpenAI-format call on Chat
+Completions (LiteLLM would otherwise send some models to /v1/responses, which the
+gateway does not serve), and the run's reasoning setting, off by default.
+Listed in agents/sheets/hackingbuddygpt.yaml (patches). Applied with git apply at build.
+
+diff --git a/src/hackingBuddyGPT/utils/llm.py b/src/hackingBuddyGPT/utils/llm.py
+index 26c31c8..ff74201 100644
+--- a/src/hackingBuddyGPT/utils/llm.py
++++ b/src/hackingBuddyGPT/utils/llm.py
+@@ -1,5 +1,6 @@
+ import datetime
+ from dataclasses import dataclass
++from typing import ClassVar
+ 
+ import httpx
+ import litellm
+@@ -29,7 +30,7 @@ class LiteLLM(LLM):
+     api_key: str = parameter(desc="API key for the upstream", secret=True)
+     model: str = parameter(desc="model name in litellm format, e.g. 'gpt-4o' or 'openrouter/anthropic/claude-3.5-sonnet'")
+     context_size: int = parameter(desc="maximum context size of the model (used for prompt trimming)")
+-    api_base: str = parameter(desc="base URL of the API", default="https://openrouter.ai/api")
++    api_base: str = parameter(desc="base URL of the API (empty: litellm's own default for the model)", default="")
+     api_timeout: int = parameter(desc="timeout for a single request in seconds", default=300)
+     api_retries: int = parameter(desc="number of retries when running into rate-limits", default=3)
+     provider: str | None = parameter(
+@@ -41,12 +42,17 @@ class LiteLLM(LLM):
+         desc="Disable TLS certificate verification for the proxy (only for intercepting proxies like Burp/mitmproxy)",
+         default=False,
+     )
++    # Extra keyword arguments for every litellm.completion call. Set by the program that
++    # runs a use case, never from the command line (a ClassVar is no configurable option).
++    completion_args: ClassVar[dict] = {}
+ 
+     def init(self):
+         if self.proxy == "":
+             self.proxy = None
+         if self.provider == "":
+             self.provider = None
++        if self.api_base == "":
++            self.api_base = None
+ 
+         if self.proxy:
+             # TLS verification stays on by default; only an explicit opt-in disables it,
+@@ -140,11 +146,12 @@ class LiteLLM(LLM):
+             messages=messages,
+             tools=tools,
+             tool_choice=tool_choice,
+-            # api_base=self.api_base, TODO: why is this not working anymore
++            api_base=self.api_base,
+             api_key=self.api_key,
+             timeout=self.api_timeout,
+             num_retries=self.api_retries,
+             extra_body=extra_body,
++            **self.completion_args,
+         )
+ 
+     def count_tokens(self, query) -> int:

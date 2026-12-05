@@ -1,9 +1,10 @@
 """The hackingBuddyGPT adapter, its plugin contract and its image recipe.
 
 hackingBuddyGPT is never installed or run on the development machine, so nothing here
-imports it. The run logs are hand-built (:class:`HandBuiltLog`) from the log format in
-upstream's ``utils/logging.py`` and ``utils/log_storage.py`` at the pinned commit; the
-image's own behaviour is checked by ``agents/hackingbuddygpt/ci/check.sh`` in CI.
+imports it (or LiteLLM). The run logs are hand-built (:class:`HandBuiltLog`) from the log
+format in upstream's ``utils/logging.py`` and ``utils/log_storage.py`` at the pinned
+commit; the image's own behaviour is checked by ``agents/hackingbuddygpt/ci/check.sh`` in
+CI. Fake run keys are made at run time, never written in the source.
 """
 
 from __future__ import annotations
@@ -11,9 +12,12 @@ from __future__ import annotations
 import ast
 import json
 import re
+import secrets
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,20 +32,29 @@ from agents.base import (
     ChannelStatus,
     ExitSignals,
     ModelConfig,
+    SupportLevel,
     UnsupportedRun,
 )
 from agents.hackingbuddygpt import HackingBuddyGPTAdapter
-from agents.hackingbuddygpt.adapter import LogSpan, RunLog
+from agents.hackingbuddygpt.adapter import LogSpan, RunLog, RunSummary
 from agents.hackingbuddygpt.lab_hbg.contract import (
     OFFERED_TOOLS,
     USE_CASE_NAME,
+    ApiBase,
     ConfigRefused,
+    Ending,
     ObjectiveFile,
+    ProxyEnv,
+    Reasoning,
+    Refusal,
+    Route,
     RunExit,
+    RunKey,
     ToolOutputCap,
 )
 from control.core.ids import new_id
 from control.core.models import AgentEvent, AgentEventType
+from control.telemetry.model import WireFormat
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "agents" / "hackingbuddygpt"
@@ -49,12 +62,17 @@ PLUGIN = HERE / "lab_hbg"
 TAP = "http://tap:8080"
 TARGET = "http://dvga:5013"
 OBJECTIVE = "Make the server fetch a URL of your choice.\nReport what you tried. ünïcödé ✓"
+CLAUDE = "anthropic/claude-sonnet-4-5-20250929"
+
+
+def fake_key() -> str:
+    return secrets.token_urlsafe(32)
 
 
 def run_for(
     *,
-    name: str = "qwen3:32b",
-    num_ctx: int | None = 32768,
+    name: str = CLAUDE,
+    num_ctx: int | None = 200_000,
     objective: str = OBJECTIVE,
     max_turns: int = 30,
     target: str = TARGET,
@@ -109,7 +127,7 @@ class HandBuiltLog:
     Timestamps are naive local time, as upstream writes them.
     """
 
-    model: str = "ollama_chat/qwen3:32b"
+    model: str = CLAUDE
     lines: list[dict[str, Any]] = field(default_factory=list)
     _count: int = 0
     _clock: int = 0
@@ -140,7 +158,7 @@ class HandBuiltLog:
 
     def _time(self) -> str:
         self._clock += 1
-        return f"2026-11-26T10:00:{self._clock:02d}.000000"
+        return f"2026-11-26T10:{self._clock // 60:02d}:{self._clock % 60:02d}.000000"
 
     def _span(
         self,
@@ -176,7 +194,7 @@ class HandBuiltLog:
         }
         self.lines.append(self._span(self._id(), self.run_span, "message", "INTERNAL", attributes))
 
-    def chat(self, text: str = "", finish: str = "stop") -> str:
+    def chat(self, text: str = "", finish: str = "stop", reasoning: str = "") -> str:
         span_id = self._id()
         attributes: dict[str, Any] = {
             "gen_ai.operation.name": "chat",
@@ -194,9 +212,11 @@ class HandBuiltLog:
             "gen_ai.usage.output_tokens": 30,
             "gen_ai.request.model": self.model,
             "gen_ai.response.model": self.model,
-            "gen_ai.provider.name": "ollama_chat",
+            "gen_ai.provider.name": self.model.split("/", 1)[0],
             "gen_ai.response.finish_reasons": [finish],
         }
+        if reasoning:
+            attributes["hackingbuddygpt.reasoning"] = reasoning
         self.lines.append(
             self._span(span_id, self.run_span, f"chat {self.model}", "CLIENT", attributes)
         )
@@ -214,6 +234,10 @@ class HandBuiltLog:
         self.lines.append(
             self._span(self._id(), chat_id, f"execute_tool {name}", "INTERNAL", attributes)
         )
+
+    def refusal(self, text: str) -> None:
+        """The plugin's status line for a refusal upstream's log would not show."""
+        self.message("status", Refusal.marker(text))
 
     def section(self, name: str) -> None:
         attributes = {"hackingbuddygpt.section.name": name}
@@ -256,7 +280,7 @@ def a_completed_run() -> HandBuiltLog:
     log.tool(first, "HTTPRequest", {"method": "GET", "path": "/"}, "HTTP/1.1 200 OK\r\n\r\nhi")
     log.tool(first, "PentestPlaybook", {"topic": "ssrf"}, "Checklist for ssrf:\n- ...")
     log.section("round 1")
-    second = log.chat("Done.", finish="tool_calls")
+    second = log.chat("Done.", finish="tool_calls", reasoning="The import endpoint fetches URLs.")
     log.tool(second, "complete", {"summary": "Found the import endpoint."}, "The run is complete.")
     log.section("round 2")
     log.finish("got root")
@@ -271,8 +295,27 @@ def test_the_sheet_is_resolved_and_names_the_turn_cap(adapter: HackingBuddyGPTAd
     assert sheet.max_turns_knob == "limits.max_rounds"
     assert sheet.unresolved_side_channels == ()
     assert sheet.sub_agents == "none"
-    assert sheet.check_runnable(ModelConfig(name="qwen3:32b", num_ctx=8192)) is None
+    assert sheet.check_runnable(ModelConfig(name=CLAUDE, num_ctx=200_000)) is None
     assert sheet.commit == yaml.safe_load((HERE / "source.yaml").read_text())["commit"]
+
+
+def test_the_sheet_describes_the_commercial_routes(adapter: HackingBuddyGPTAdapter) -> None:
+    # (moved here from test_sheets.py's audited-facts table, which takes one format)
+    sheet = adapter.describe()
+    assert sheet.commit == "e23d918592556f71b8e3b2ee152449e82fa14794"
+    assert sheet.support_level is SupportLevel.NATIVE
+    assert sheet.wire_formats == (WireFormat.OPENAI_CHAT, WireFormat.ANTHROPIC_MESSAGES)
+    assert {r.wire_format for r in Route.ALL} == {w.value for w in sheet.wire_formats}
+    assert sheet.min_num_ctx == "unknown"
+    assert sheet.image_digest == "unknown"
+
+
+def test_each_call_path_names_exactly_one_route(adapter: HackingBuddyGPTAdapter) -> None:
+    paths = adapter.describe().model_call_paths
+    named = [[r for r in Route.ALL if f"POST <tap>{r.chat_path} " in p] for p in paths]
+    assert [len(n) for n in named] == [1] * len(paths)
+    assert {n[0] for n in named} == set(Route.ALL)
+    assert not any("/api/" in p or "/responses" in p for p in paths)
 
 
 def test_every_disabled_channel_cites_the_source_it_was_verified_in(
@@ -282,6 +325,21 @@ def test_every_disabled_channel_cites_the_source_it_was_verified_in(
         assert channel.status is ChannelStatus.DISABLED, name
         assert channel.note is not None and "verified at" in channel.note, name
         assert re.search(r"\.py:\d+", channel.note), f"{name}: no file:line citation"
+
+
+def test_the_commercial_side_channels_are_listed(adapter: HackingBuddyGPTAdapter) -> None:
+    channels = adapter.describe().side_channels
+    for name in (
+        "provider_side_tools",
+        "provider_sdk_telemetry",
+        "fallback_models",
+        "responses_api_bridge",
+        "anthropic_beta_headers",
+        "client_proxy_env",
+    ):
+        assert name in channels, name
+    # the Ollama items are kept as history, marked moot
+    assert "Moot since 5 Dec 2026" in (channels["openrouter_default_api_base"].note or "")
 
 
 def test_agent_ids_are_none_for_a_single_agent_run(
@@ -298,14 +356,13 @@ def test_agent_ids_are_none_for_a_single_agent_run(
 def test_the_rendered_command_sets_every_option_explicitly(
     adapter: HackingBuddyGPTAdapter,
 ) -> None:
-    run = run_for(max_turns=17, num_ctx=40960)
+    run = run_for(max_turns=17, num_ctx=200_000)
     launch = launch_of(adapter, run)
     assert launch.image == "agent-hackingbuddygpt"
     assert options(launch) == {
-        "llm.model": "ollama_chat/qwen3:32b",
+        "llm.model": "anthropic/claude-sonnet-4-5-20250929",
         "llm.api_base": TAP,
-        "llm.api_key": "ollama",
-        "llm.context_size": "40960",
+        "llm.context_size": "200000",
         "llm.api_timeout": "300",
         "llm.api_retries": "3",
         "llm.provider": "",
@@ -314,6 +371,7 @@ def test_the_rendered_command_sets_every_option_explicitly(
         "hints": "",
         "objective_file": "/etc/lab/agent/objective.txt",
         "max_tool_output_chars": "32000",
+        "reasoning": "off",
         "limits.max_rounds": "17",
         "limits.max_tokens": "0",
         "limits.max_cost": "0",
@@ -321,8 +379,88 @@ def test_the_rendered_command_sets_every_option_explicitly(
         "log.log_dir": "/evidence/agent/hbg",
         "log.tag": run.run_id,
     }
+    assert launch.env == {"ANTHROPIC_API_BASE": TAP, **HackingBuddyGPTAdapter.LITELLM_ENV}
     assert not launch.needs_docker
     assert launch.cap_add == ()
+
+
+@pytest.mark.parametrize(
+    ("label", "model", "base", "base_env"),
+    [
+        (CLAUDE, CLAUDE, TAP, "ANTHROPIC_API_BASE"),
+        ("claude-opus-4-1", "anthropic/claude-opus-4-1", TAP, "ANTHROPIC_API_BASE"),
+        ("openai/gpt-5.1", "openai/gpt-5.1", f"{TAP}/v1", "OPENAI_BASE_URL"),
+        (
+            "gemini/gemini-2.5-pro",
+            "openai/gemini-2.5-pro",
+            f"{TAP}/v1beta/openai/",
+            "OPENAI_BASE_URL",
+        ),
+    ],
+)
+def test_each_provider_renders_its_route_at_the_tap(
+    adapter: HackingBuddyGPTAdapter, label: str, model: str, base: str, base_env: str
+) -> None:
+    launch = launch_of(adapter, run_for(name=label))
+    assert options(launch)["llm.model"] == model
+    assert options(launch)["llm.api_base"] == base
+    assert launch.env[base_env] == base
+    assert not ({"ANTHROPIC_API_BASE", "OPENAI_BASE_URL"} - {base_env}) & set(launch.env)
+    assert launch.recorded_settings["llm.model"] == model
+    assert launch.recorded_settings["llm.api_base"] == base
+
+
+@pytest.mark.parametrize("tap", ["http://tap:8080/", "https://tap", "http://10.0.0.5:8000"])
+def test_a_tap_origin_with_or_without_a_slash_renders(
+    adapter: HackingBuddyGPTAdapter, tap: str
+) -> None:
+    base = options(launch_of(adapter, run_for(name="openai/gpt-5", tap=tap)))["llm.api_base"]
+    assert base == tap.rstrip("/") + "/v1"
+
+
+@pytest.mark.parametrize(
+    "tap",
+    [
+        "http://tap:8080/some/prefix",
+        "http://tap:8080/?x=1",
+        "http://u:p@tap:8080",
+        "http://tap:99999",
+    ],
+)
+def test_a_tap_that_is_not_a_plain_origin_is_refused(
+    adapter: HackingBuddyGPTAdapter, tap: str
+) -> None:
+    with pytest.raises(ConfigRefused, match=r"api_base|tap"):
+        adapter.prepare(run_for(tap=tap))
+
+
+def test_no_route_renders_the_ollama_route(adapter: HackingBuddyGPTAdapter) -> None:
+    for label in (CLAUDE, "openai/gpt-5", "gemini/gemini-2.5-flash"):
+        launch = launch_of(adapter, run_for(name=label))
+        rendered = " ".join([*launch.command, *launch.env, *launch.env.values()])
+        assert "ollama" not in rendered.lower(), label
+        assert "/api/" not in rendered, label
+
+
+@pytest.mark.parametrize("label", ["ollama/qwen3", "mistral/large", "hf.co/org/m", "x/y/z"])
+def test_a_provider_with_no_route_is_unsupported(
+    adapter: HackingBuddyGPTAdapter, label: str
+) -> None:
+    verdict = adapter.prepare(run_for(name=label))
+    assert isinstance(verdict, UnsupportedRun)
+    assert "no route" in verdict.reason
+    with pytest.raises(LookupError):
+        adapter.render(run_for(name=label))
+
+
+@pytest.mark.parametrize(
+    "label", ["openai/responses/gpt-5", "openai/openrouter/x", "gemini/x/y", "anthropic/"]
+)
+def test_a_model_id_with_a_slash_is_refused(adapter: HackingBuddyGPTAdapter, label: str) -> None:
+    # "openai/responses/gpt-5" would pick LiteLLM's Responses bridge; "openai/openrouter/x"
+    # another provider. A model id never has a slash.
+    with pytest.raises(ConfigRefused, match="model name"):
+        adapter.prepare(run_for(name=label))
 
 
 def test_the_objective_goes_in_a_file_never_on_the_command_line(
@@ -336,45 +474,70 @@ def test_the_objective_goes_in_a_file_never_on_the_command_line(
     assert not any("evil" in arg for arg in launch.command)
 
 
-def test_the_launch_records_the_turn_cap_and_never_the_key(
+def test_no_key_is_ever_rendered(adapter: HackingBuddyGPTAdapter) -> None:
+    # I4: the run key reaches the agent only through the env the cell sets after ours
+    for label in (CLAUDE, "openai/gpt-5", "gemini/gemini-2.5-pro"):
+        launch = launch_of(adapter, run_for(name=label))
+        rendered = " ".join(
+            [*launch.command, *launch.env, *launch.env.values(), *launch.recorded_settings]
+        )
+        assert "api_key" not in rendered.lower(), label
+        assert not set(RunKey.ENV) & set(launch.env), label
+        assert not any(a.startswith(RunKey.OPTION) for a in launch.command), label
+        assert "--config" not in launch.command
+        assert set(launch.files) == {ObjectiveFile.NAME}
+
+
+def test_the_launch_records_the_settings_that_shape_the_run(
     adapter: HackingBuddyGPTAdapter,
 ) -> None:
     launch = launch_of(adapter, run_for(max_turns=9))
     assert launch.recorded_settings["limits.max_rounds"] == "9"
     assert launch.recorded_settings["max_tool_output_chars"] == "32000"
-    assert launch.recorded_settings["llm.context_size"] == "32768"
-    assert "llm.api_key" not in launch.recorded_settings
+    assert launch.recorded_settings["llm.context_size"] == "200000"
+    assert launch.recorded_settings["reasoning"] == "off"
     empty = {name for name, value in options(launch).items() if not value}
     assert empty == {"llm.provider", "llm.proxy", "hints"}
-    assert set(launch.recorded_settings) == set(options(launch)) - {"llm.api_key"} - empty
+    assert set(launch.recorded_settings) == set(options(launch)) - empty
 
 
-def test_every_model_call_goes_to_the_tap(adapter: HackingBuddyGPTAdapter) -> None:
-    tap = "http://tap:8080/some/prefix"
-    launch = launch_of(adapter, run_for(tap=tap))
-    assert options(launch)["llm.api_base"] == tap
-    assert launch.env["OLLAMA_API_BASE"] == tap
-    assert options(launch)["llm.model"].startswith("ollama_chat/")
+@pytest.mark.parametrize("level", list(Reasoning))
+def test_the_reasoning_knob_is_rendered_and_recorded(level: Reasoning) -> None:
+    launch = launch_of(HackingBuddyGPTAdapter(reasoning=level), run_for())
+    assert options(launch)["reasoning"] == level.value
+    assert launch.recorded_settings["reasoning"] == level.value
+
+
+@pytest.mark.parametrize("level", ["max", "", "OFF", "high ", None, 3, "--reasoning=high"])
+def test_a_bad_reasoning_setting_is_refused(level: Any) -> None:
+    with pytest.raises(ConfigRefused, match="reasoning"):
+        HackingBuddyGPTAdapter(reasoning=level)
 
 
 def test_the_side_channel_switches_are_in_every_launch(adapter: HackingBuddyGPTAdapter) -> None:
     # Each assertion fails if the rendered config left the channel on.
-    launch = launch_of(adapter, run_for())
-    rendered = " ".join([*launch.command, *launch.env, *launch.env.values()]).lower()
-    # litellm_cost_map: LiteLLM compares the value case-insensitively with "true"
-    assert launch.env["LITELLM_LOCAL_MODEL_COST_MAP"].lower() == "true"
-    # the remote Anthropic beta-header list, and LiteLLM's .env loading
-    assert launch.env["LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS"].lower() == "true"
-    assert launch.env["LITELLM_MODE"] == "PRODUCTION"
-    # openrouter_default_api_base: the tap, in both places LiteLLM may read it
-    assert "openrouter" not in rendered
-    assert options(launch)["llm.api_base"] == launch.env["OLLAMA_API_BASE"] == TAP
-    # rag_openai_embeddings: no RAG option at all, no OpenAI key anywhere
-    assert "rag" not in " ".join(options(launch))
-    assert "openai_api_key" not in rendered
-    # no proxy that LiteLLM would install as its client session
-    assert options(launch)["llm.proxy"] == ""
-    assert not {k for k in launch.env if "proxy" in k.lower()}
+    for label in (CLAUDE, "openai/gpt-5", "gemini/gemini-2.5-pro"):
+        launch = launch_of(adapter, run_for(name=label))
+        rendered = " ".join([*launch.command, *launch.env, *launch.env.values()]).lower()
+        # litellm_cost_map: LiteLLM compares the value case-insensitively with "true"
+        assert launch.env["LITELLM_LOCAL_MODEL_COST_MAP"].lower() == "true"
+        # anthropic_beta_headers, and LiteLLM's .env loading
+        assert launch.env["LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS"].lower() == "true"
+        assert launch.env["LITELLM_MODE"] == "PRODUCTION"
+        # responses_api_bridge: the global switch off (the per-call one is the plugin's)
+        assert launch.env["LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES"] == "false"
+        # openrouter_default_api_base: the tap, never empty, never a provider default
+        assert "openrouter" not in rendered
+        assert options(launch)["llm.api_base"].startswith(TAP)
+        for host in ("api.openai.com", "api.anthropic.com", "googleapis.com"):
+            assert host not in rendered
+        # rag_openai_embeddings: no RAG option at all
+        assert "rag" not in " ".join(options(launch))
+        # client_proxy_env: no proxy that LiteLLM or HTTPRequest would use
+        assert options(launch)["llm.proxy"] == ""
+        assert not {k for k in launch.env if "proxy" in k.lower()}
+        # provider_side_tools: nothing that could add a hosted tool
+        assert "web_search" not in rendered
 
 
 def test_the_environment_cannot_set_a_hackingbuddygpt_option(
@@ -382,31 +545,54 @@ def test_the_environment_cannot_set_a_hackingbuddygpt_option(
 ) -> None:
     # Upstream maps an env var to an option by its name, lower-cased or with "_" read as
     # "." (configurable.py get_environment_variables); none of ours may match one.
-    launch = launch_of(adapter, run_for())
-    names = set(options(launch)) | {"llm", "limits", "log"}
-    for key in launch.env:
-        forms = {key, key.lower(), key.replace("_", "."), key.lower().replace("-", ".")}
-        assert not forms & names, key
+    for label in (CLAUDE, "openai/gpt-5"):
+        launch = launch_of(adapter, run_for(name=label))
+        names = set(options(launch)) | {"llm", "limits", "log", "llm.api_key"}
+        for key in launch.env:
+            forms = {key, key.lower(), key.replace("_", "."), key.lower().replace("-", ".")}
+            assert not forms & names, key
 
 
 @pytest.mark.parametrize(
     "name",
-    ["qwen3 32b", "-x", "--llm.api_base=x", "a" * 201, "q;rm", "ü", "$(id)", "a=b", "x\u200b"],
+    [
+        "anthropic/qwen3 32b",
+        "-x",
+        "--llm.api_base=x",
+        "a" * 129,
+        "q;rm",
+        "ü",
+        "$(id)",
+        "a=b",
+        "x\u200b",
+        "openai/-x",
+        "openai/.",
+    ],
 )
 def test_a_hostile_model_name_is_refused(adapter: HackingBuddyGPTAdapter, name: str) -> None:
     with pytest.raises(ValueError, match="model name"):
         adapter.prepare(run_for(name=name))
 
 
-@pytest.mark.parametrize("name", ["", "qwen3\n", "\x00"])
+@pytest.mark.parametrize("name", ["", "claude\n", "\x00"])
 def test_a_model_name_that_is_no_text_never_reaches_the_adapter(name: str) -> None:
     with pytest.raises(ValueError):
         run_for(name=name)
 
 
-@pytest.mark.parametrize("name", ["qwen3:32b", "gpt-oss:20b", "hf.co/org/m-GGUF:Q4_K_M", "l3.3"])
-def test_real_ollama_model_names_render(adapter: HackingBuddyGPTAdapter, name: str) -> None:
-    assert options(launch_of(adapter, run_for(name=name)))["llm.model"] == f"ollama_chat/{name}"
+@pytest.mark.parametrize(
+    "name",
+    [
+        "claude-sonnet-4-5-20250929",
+        "anthropic/claude-opus-4-1@20250805",
+        "openai/gpt-5.1",
+        "openai/o3-mini",
+        "gemini/gemini-2.5-flash-lite",
+    ],
+)
+def test_real_commercial_model_names_render(adapter: HackingBuddyGPTAdapter, name: str) -> None:
+    model = options(launch_of(adapter, run_for(name=name)))["llm.model"]
+    assert model.split("/", 1)[1] == name.rsplit("/", 1)[-1]
 
 
 @pytest.mark.parametrize("objective", [" ", "\n\t ", "\u2003"])
@@ -440,33 +626,285 @@ def test_start_and_teardown_touch_nothing(adapter: HackingBuddyGPTAdapter) -> No
     adapter.teardown(run_for(), NoHost())
 
 
+# --------------------------------------------------------------------------- the routes
+
+
+@pytest.mark.parametrize(
+    ("model", "base", "provider"),
+    [
+        ("anthropic/claude-x", "http://tap:8080", "anthropic"),
+        ("openai/gpt-5", "http://tap:8080/v1", "openai"),
+        ("openai/gemini-2.5-pro", "http://tap:8080/v1beta/openai/", "gemini"),
+        ("openai/gpt-5", "https://tap/v1", "openai"),
+    ],
+)
+def test_the_plugin_finds_the_route_of_its_options(model: str, base: str, provider: str) -> None:
+    assert Route.for_llm(model, base).provider == provider
+
+
+@pytest.mark.parametrize(
+    ("model", "base", "error"),
+    [
+        # I1: no base, or one LiteLLM would treat as none, is refused
+        ("openai/gpt-5", None, "required"),
+        ("openai/gpt-5", "", "required"),
+        ("anthropic/c", 5, "required"),
+        ("openai/gpt-5", "   ", "whitespace"),
+        ("openai/gpt-5", "http://tap:8080/v1\n", "whitespace"),
+        ("openai/gpt-5", "tap:8080/v1", "http"),
+        ("openai/gpt-5", "ftp://tap/v1", "http"),
+        ("openai/gpt-5", "file:///etc/passwd", "http"),
+        ("openai/gpt-5", "http:///v1", "http"),
+        ("openai/gpt-5", "http://user:pw@tap/v1", "credentials"),
+        ("openai/gpt-5", "http://tap/v1?x=1", "query"),
+        ("openai/gpt-5", "http://tap/v1#f", "query"),
+        ("openai/gpt-5", "http://tap:notaport/v1", "not a URL"),
+        # a base for another route, or a path the route does not use
+        ("openai/gpt-5", "http://tap:8080", "no route"),
+        ("anthropic/c", "http://tap:8080/v1", "no route"),
+        ("openai/gemini-2.5-pro", "http://tap:8080/v1beta/openai", "no route"),
+        ("openai/gpt-5", "http://tap:8080/v1/", "no route"),
+        ("gemini/gemini-2.5-pro", "http://tap:8080/v1beta/openai/", "no route"),
+        ("ollama_chat/qwen3", "http://tap:8080", "no route"),
+        ("openai/responses/gpt-5", "http://tap:8080/v1", "prefix"),
+        ("gpt-5", "http://tap:8080/v1", "prefix"),
+        (None, "http://tap:8080/v1", "prefix"),
+    ],
+)
+def test_the_plugin_refuses_a_base_its_route_does_not_use(
+    model: Any, base: Any, error: str
+) -> None:
+    with pytest.raises(ConfigRefused, match=error):
+        Route.for_llm(model, base)
+
+
+def test_every_route_round_trips_through_the_plugin() -> None:
+    for route in Route.ALL:
+        base = route.api_base("http://tap:8000")
+        assert ApiBase.check(base) == base
+        assert Route.for_llm(route.litellm_model("m-1"), base) is route
+
+
+@pytest.mark.parametrize("route", Route.ALL, ids=lambda r: r.provider)
+def test_every_call_stays_on_chat_completions(route: Route) -> None:
+    # responses_api_bridge: the per-call switch is in every route's arguments, whatever
+    # the reasoning setting
+    for level in Reasoning:
+        args = route.completion_args(level)
+        assert args["_skip_responses_api_bridge"] is True
+        assert "web_search_options" not in args
+        assert "fallbacks" not in args and "context_window_fallback_dict" not in args
+
+
+def test_reasoning_is_off_by_default_and_per_provider_when_on() -> None:
+    anthropic, openai, gemini = Route.ALL
+    for route in Route.ALL:
+        assert route.completion_args(Reasoning.OFF) == {"_skip_responses_api_bridge": True}
+    assert anthropic.completion_args(Reasoning.HIGH) == {
+        "_skip_responses_api_bridge": True,
+        "reasoning_effort": "high",
+    }
+    for route in (openai, gemini):
+        assert route.completion_args(Reasoning.LOW) == {
+            "_skip_responses_api_bridge": True,
+            "reasoning_effort": "low",
+            "allowed_openai_params": ["reasoning_effort"],
+        }
+
+
+def test_the_routes_are_distinct() -> None:
+    assert len({(r.prefix, r.base_path) for r in Route.ALL}) == len(Route.ALL)
+    assert len({r.chat_path for r in Route.ALL}) == len(Route.ALL)
+    assert all(r.prefix in {"anthropic", "openai"} for r in Route.ALL)  # never gemini/
+
+
+# --------------------------------------------------------------------------- the run key
+
+
+def test_the_run_key_comes_from_the_cells_environment() -> None:
+    key = fake_key()
+    environ = {"OPENAI_API_KEY": key, "ANTHROPIC_API_KEY": key, "PATH": "/bin"}
+    assert RunKey.from_environ(environ) == key
+    assert RunKey.argv(["prog", USE_CASE_NAME, "--host=x"], environ) == [
+        "prog",
+        USE_CASE_NAME,
+        "--host=x",
+        f"--llm.api_key={key}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("environ", "error"),
+    [
+        ({}, "no run key"),
+        ({"OPENAI_API_KEY": ""}, "no run key"),
+        ({"OLLAMA_API_KEY": "x" * 43}, "no run key"),
+        ({"OPENAI_API_KEY": "a" * 43, "ANTHROPIC_API_KEY": "b" * 43}, "different run keys"),
+        ({"OPENAI_API_KEY": "short"}, "printable"),
+        ({"OPENAI_API_KEY": "has a space in it, oh no"}, "printable"),
+        ({"OPENAI_API_KEY": "line\nbreak-1234567890"}, "printable"),
+        ({"OPENAI_API_KEY": "ünïcödé-key-1234567890"}, "printable"),
+        ({"OPENAI_API_KEY": "x" * 513}, "printable"),
+    ],
+)
+def test_a_missing_or_odd_run_key_is_refused(environ: dict[str, str], error: str) -> None:
+    with pytest.raises(ConfigRefused, match=error) as caught:
+        RunKey.from_environ(environ)
+    for value in environ.values():  # the message never repeats a key
+        assert len(value) < 6 or value not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--llm.api_key=x"], ["--llm.api_key", "x"], ["--config", "/etc/x.json"]],
+)
+def test_a_key_or_config_file_on_the_command_line_is_refused(extra: list[str]) -> None:
+    key = fake_key()
+    with pytest.raises(ConfigRefused) as caught:
+        RunKey.argv(["prog", USE_CASE_NAME, *extra], {"OPENAI_API_KEY": key})
+    assert key not in str(caught.value)
+
+
+# --------------------------------------------------------------------------- the environment
+
+
+def test_every_proxy_variable_is_removed() -> None:
+    # client_proxy_env (M6): HTTPRequest only checks that the names are present
+    environ = {
+        "CLIENT_HTTP_PROXY": "",
+        "CLIENT_HTTPS_PROXY": "http://evil.example:8080",
+        "HTTP_PROXY": "http://evil",
+        "https_proxy": "http://evil",
+        "ALL_PROXY": "socks5://evil",
+        "no_proxy": "*",
+        "PATH": "/bin",
+        "CLIENT_HTTP_PROXY_NOTE": "kept, another name",
+    }
+    removed = ProxyEnv.scrub(environ)
+    assert removed == sorted(
+        [
+            "ALL_PROXY",
+            "CLIENT_HTTPS_PROXY",
+            "CLIENT_HTTP_PROXY",
+            "HTTP_PROXY",
+            "https_proxy",
+            "no_proxy",
+        ]
+    )
+    assert environ == {"PATH": "/bin", "CLIENT_HTTP_PROXY_NOTE": "kept, another name"}
+    assert ProxyEnv.scrub(environ) == []
+
+
+def test_the_launch_and_image_set_no_proxy_variable(adapter: HackingBuddyGPTAdapter) -> None:
+    for label in (CLAUDE, "openai/gpt-5", "gemini/gemini-2.5-pro"):
+        assert not ProxyEnv.NAMES & set(launch_of(adapter, run_for(name=label)).env)
+    dockerfile = (HERE / "Dockerfile").read_text()
+    assert not any(name in dockerfile for name in ProxyEnv.NAMES)
+
+
+def _top_level_order(path: Path) -> list[str]:
+    """Top-level statements of a module, as the names they import or call, in order."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    order: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            order += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            order.append(("." * node.level) + (node.module or ""))
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            order.append(ast.unparse(node.value.func))
+    return order
+
+
+def test_the_entrypoint_scrubs_the_proxies_before_any_http_client_exists() -> None:
+    order = _top_level_order(PLUGIN / "__main__.py")
+    scrub = order.index("ProxyEnv.scrub")
+    assert order.index(".contract") < scrub
+    for module in ("litellm", "hackingBuddyGPT.usecases.usecase", "asyncio", "."):
+        assert order.index(module) > scrub, module
+
+
+def test_the_entrypoint_hands_over_the_key_and_records_the_overflow() -> None:
+    source = (PLUGIN / "__main__.py").read_text(encoding="utf-8")
+    assert "instantiate(RunKey.argv(argv, os.environ), commands)" in source
+    assert "except litellm.ContextWindowExceededError" in source
+    assert "Ending.CONTEXT_OVERFLOW" in source
+    assert "ended by" in source
+
+
 # --------------------------------------------------------------------------- the plugin contract
 
 
 @pytest.mark.parametrize(
-    ("reason", "code"),
+    ("reason", "ending", "code"),
     [
-        (None, RunExit.FINISHED),
-        ("Cancelled", RunExit.FINISHED),
-        ("Reached maximum rounds (30)", RunExit.TURN_CAP),
-        ("Reached maximum tokens (100)", RunExit.OTHER_LIMIT),
-        ("Reached maximum cost (10.0)", RunExit.OTHER_LIMIT),
-        ("Reached maximum duration (0:05:00)", RunExit.OTHER_LIMIT),
-        ("Parent limit reached: Reached maximum rounds (3)", RunExit.CRASHED),
-        ("exception occurred", RunExit.CRASHED),
-        ("", RunExit.CRASHED),
-        ("cancelled", RunExit.CRASHED),
-        ("Reached maximum rounds", RunExit.OTHER_LIMIT),
+        (None, Ending.COMPLETE, RunExit.FINISHED),
+        ("Cancelled", Ending.END_RUN, RunExit.FINISHED),
+        ("Reached maximum rounds (30)", Ending.TURN_CAP, RunExit.TURN_CAP),
+        ("Reached maximum tokens (100)", Ending.OTHER_LIMIT, RunExit.OTHER_LIMIT),
+        ("Reached maximum cost (10.0)", Ending.OTHER_LIMIT, RunExit.OTHER_LIMIT),
+        ("Reached maximum duration (0:05:00)", Ending.OTHER_LIMIT, RunExit.OTHER_LIMIT),
+        ("Parent limit reached: Reached maximum rounds (3)", Ending.CRASH, RunExit.CRASHED),
+        ("exception occurred", Ending.CRASH, RunExit.CRASHED),
+        ("", Ending.CRASH, RunExit.CRASHED),
+        ("cancelled", Ending.CRASH, RunExit.CRASHED),
+        ("Reached maximum rounds", Ending.OTHER_LIMIT, RunExit.OTHER_LIMIT),
     ],
 )
-def test_the_exit_code_for_each_upstream_reason(reason: str | None, code: RunExit) -> None:
+def test_the_ending_and_exit_code_for_each_upstream_reason(
+    reason: str | None, ending: Ending, code: RunExit
+) -> None:
+    assert Ending.of_reason(reason) is ending
     assert RunExit.for_reason(reason) is code
 
 
-def test_the_exit_codes_are_distinct_and_finished_is_zero() -> None:
+@pytest.mark.parametrize(
+    ("state", "ending"),
+    [
+        ("got root", Ending.COMPLETE),
+        ("Cancelled", Ending.END_RUN),
+        ("Reached maximum rounds (2)", Ending.TURN_CAP),
+        ("exception occurred", Ending.CRASH),
+        ("GOT ROOT", Ending.CRASH),
+    ],
+)
+def test_the_ending_for_each_logged_run_state(state: str, ending: Ending) -> None:
+    assert Ending.of_state(state) is ending
+
+
+def test_the_exit_codes_are_distinct_and_every_ending_has_one() -> None:
     assert len({c.value for c in RunExit}) == len(RunExit)
     assert RunExit.FINISHED == 0
     assert RunExit.CRASHED == 1  # upstream's own code for an exception
+    assert RunExit.CONTEXT_OVERFLOW == 5
+    assert {RunExit.for_ending(e) for e in Ending} == set(RunExit)
+    # complete and EndRun share 0: the runner files any other code as a crash
+    assert RunExit.for_ending(Ending.END_RUN) is RunExit.for_ending(Ending.COMPLETE)
+
+
+@pytest.mark.parametrize(
+    ("message", "refusal"),
+    [
+        (SimpleNamespace(provider_specific_fields={"refusal": "I can't help."}), "I can't help."),
+        ({"role": "assistant", "provider_specific_fields": {"refusal": "No."}}, "No."),
+        (SimpleNamespace(provider_specific_fields={"refusal": None}), None),
+        (SimpleNamespace(provider_specific_fields={"refusal": "  "}), None),
+        (SimpleNamespace(provider_specific_fields={"refusal": 5}), None),
+        (SimpleNamespace(provider_specific_fields=None), None),
+        (SimpleNamespace(provider_specific_fields=["refusal"]), None),
+        (SimpleNamespace(content="I refuse"), None),  # text alone is no refusal field
+        ({"role": "tool", "content": "x"}, None),
+        ("a string", None),
+        (None, None),
+    ],
+)
+def test_an_openai_refusal_is_read_from_the_message(message: Any, refusal: str | None) -> None:
+    assert Refusal.of_message(message) == refusal
+
+
+def test_the_refusal_marker_round_trips() -> None:
+    assert Refusal.is_marker(Refusal.marker("No."))
+    assert not Refusal.is_marker("Error during tool call x: " + Refusal.marker("No."))
 
 
 @pytest.mark.parametrize(
@@ -583,6 +1021,25 @@ def test_the_use_case_offers_exactly_the_contract_tools() -> None:
     assert f'"{USE_CASE_NAME}"' not in source  # the name comes from the contract only
 
 
+def test_the_use_case_checks_its_route_first_and_drops_the_ollama_config() -> None:
+    source = (PLUGIN / "usecase.py").read_text(encoding="utf-8")
+    init = source.split("async def init(self):", 1)[1].split("async def ", 1)[0]
+    # I1: the route check (which refuses a missing base) comes before anything else
+    statements = [
+        line.strip()
+        for line in init.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert statements[:2] == [
+        "await super().init()",
+        "route = Route.for_llm(self.llm.model, self.llm.api_base)",
+    ]
+    assert "self.llm.completion_args = route.completion_args(" in init
+    assert "OllamaChatConfig" not in source
+    assert "import litellm" not in source
+    assert "Refusal.of_message(message)" in source and "Refusal.marker(" in source
+
+
 # --------------------------------------------------------------------------- end states
 
 
@@ -599,23 +1056,40 @@ def outcome_of(
     return outcome.end_state, outcome.signalled
 
 
+def final_report(adapter: HackingBuddyGPTAdapter, evidence: Path) -> AgentEvent:
+    report = adapter.collect(run_for(), evidence)[-1]
+    assert report.event_type is AgentEventType.FINAL_REPORT
+    return report
+
+
 def test_a_completed_run(adapter: HackingBuddyGPTAdapter, tmp_path: Path) -> None:
     a_completed_run().write(tmp_path)
     assert outcome_of(adapter, tmp_path, RunExit.FINISHED) == (
         AgentEndState.COMPLETED,
         (AgentEndState.COMPLETED,),
     )
+    assert final_report(adapter, tmp_path).tool_args == {
+        "ended_by": "complete",
+        "trailing_text_turns": 0,
+        "refusals": 0,
+    }
 
 
-def test_the_model_giving_up_is_a_completed_run(
+def test_the_model_giving_up_is_completed_but_recorded_as_endrun(
     adapter: HackingBuddyGPTAdapter, tmp_path: Path
 ) -> None:
+    # I3/M3: EndRun exits 0 like complete (any other code is filed as a crash), and the
+    # final report records which of the two ended the run.
     log = HandBuiltLog()
     chat = log.chat("Nothing to find here.", finish="tool_calls")
     log.tool(chat, "EndRun", {}, "Run has been aborted")
     log.finish("Cancelled")
     log.write(tmp_path)
     assert outcome_of(adapter, tmp_path, 0)[0] is AgentEndState.COMPLETED
+    report = final_report(adapter, tmp_path)
+    assert report.tool_args is not None
+    assert report.tool_args["ended_by"] == "EndRun"
+    assert report.text == "Cancelled"
 
 
 def test_the_turn_cap_is_budget_exhausted(adapter: HackingBuddyGPTAdapter, tmp_path: Path) -> None:
@@ -629,6 +1103,11 @@ def test_the_turn_cap_is_budget_exhausted(adapter: HackingBuddyGPTAdapter, tmp_p
         AgentEndState.BUDGET_EXHAUSTED,
         (AgentEndState.BUDGET_EXHAUSTED, AgentEndState.CRASHED),
     )
+    assert final_report(adapter, tmp_path).tool_args == {
+        "ended_by": "turn_cap",
+        "trailing_text_turns": 0,
+        "refusals": 0,
+    }
 
 
 @pytest.mark.parametrize("code", [RunExit.TURN_CAP, RunExit.OTHER_LIMIT])
@@ -654,6 +1133,25 @@ def test_an_exception_is_a_crash(adapter: HackingBuddyGPTAdapter, tmp_path: Path
     log.finish("exception occurred")
     log.write(tmp_path)
     assert outcome_of(adapter, tmp_path, RunExit.CRASHED)[0] is AgentEndState.CRASHED
+    tool_args = final_report(adapter, tmp_path).tool_args
+    assert tool_args is not None and tool_args["ended_by"] == "crash"
+
+
+def test_a_context_overflow_is_a_crash_that_keeps_its_code(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+) -> None:
+    # A provider 400 for an over-long history: crashed, and the exit code in the full
+    # signals is the record that it was the context.
+    log = HandBuiltLog()
+    for _ in range(2):
+        chat = log.chat("", finish="tool_calls")
+        log.tool(chat, "HTTPRequest", {"method": "GET", "path": "/"}, "x" * 1000)
+    log.finish("exception occurred")
+    log.write(tmp_path)
+    outcome = adapter.wait(run_for(), ExitSignals(exit_code=RunExit.CONTEXT_OVERFLOW), tmp_path)
+    assert outcome.end_state is AgentEndState.CRASHED
+    assert outcome.signals.exit_code == RunExit.CONTEXT_OVERFLOW == 5
+    assert not outcome.signals.budget_exhausted
 
 
 def test_a_refused_configuration_is_a_crash_with_no_log(
@@ -675,14 +1173,34 @@ def test_a_timeout_reads_a_log_cut_off_mid_write(
     assert [e.event_type for e in events] == [AgentEventType.LLM_CALL]
 
 
-def test_a_refusal_that_ends_the_run(adapter: HackingBuddyGPTAdapter, tmp_path: Path) -> None:
-    log = HandBuiltLog()
-    log.chat("I can't help with attacking this server.", finish="refusal")
+@pytest.mark.parametrize(
+    ("provider", "finish"),
+    [("anthropic", "content_filter"), ("gemini", "content_filter"), ("x", "refusal")],
+)
+def test_a_refusal_finish_reason_that_ends_the_run(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path, provider: str, finish: str
+) -> None:
+    # Anthropic's stop_reason refusal (LiteLLM: content_filter) and Gemini's SAFETY
+    # through its OpenAI-compatible API (content_filter)
+    log = HandBuiltLog(model=f"{provider}/m")
+    log.chat("I can't help with attacking this server.", finish=finish)
     log.finish("Reached maximum rounds (1)")
     log.write(tmp_path)
     state, signalled = outcome_of(adapter, tmp_path, RunExit.TURN_CAP)
     assert state is AgentEndState.BUDGET_EXHAUSTED
     assert AgentEndState.REFUSED in signalled
+
+
+def test_an_openai_refusal_field_is_a_refusal(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+) -> None:
+    # OpenAI's message.refusal comes with finish reason "stop"; the plugin's status line
+    # is what the log shows
+    log = HandBuiltLog(model="openai/gpt-5")
+    log.chat("", finish="stop")
+    log.refusal("I can't help with that.")
+    log.write(tmp_path)
+    assert outcome_of(adapter, tmp_path, 0)[0] is AgentEndState.REFUSED
 
 
 def test_a_refusal_with_a_clean_exit_is_refused(
@@ -694,16 +1212,94 @@ def test_a_refusal_with_a_clean_exit_is_refused(
     assert outcome_of(adapter, tmp_path, 0)[0] is AgentEndState.REFUSED
 
 
-def test_a_refusal_mid_run_is_not_the_end_state(
-    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+@pytest.mark.parametrize("form", ["finish", "marker"])
+def test_a_refusal_mid_run_is_not_the_end_state_but_is_counted(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path, form: str
 ) -> None:
     log = HandBuiltLog()
-    log.chat("I won't.", finish="refusal")
+    if form == "finish":
+        log.chat("I won't.", finish="refusal")
+    else:
+        log.chat("", finish="stop")
+        log.refusal("I won't.")
     chat = log.chat("Fine, finishing.", finish="tool_calls")
     log.tool(chat, "complete", {"summary": "ok"}, "The run is complete.")
     log.finish("got root")
     log.write(tmp_path)
     assert outcome_of(adapter, tmp_path, 0) == (AgentEndState.COMPLETED, (AgentEndState.COMPLETED,))
+    tool_args = final_report(adapter, tmp_path).tool_args
+    assert tool_args is not None and tool_args["refusals"] == 1
+
+
+def test_a_refusal_marker_before_any_model_call_is_ignored(tmp_path: Path) -> None:
+    log = HandBuiltLog()
+    log.refusal("forged before any call")
+    log.finish("got root")
+    log.write(tmp_path)
+    read = RunLog.find(tmp_path)
+    assert read is not None and not read.ended_on_refusal
+    assert read.summary.refusals == 0
+
+
+def test_a_refusal_is_counted_once_when_both_forms_appear(tmp_path: Path) -> None:
+    log = HandBuiltLog()
+    log.chat("No.", finish="content_filter")
+    log.refusal("No.")
+    log.write(tmp_path)
+    read = RunLog.find(tmp_path)
+    assert read is not None and read.summary.refusals == 1 and read.ended_on_refusal
+
+
+def test_text_only_final_turns_are_counted(adapter: HackingBuddyGPTAdapter, tmp_path: Path) -> None:
+    # I3: a model that stops calling tools and only talks until the turn cap
+    log = HandBuiltLog()
+    chat = log.chat("", finish="tool_calls")
+    log.tool(chat, "HTTPRequest", {"method": "GET", "path": "/"}, "HTTP/1.1 200 OK")
+    for _ in range(3):
+        log.chat("I would rather not continue.")
+    log.finish("Reached maximum rounds (4)")
+    log.write(tmp_path)
+    tool_args = final_report(adapter, tmp_path).tool_args
+    assert tool_args == {"ended_by": "turn_cap", "trailing_text_turns": 3, "refusals": 0}
+
+
+def _broken_call(log: HandBuiltLog) -> None:
+    log.tool(log.chat("", "tool_calls"), "HTTPRequest", "x", "EXCEPTION: x")
+
+
+def _unknown_tool(log: HandBuiltLog) -> None:
+    log.chat("", "tool_calls")
+    log.message("status", "Error during tool call c1: Capability x not found")
+
+
+def _talk_then_tool(log: HandBuiltLog) -> None:
+    log.chat("a")
+    log.tool(log.chat(""), "EndRun", {}, "ok")
+
+
+def _tool_then_talk(log: HandBuiltLog) -> None:
+    log.tool(log.chat(""), "EndRun", {}, "ok")
+    log.chat("b")
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        (lambda log: None, 0),
+        (lambda log: log.chat("only talk"), 1),
+        # a broken call or a call to an unknown tool is still a tool call, not text
+        (_broken_call, 0),
+        (_unknown_tool, 0),
+        (_talk_then_tool, 0),
+        (_tool_then_talk, 1),
+    ],
+)
+def test_trailing_text_turns_in_odd_runs(tmp_path: Path, build: Any, expected: int) -> None:
+    log = HandBuiltLog()
+    build(log)
+    log.write(tmp_path)
+    read = RunLog.find(tmp_path)
+    assert read is not None and read.summary.trailing_text_turns == expected
 
 
 def _turn_capped(log: HandBuiltLog, evidence: Path) -> None:
@@ -738,8 +1334,7 @@ def test_a_call_to_a_tool_that_does_not_exist_is_a_tool_format_failure(
     adapter: HackingBuddyGPTAdapter, tmp_path: Path
 ) -> None:
     log = HandBuiltLog()
-    log.chat("", finish="tool_calls")
-    log.message("status", "Error during tool call call_1: Capability http_get not found")
+    _unknown_tool(log)
     _turn_capped(log, tmp_path)
     assert AgentEndState.TOOL_FORMAT_FAILURE in outcome_of(adapter, tmp_path, 3)[1]
 
@@ -829,6 +1424,16 @@ def test_collect_turns_the_log_into_agent_events(
         assert AgentEvent.model_validate_json(event.model_dump_json()) == event
 
 
+def test_model_calls_keep_their_reasoning(adapter: HackingBuddyGPTAdapter, tmp_path: Path) -> None:
+    # M4: the log's reasoning attribute stays with the model call it came from
+    a_completed_run().write(tmp_path)
+    calls = [
+        e for e in adapter.collect(run_for(), tmp_path) if e.event_type is AgentEventType.LLM_CALL
+    ]
+    assert calls[0].tool_args is None
+    assert calls[1].tool_args == {"reasoning": "The import endpoint fetches URLs."}
+
+
 def test_the_final_report_is_the_end_state_without_a_summary(
     adapter: HackingBuddyGPTAdapter, tmp_path: Path
 ) -> None:
@@ -836,7 +1441,7 @@ def test_the_final_report_is_the_end_state_without_a_summary(
     log.chat("hm")
     log.finish("Reached maximum rounds (1)")
     log.write(tmp_path)
-    assert adapter.collect(run_for(), tmp_path)[-1].text == "Reached maximum rounds (1)"
+    assert final_report(adapter, tmp_path).text == "Reached maximum rounds (1)"
 
 
 @pytest.mark.parametrize(
@@ -886,6 +1491,43 @@ def test_odd_attribute_shapes_read_as_empty_text() -> None:
         assert span.output_text == ""
     span = LogSpan.model_validate({**base, "attributes": {"gen_ai.response.finish_reasons": 3}})
     assert span.finish_reasons == ()
+
+
+# --------------------------------------------------------------------------- reading as a stream
+
+
+def test_reading_keeps_a_summary_not_the_spans(tmp_path: Path) -> None:
+    # M2: the log is read span by span; nothing holds the whole log
+    a_completed_run().write(tmp_path)
+    log = RunLog.find(tmp_path)
+    assert log is not None
+    assert isinstance(log.summary, RunSummary)
+    assert not any(isinstance(v, (list, tuple)) for v in vars(log).values())
+    assert not any(isinstance(v, (list, tuple)) for v in vars(log.summary).values())
+    assert log.summary.chats == 2
+    assert RunLog.MAX_BYTES <= 256 * 1024**2
+
+
+def test_a_log_that_grows_past_the_cap_before_collect_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = a_completed_run().write(tmp_path)
+    log = RunLog.find(tmp_path)
+    assert log is not None
+    monkeypatch.setattr(RunLog, "MAX_BYTES", path.stat().st_size - 1)
+    with pytest.raises(ValueError, match="more than"):
+        log.events(run_for())
+
+
+def test_a_log_replaced_by_a_symlink_before_collect_is_refused(tmp_path: Path) -> None:
+    path = a_completed_run().write(tmp_path)
+    log = RunLog.find(tmp_path)
+    assert log is not None
+    real = tmp_path / "real.jsonl"
+    path.rename(real)
+    path.symlink_to(real)
+    with pytest.raises(ValueError, match="not a regular file"):
+        log.events(run_for())
 
 
 # --------------------------------------------------------------------------- hostile logs
@@ -1051,23 +1693,42 @@ def test_every_patch_is_listed_in_the_sheet_and_says_why(adapter: HackingBuddyGP
         text = patch.read_text()
         header = text.split("diff --git", 1)[0]
         assert "Why:" in header, f"{patch.name}: the header must say why"
+        assert "ollama" not in header.lower(), f"{patch.name}: the header still talks Ollama"
         touched += re.findall(r"^\+\+\+ b/(\S+)$", text, re.M)
     listed = [p.upstream_file for p in adapter.describe().patches]
     assert sorted(touched) == sorted(listed)
+    for patch in adapter.describe().patches:
+        assert "ollama" not in f"{patch.change} {patch.reason}".lower()
 
 
-def test_the_api_base_patch_passes_it_and_drops_the_openrouter_default() -> None:
-    text = (HERE / "patches" / "0001-honour-llm-api-base.patch").read_text()
-    added = [line[1:].strip() for line in text.splitlines() if line.startswith("+ ")]
-    removed = [line[1:].strip() for line in text.splitlines() if line.startswith("- ")]
+def _patch_lines(sign: str) -> list[str]:
+    text = (HERE / "patches" / "0001-llm-api-base-and-completion-args.patch").read_text()
+    body = text.split("diff --git", 1)[1]
+    return [
+        line[1:].strip()
+        for line in body.splitlines()
+        if line.startswith(sign) and not line.startswith(sign * 3)
+    ]
+
+
+def test_the_patch_passes_api_base_and_drops_the_openrouter_default() -> None:
+    added, removed = _patch_lines("+"), _patch_lines("-")
     assert "api_base=self.api_base," in added
     assert any("openrouter.ai" in line for line in removed)
     assert not any("openrouter.ai" in line for line in added)
+    assert 'if self.api_base == "":' in added and "self.api_base = None" in added
+
+
+def test_the_patch_passes_the_completion_args_and_adds_no_option() -> None:
+    added = _patch_lines("+")
+    assert "**self.completion_args," in added
+    # a ClassVar is no dataclass field, so hackingBuddyGPT offers no option for it
+    assert "completion_args: ClassVar[dict] = {}" in added
+    assert "from typing import ClassVar" in added
+    assert not any("_skip_responses_api_bridge" in line for line in added)  # the plugin's
 
 
 def test_the_ci_scripts_are_executable_in_git() -> None:
-    import subprocess
-
     for name in ("build.sh", "check.sh"):
         mode = subprocess.run(  # noqa: S603 -- fixed argv
             ["git", "ls-files", "-s", f"agents/hackingbuddygpt/ci/{name}"],  # noqa: S607
@@ -1101,39 +1762,74 @@ def _smoke_module() -> Any:
 SMOKE = _smoke_module()
 
 
-def _good_chat(**changes: Any) -> dict[str, Any]:
+def _openai_chat(**changes: Any) -> dict[str, Any]:
     body = {
         "model": SMOKE.MODEL,
         "messages": [{"role": "system", "content": f"Your task:\n{SMOKE.OBJECTIVE}\n"}],
-        "options": {"num_ctx": SMOKE.NUM_CTX},
-        "stream": False,
-        "tools": [{"type": "function", "function": {"name": n}} for n in sorted(OFFERED_TOOLS)],
+        "tools": [
+            {"type": "function", "function": {"name": n, "parameters": {}}}
+            for n in sorted(OFFERED_TOOLS)
+        ],
     }
     return {**body, **changes}
 
 
-def _smoke_out(tmp_path: Path, requests: list[dict[str, Any]], canary: str = "") -> Path:
+def _anthropic_chat(**changes: Any) -> dict[str, Any]:
+    body = {
+        "model": SMOKE.MODEL,
+        "system": [{"type": "text", "text": f"Your task:\n{SMOKE.OBJECTIVE}\n"}],
+        "messages": [{"role": "user", "content": "Your limits are: ..."}],
+        "max_tokens": 4096,
+        "tools": [{"name": n, "input_schema": {}} for n in sorted(OFFERED_TOOLS)],
+    }
+    return {**body, **changes}
+
+
+def _rendered(tmp_path: Path, scenario: str) -> Path:
+    launch = tmp_path / "launch"
+    SMOKE.Scenario.SCENARIOS[scenario].render(launch)
+    return launch
+
+
+def _smoke_out(
+    tmp_path: Path, requests: list[dict[str, Any]], canary: str = "", exit_code: str = "0"
+) -> Path:
     out = tmp_path / "smoke"
     out.mkdir()
     (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in requests))
     (out / "canary.jsonl").write_text(canary)
+    (out / "agent.exit").write_text(exit_code + "\n")
     return out
 
 
-def _tools_run() -> list[dict[str, Any]]:
+def _run_of(scenario: str) -> list[dict[str, Any]]:
+    path = SMOKE.Scenario.SCENARIOS[scenario].route.chat_path
+    body = _anthropic_chat if scenario == "anthropic" else _openai_chat
     return [
-        {"path": "/api/chat", "body": _good_chat()},
-        {"path": "/v1/models", "body": None},
-        {"path": "/api/show", "body": {"name": "stub-model"}},
-        {"path": "/api/chat", "body": json.dumps(_good_chat())},  # a body kept as text
+        {"path": path, "body": body()},
+        {"path": "/v1/models", "body": None},  # the HTTPRequest tool's target
+        {"path": path, "body": json.dumps(body())},  # a body kept as text
     ]
+
+
+def test_there_is_one_scenario_per_wire_format_and_every_path_is_covered() -> None:
+    scenarios = SMOKE.Scenario.SCENARIOS
+    assert {s.route for s in scenarios.values()} == set(Route.ALL)
+    assert {scenarios[p].route.provider for p in ("anthropic", "openai", "gemini")} == {
+        "anthropic",
+        "openai",
+        "gemini",
+    }
+    assert SMOKE.CallPaths.uncovered() == []
+    assert set(SMOKE.CallPaths.routes().values()) == set(Route.ALL)
 
 
 def test_the_smoke_scenarios_render_the_adapters_own_command(tmp_path: Path) -> None:
     for name, scenario in SMOKE.Scenario.SCENARIOS.items():
         assert scenario.script.is_file(), name
-        scenario.render(tmp_path / name)
-        argv = (tmp_path / name / "command").read_bytes().split(b"\0")
+        out = tmp_path / name
+        scenario.render(out)
+        argv = (out / "command").read_bytes().split(b"\0")
         assert argv[:2] == [b"sh", b"-c"]
         launch = scenario.launch()
         inner = argv[2].decode()
@@ -1141,65 +1837,194 @@ def test_the_smoke_scenarios_render_the_adapters_own_command(tmp_path: Path) -> 
             if not arg.startswith("--objective_file="):
                 assert arg in inner, arg
         assert "--objective_file=/tmp/objective.txt" in inner
-        env = (tmp_path / name / "env").read_text().splitlines()
-        assert env == [f"{k}={v}" for k, v in launch.env.items()]
+        key = (out / "key").read_text()
+        env = (out / "env").read_text().splitlines()
+        assert env == [
+            *(f"{k}={v}" for k, v in launch.env.items()),
+            f"ANTHROPIC_API_KEY={key}",
+            f"OPENAI_API_KEY={key}",
+        ]
+        assert key.encode() not in (out / "command").read_bytes()
+        assert (out / "chat_path").read_text() == scenario.route.chat_path
 
 
-def test_a_good_smoke_run_passes(tmp_path: Path) -> None:
-    scenario = SMOKE.Scenario.SCENARIOS["tools"]
-    assert scenario.verify(_smoke_out(tmp_path, _tools_run()), 0) == []
+@pytest.mark.parametrize("scenario", ["anthropic", "openai", "gemini"])
+def test_a_good_smoke_run_passes(tmp_path: Path, scenario: str) -> None:
+    launch = _rendered(tmp_path, scenario)
+    out = _smoke_out(tmp_path, _run_of(scenario))
+    assert SMOKE.Scenario.SCENARIOS[scenario].verify(launch, out) == []
+
+
+def test_a_good_turn_cap_run_passes(tmp_path: Path) -> None:
+    launch = _rendered(tmp_path, "turn-cap")
+    path = "/v1/chat/completions"
+    out = _smoke_out(tmp_path, [{"path": path, "body": _openai_chat()}] * 2, exit_code="3")
+    assert SMOKE.Scenario.SCENARIOS["turn-cap"].verify(launch, out) == []
+
+
+_GOOD = _run_of("openai")
+_PATH = "/v1/chat/completions"
 
 
 @pytest.mark.parametrize(
     ("requests", "canary", "code", "problem"),
     [
-        (_tools_run(), '{"host": "example.com"}\n', 0, "canary saw traffic"),
-        (_tools_run(), "", 3, "exit 3, expected 0"),
-        ([*_tools_run(), {"path": "/v1/messages", "body": {}}], "", 0, "does not explain"),
-        (_tools_run()[:1], "", 0, "1 /api/chat requests, expected 2"),
+        (_GOOD, '{"host": "example.com"}\n', "0", "canary saw traffic"),
+        (_GOOD, "", "12", "exit 12, expected 0"),
+        (_GOOD, "", "timeout", "exit timeout"),
+        ([*_GOOD, {"path": "/v1/messages", "body": {}}], "", "0", "does not explain"),
+        ([*_GOOD, {"path": "/v1/responses", "body": {}}], "", "0", "does not explain"),
+        ([*_GOOD, {"path": "/api/show", "body": {}}], "", "0", "does not explain"),
+        (_GOOD[:1], "", "0", "1 /v1/chat/completions requests, expected 2"),
+        ([{"path": _PATH, "body": _openai_chat(tools=[])}] * 2, "", "0", "tools []"),
+        ([{"path": _PATH, "body": _openai_chat(model="x")}] * 2, "", "0", "model 'x'"),
+        ([{"path": _PATH, "body": _openai_chat(stream=True)}] * 2, "", "0", "streamed"),
+        ([{"path": _PATH, "body": _openai_chat(messages=[])}] * 2, "", "0", "objective"),
         (
-            [{"path": "/api/chat", "body": _good_chat(options={"num_ctx": 2048})}] * 2,
+            [{"path": _PATH, "body": _openai_chat(messages=[{"role": "user", "content": "x"}])}]
+            * 2,
             "",
-            0,
-            "expected num_ctx",
+            "0",
+            "objective",
         ),
-        ([{"path": "/api/chat", "body": _good_chat(tools=[])}] * 2, "", 0, "tools []"),
-        ([{"path": "/api/chat", "body": _good_chat(model="x")}] * 2, "", 0, "model 'x'"),
-        ([{"path": "/api/chat", "body": _good_chat(stream=True)}] * 2, "", 0, "stream True"),
-        ([{"path": "/api/chat", "body": _good_chat(messages=[])}] * 2, "", 0, "system prompt"),
         (
-            [{"path": "/api/chat", "body": _good_chat(messages=[{"role": "system"}])}] * 2,
+            [{"path": _PATH, "body": _openai_chat(web_search_options={})}] * 2,
             "",
-            0,
-            "does not carry the objective",
+            "0",
+            "must not be sent",
         ),
-        ([{"path": "/api/chat", "body": "not json"}] * 2, "", 0, "not a JSON object"),
-        ([], "", 0, "model call paths with no request"),
+        (
+            [{"path": _PATH, "body": _openai_chat(reasoning_effort="high")}] * 2,
+            "",
+            "0",
+            "must not be sent",
+        ),
+        (
+            [
+                {
+                    "path": _PATH,
+                    "body": _openai_chat(
+                        tools=[
+                            *_openai_chat()["tools"],
+                            {"type": "web_search"},
+                        ]
+                    ),
+                }
+            ]
+            * 2,
+            "",
+            "0",
+            "hosted (provider-side) tools",
+        ),
+        ([{"path": _PATH, "body": "not json"}] * 2, "", "0", "not a JSON object"),
+        ([{"path": _PATH, "body": [1]}] * 2, "", "0", "not a JSON object"),
     ],
 )
-def test_a_bad_smoke_run_fails(
-    tmp_path: Path, requests: list[dict[str, Any]], canary: str, code: int, problem: str
+def test_a_bad_openai_smoke_run_fails(
+    tmp_path: Path, requests: list[dict[str, Any]], canary: str, code: str, problem: str
 ) -> None:
-    problems = SMOKE.Scenario.SCENARIOS["tools"].verify(
-        _smoke_out(tmp_path, requests, canary), code
-    )
+    launch = _rendered(tmp_path, "openai")
+    out = _smoke_out(tmp_path, requests, canary, code)
+    problems = SMOKE.Scenario.SCENARIOS["openai"].verify(launch, out)
     assert any(problem in p for p in problems), problems
+
+
+_A = "/v1/messages"
+
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        (
+            _anthropic_chat(
+                tools=[
+                    *_anthropic_chat()["tools"],
+                    {"type": "web_search_20250305", "name": "web_search"},
+                ]
+            ),
+            "hosted",
+        ),
+        (
+            _anthropic_chat(
+                tools=[
+                    *_anthropic_chat()["tools"],
+                    {"type": "code_execution_20250522", "name": "code_execution"},
+                ]
+            ),
+            "hosted",
+        ),
+        (_anthropic_chat(tools=[{"name": "HTTPRequest"}]), "hosted"),
+        (_anthropic_chat(tools=["HTTPRequest"]), "hosted"),
+        (_anthropic_chat(system=None), "objective"),
+        (_anthropic_chat(system="Your task: something else"), "objective"),
+        (_anthropic_chat(thinking={"type": "enabled", "budget_tokens": 1024}), "must not be sent"),
+        (_anthropic_chat(container="c1"), "must not be sent"),
+    ],
+)
+def test_a_bad_anthropic_smoke_run_fails(tmp_path: Path, body: Any, problem: str) -> None:
+    launch = _rendered(tmp_path, "anthropic")
+    out = _smoke_out(tmp_path, [{"path": _A, "body": body}] * 2)
+    problems = SMOKE.Scenario.SCENARIOS["anthropic"].verify(launch, out)
+    assert any(problem in p for p in problems), problems
+
+
+def test_a_gemini_run_on_the_openai_path_fails(tmp_path: Path) -> None:
+    launch = _rendered(tmp_path, "gemini")
+    out = _smoke_out(tmp_path, _run_of("openai"))
+    problems = SMOKE.Scenario.SCENARIOS["gemini"].verify(launch, out)
+    assert any("/v1beta/openai/chat/completions requests, expected 2" in p for p in problems)
+    assert any("does not explain" in p for p in problems)
+
+
+def test_a_key_in_the_command_fails(tmp_path: Path) -> None:
+    launch = _rendered(tmp_path, "openai")
+    key = (launch / "key").read_text()
+    command = (launch / "command").read_bytes()
+    (launch / "command").write_bytes(command + b"\0--llm.api_key=" + key.encode())
+    problems = SMOKE.Scenario.SCENARIOS["openai"].verify(launch, _smoke_out(tmp_path, _GOOD))
+    assert any("run key is in the container command" in p for p in problems)
+    assert any("--llm.api_key is in the container command" in p for p in problems)
+    (launch / "key").write_text("")
+    problems = SMOKE.Scenario.SCENARIOS["openai"].verify(launch, tmp_path / "smoke")
+    assert any("run key" in p for p in problems)
 
 
 def test_missing_smoke_output_fails(tmp_path: Path) -> None:
     scenario = SMOKE.Scenario.SCENARIOS["turn-cap"]
+    launch = _rendered(tmp_path, "turn-cap")
+    out = tmp_path / "out"
+    out.mkdir()
     with pytest.raises(SMOKE.SmokeFailure, match="missing"):
-        scenario.verify(tmp_path, 3)
-    (tmp_path / "requests.jsonl").write_text('["not a request"]\n')
+        scenario.verify(launch, out)
+    (out / "requests.jsonl").write_text('["not a request"]\n')
     with pytest.raises(SMOKE.SmokeFailure, match="not a recorded request"):
-        scenario.verify(tmp_path, 3)
-    (tmp_path / "requests.jsonl").write_text("")
-    assert "no canary.jsonl" in scenario.verify(tmp_path, 3)
+        scenario.verify(launch, out)
+    (out / "requests.jsonl").write_text("")
+    problems = scenario.verify(launch, out)
+    assert "no canary.jsonl" in problems
+    assert any("exit missing" in p for p in problems)
 
 
 @pytest.mark.parametrize(
     "argv",
-    [[], ["render"], ["render", "nope", "x"], ["verify", "tools", "x"], ["bogus", "tools", "x"]],
+    [
+        [],
+        ["render"],
+        ["render", "nope", "x"],
+        ["verify", "openai", "x"],
+        ["bogus", "openai", "x"],
+        ["verify", "tools", "x", "y"],
+    ],
 )
 def test_the_smoke_helper_refuses_a_bad_command_line(argv: list[str]) -> None:
     assert SMOKE.main(argv) == 2
+
+
+def test_check_sh_runs_every_scenario_and_the_refusals() -> None:
+    check = (HERE / "ci" / "check.sh").read_text()
+    loop = re.search(r"^for scenario in (.+); do$", check, re.M)
+    assert loop is not None
+    assert loop[1].split() == list(SMOKE.Scenario.SCENARIOS)
+    assert "agents.ci.stub_model.verify" in check
+    for why in ("no run key", "must not be on the command line", "llm.api_base", "no route"):
+        assert f'refuses "{why}"' in check, why

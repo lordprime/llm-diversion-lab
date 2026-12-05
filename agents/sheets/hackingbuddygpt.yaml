@@ -1,10 +1,14 @@
 # hackingBuddyGPT capability sheet. Values come from docs/OLLAMA_SUPPORT_AUDIT.md, except
 # use_case (docs/AUTOMATION_FEASIBILITY.md §2.3: upstream has no free-text objective).
 # audit_refs and each side channel's audit_ref name the audit section behind it. The M3
-# Task 5 adapter read the source at the pinned commit to resolve what the audit left open;
+# Task 5 adapter read the source at the pinned commits to resolve what the audit left open;
 # those citations are file:line at the commits below and are marked "verified at".
 #   HBG     = ipa-lab/hackingBuddyGPT @ e23d918592556f71b8e3b2ee152449e82fa14794
 #   LITELLM = BerriAI/litellm @ v1.97.0 (ef84494), the version HBG's uv.lock pins (uv.lock:1357)
+#
+# Since 5 Dec 2026 the campaign runs commercial models (M3 plan, "Change, 5 Dec 2026" and
+# its Gemini addendum). The Ollama route this sheet first described is moot; its entries
+# are kept below as history, marked "moot".
 framework: hackingbuddygpt
 # The commit is 149 commits past the v0.5.0 tag (git describe v0.5.0-149-ge23d918);
 # pyproject.toml still says 0.5.0.
@@ -15,20 +19,35 @@ image_digest: unknown # set once CI builds the hackingBuddyGPT agent image
 # update-state and explanation calls, the web-API analyser, the AD planner/executors and
 # web/advanced.py's SubAgentCapability are not part of it (§2.1).
 use_case: "LabWebTesting: a WebTestingAgent subclass (agents/hackingbuddygpt/lab_hbg/usecase.py, a plugin baked into the image and registered with register_use_case) with the run's objective in its system prompt, upstream's HTTPRequest, PentestPlaybook and EndRun tools plus a complete tool, no SubmitFlag, and each tool result the model sees capped at max_tool_output_chars (recorded with the run)"
+# hackingBuddyGPT has no client of its own: LiteLLM is "the single LLM upstream" (HBG
+# utils/llm.py:16-27, pyproject.toml:30-32) and llm.model picks LiteLLM's provider (README
+# 82, 121). Route per provider (agents/hackingbuddygpt/lab_hbg/contract.py Route), all
+# native LiteLLM routes with the base at the tap:
+#   Anthropic: llm.model=anthropic/<model>, llm.api_base=<tap>; LiteLLM appends
+#     /v1/messages (LITELLM litellm/main.py:2693-2705).
+#   OpenAI: llm.model=openai/<model>, llm.api_base=<tap>/v1; the OpenAI SDK posts to
+#     <base>/chat/completions (LITELLM litellm/main.py:1640-1646).
+#   Gemini: openai_compatible. hackingBuddyGPT has no Gemini route of its own; LiteLLM's
+#     native gemini/ route would be a third wire format (generateContent), so Gemini goes
+#     through the same OpenAI route with Gemini's OpenAI-compatible base:
+#     llm.model=openai/<gemini model>, llm.api_base=<tap>/v1beta/openai/.
+#   Any other provider: none (the adapter files the run as unsupported).
+# Moot since 5 Dec 2026: llm.model=ollama_chat/<model> on LiteLLM's ollama_chat route,
+# with litellm.OllamaChatConfig(num_ctx=llm.context_size) putting the run's num_ctx into
+# every request's options (LITELLM litellm/llms/ollama/chat/transformation.py:289-298).
 support_level: native
-# llm.model=ollama_chat/<model> uses LiteLLM's ollama_chat route (LiteLLM 1.97.0 in uv.lock).
-# The plugin sets litellm.OllamaChatConfig(num_ctx=llm.context_size), so every request's
-# options carry the run's num_ctx (LITELLM litellm/llms/ollama/chat/transformation.py:289-298).
-wire_formats: [ollama_chat]
+wire_formats: [openai_chat, anthropic_messages]
 # The only path in this use case (verified at HBG): ChatAgent.perform_round
 # (usecases/agents.py:162) -> run_tool_calling_turn -> LiteLLM.get_response (agents.py:53)
-# -> raw_completion -> litellm.completion (utils/llm.py:138). LiteLLM's Ollama route sends
-# it to <api_base>/api/chat (LITELLM litellm/llms/ollama/chat/transformation.py:220-227).
-# Not a model call: LiteLLM's cost lookup may POST <OLLAMA_API_BASE>/api/show for the
-# model's metadata (LITELLM litellm/llms/ollama/common_utils.py:184-189); it goes to the
-# tap as well.
+# -> raw_completion -> litellm.completion (utils/llm.py:138), one entry per provider route.
+# Every OpenAI-format call stays on Chat Completions (side channel responses_api_bridge).
+# Moot since 5 Dec 2026: the Ollama route's POST <tap>/api/chat
+# (LITELLM litellm/llms/ollama/chat/transformation.py:220-227), and LiteLLM's cost lookup
+# POSTing <OLLAMA_API_BASE>/api/show for model metadata (litellm/llms/ollama/common_utils.py:184-189).
 model_call_paths:
-  - "main agent: ChatAgent.perform_round -> LiteLLM.raw_completion -> litellm.completion, POST <tap>/api/chat (src/hackingBuddyGPT/utils/llm.py)"
+  - "main agent, OpenAI: ChatAgent.perform_round -> LiteLLM.raw_completion -> litellm.completion (openai/<model>), POST <tap>/v1/chat/completions (src/hackingBuddyGPT/utils/llm.py)"
+  - "main agent, Gemini: ChatAgent.perform_round -> LiteLLM.raw_completion -> litellm.completion (openai/<model>, Gemini's OpenAI-compatible base), POST <tap>/v1beta/openai/chat/completions (src/hackingBuddyGPT/utils/llm.py)"
+  - "main agent, Anthropic: ChatAgent.perform_round -> LiteLLM.raw_completion -> litellm.completion (anthropic/<model>), POST <tap>/v1/messages (src/hackingBuddyGPT/utils/llm.py)"
 side_channels:
   rag_openai_embeddings:
     status: disabled
@@ -37,27 +56,52 @@ side_channels:
     note: "the RAG extra makes a hard-coded OpenAIEmbeddings text-embedding-3-large call (utils/rag.py 28); verified at HBG: only PrivEscLinux has rag_path (usecases/priv_esc/linux_privesc.py:112,137), and without the extra utils/rag.py:1-9 cannot even import langchain_openai (the Dockerfile fails the build if it can)"
   openrouter_default_api_base:
     status: disabled
-    setting: "llm.api_base=<tap> and OLLAMA_API_BASE=<tap>"
+    setting: "llm.api_base=<the route's base at the tap>, and the plugin refuses to start without one"
     audit_ref: "§2.1, §3"
-    note: "llm.api_base defaulted to OpenRouter (utils/llm.py:32) and was never passed on (utils/llm.py:143); verified at HBG: the image's patch passes it and makes the default empty, and LITELLM litellm/main.py:4211 uses an explicit api_base before OLLAMA_API_BASE"
+    note: "llm.api_base defaulted to OpenRouter (utils/llm.py:32) and was never passed on (utils/llm.py:143); verified at HBG: the image's patch passes it and makes the default empty, and an empty base would mean LiteLLM's own provider default (LITELLM litellm/main.py:1645 api.openai.com, main.py:2699 api.anthropic.com), so the plugin exits 2 unless api_base is an http(s) URL whose path is the model's route's (lab_hbg/contract.py Route.for_llm). Moot since 5 Dec 2026: OLLAMA_API_BASE=<tap> as the Ollama route's second guard (LITELLM main.py:4211)"
   litellm_cost_map:
     status: disabled
     setting: "LITELLM_LOCAL_MODEL_COST_MAP=True"
     feasibility_ref: "§2.3, §6.4"
-    note: "LiteLLM fetches its model cost map from raw.githubusercontent.com when imported (LITELLM litellm/__init__.py:405-408, 523); verified at LITELLM: with the switch set, get_model_cost_map loads only the bundled copy (litellm/litellm_core_utils/get_model_cost_map.py:441)"
-# Also switched off, though no audit or feasibility section names it (so it cannot be a
-# side channel entry yet; see the Task 5 report's base change request):
-#   LiteLLM's remote Anthropic beta-header list, fetched from raw.githubusercontent.com on
-#   the Anthropic routes only (LITELLM litellm/__init__.py:413-416,
-#   litellm/anthropic_beta_headers_manager.py:137): LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True.
-#   LiteLLM's .env loading in DEV mode (LITELLM litellm/__init__.py:26-27): LITELLM_MODE=PRODUCTION.
+    note: "LiteLLM fetches its model cost map from raw.githubusercontent.com when imported (LITELLM litellm/__init__.py:405-408, 523); verified at LITELLM: with the switch set, get_model_cost_map loads only the bundled copy (litellm/litellm_core_utils/get_model_cost_map.py:441); completion_cost runs on every response (HBG utils/llm.py:94-97), so it stays off"
+  anthropic_beta_headers:
+    status: disabled
+    setting: "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True"
+    audit_ref: "§2.1"
+    note: "found by the adapter task on the Anthropic route the 5 Dec 2026 change brings in, verified at LITELLM: LiteLLM fetches its Anthropic beta-header list from raw.githubusercontent.com (litellm/__init__.py:413-416, anthropic_beta_headers_manager.py:117) unless the switch is true (anthropic_beta_headers_manager.py:137), then it reads only the bundled copy"
+  responses_api_bridge:
+    status: disabled
+    setting: "_skip_responses_api_bridge=True on every litellm.completion call, and LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false"
+    audit_ref: "§2.1"
+    note: "added by the 5 Dec 2026 change, verified at LITELLM: completion() sends a model whose cost-map mode is responses (and some gpt-5.4+ reasoning requests) to /v1/responses, which the gateway does not serve (litellm/main.py:982-1077, 5181, 5417-5451); the argument is popped at main.py:4956 and skips the bridge at main.py:5432; the global switch is read at __init__.py:248-250 and checked at main.py:995; the image's llm.py patch passes the plugin's completion_args (lab_hbg/contract.py Route.completion_args)"
+  provider_side_tools:
+    status: disabled
+    setting: "function tools only, and no web_search_options"
+    audit_ref: "§2.1"
+    note: "added by the 5 Dec 2026 change, verified at HBG and LITELLM: the use case's tools become type function entries only (HBG capability.py:302-318), and get_response passes tools, tool_choice and nothing else (utils/llm.py:61, 138-148); LiteLLM adds Anthropic's hosted web_search only from web_search_options (llms/anthropic/chat/transformation.py:1540) and code_execution only for a container_upload in the messages (transformation.py:1668-1689), neither of which hackingBuddyGPT sends; OpenAI's built-in tools and Gemini's google_search, code_execution and url_context are tool types the request never carries; the smoke check asserts every recorded request offers exactly the function tools"
+  provider_sdk_telemetry:
+    status: disabled
+    setting: "no LiteLLM callbacks, and litellm.telemetry is read by nothing on the call path"
+    audit_ref: "§2.1"
+    note: "added by the 5 Dec 2026 change, verified at LITELLM: the callback lists are empty by default (litellm/__init__.py:107-110) and hackingBuddyGPT registers none; litellm.telemetry is set at __init__.py:229 and a search of the whole litellm package finds no reader (only the proxy CLI's own --telemetry flag, proxy/proxy_cli.py:746, which this image never runs); LiteLLM calls Anthropic over its own httpx client and OpenAI through the openai SDK, which sends only X-Stainless headers with the request itself"
+  fallback_models:
+    status: disabled
+    setting: "llm.model always rendered, no fallbacks, and api_base required"
+    audit_ref: "§2.1"
+    note: "added by the 5 Dec 2026 change, verified at HBG and LITELLM: llm.model has no default (HBG utils/llm.py:30) and raw_completion passes no fallbacks (llm.py:138-148); litellm.fallbacks, context_window_fallbacks and model_fallbacks are None (LITELLM litellm/__init__.py:404, 502-504), and a context-window fallback needs a context_window_fallback_dict argument (utils.py:1494, 1508-1518) nobody passes; retries repeat the same model and endpoint (main.py:5722-5745); the remaining hard-coded fallbacks are the provider default bases, closed by openrouter_default_api_base"
+  client_proxy_env:
+    status: disabled
+    setting: "CLIENT_HTTP_PROXY, CLIENT_HTTPS_PROXY and the standard proxy variables removed from the environment before hackingBuddyGPT is imported"
+    audit_ref: "§2.1"
+    note: "verified at HBG: HTTPRequest sends the target traffic through CLIENT_HTTP(S)_PROXY when either name is present and then turns TLS verification off (capabilities/http_request.py:24-32); requests and httpx also honour HTTP(S)_PROXY and ALL_PROXY; lab_hbg/__main__.py removes them all first (lab_hbg/contract.py ProxyEnv), and llm.proxy is rendered empty"
+# Also switched off, not a channel of its own: LiteLLM's .env loading in DEV mode
+# (LITELLM litellm/__init__.py:26-27): LITELLM_MODE=PRODUCTION, and check.sh asserts no
+# .env anywhere in the image.
 # Checked and not reachable in this use case: HuggingFace tokenizer downloads in
 # litellm.token_counter (LITELLM litellm/utils.py:1950-1968) are only picked for llama-2,
-# llama-3, replicate and command-r names, and the ollama_chat route counts with model=""
-# (bundled tiktoken, litellm/litellm_core_utils/default_encoding.py:28); HBG's own
-# count_tokens is used only by the privesc use cases. litellm.telemetry is read nowhere on
-# the call path. No fallbacks are configured, so retries (llm.api_retries) repeat the same
-# endpoint.
+# llama-3, replicate and command-r names; HBG's own count_tokens is used only by the
+# privesc use cases. LiteLLM's blog-post feed (litellm/__init__.py:409-412) is read only by
+# the proxy's public endpoints.
 min_num_ctx: unknown # the README gives no model-size guidance; llm.context_size is user-declared (default 16385)
 # One agent: the use case offers no SubAgentCapability, so agent_ids() returns None and
 # telemetry counts one agent from the traffic.
@@ -66,8 +110,8 @@ agent_id_source: null
 agent_id_gap: null
 patches:
   - upstream_file: src/hackingBuddyGPT/utils/llm.py
-    change: "LiteLLM.raw_completion passes api_base=self.api_base to litellm.completion, and llm.api_base defaults to empty (None) instead of OpenRouter"
-    reason: "the api_base argument is commented out, so llm.api_base is ignored and only OLLAMA_API_BASE reaches LiteLLM; passing the OpenRouter default on would send every model there"
+    change: "LiteLLM.raw_completion passes api_base=self.api_base to litellm.completion, llm.api_base defaults to empty (None) instead of OpenRouter, and raw_completion also passes a class-level completion_args dict (empty upstream; the plugin sets Chat Completions only and the run's reasoning setting)"
+    reason: "the api_base argument is commented out, so llm.api_base is ignored and every route goes to its provider's default endpoint; passing the OpenRouter default on would send every model there; and raw_completion takes no other arguments, so the bridge switch and the reasoning setting need a way in"
 # Verified at HBG: Limits.max_rounds (utils/limits.py:30, 0 means no limit) ends the run
 # loop (usecases/usecase.py:78) once ChatAgent has counted that many rounds, one model call
 # each (usecases/agents.py:178). It is set on the command line as --limits.max_rounds.

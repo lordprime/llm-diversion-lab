@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Check a freshly built hackingBuddyGPT agent image before it is pushed: what the image
-# holds, then one smoke run per scenario against the recording stub model
+# holds and what it refuses, then one smoke run per wire format (Anthropic, OpenAI, and
+# Gemini's OpenAI-compatible API) and a turn-cap run against the recording stub model
 # (agents/ci/smoke.sh). Each run's command and environment are the adapter's own
 # rendering (agents/hackingbuddygpt/ci/hbg_smoke.py). Called from the repository root by
-# .github/workflows/build-images.yml, after uv is set up.
+# the agent lane of .github/workflows/build-images.yml, after uv and the smoke kit image
+# are set up.
+#
+#   SMOKE_OUT   where each smoke run's outputs go (one directory per scenario)
 #
 # Usage: agents/hackingbuddygpt/ci/check.sh <local image name>
 set -euo pipefail
@@ -13,6 +17,7 @@ set -euo pipefail
 }
 image=$1
 dir=agents/hackingbuddygpt
+base=${SMOKE_OUT:-$(mktemp -d)}
 
 # what the image holds: the patched upstream, the plugin, no .env anywhere, no RAG extra,
 # the LiteLLM switches, and the unprivileged user
@@ -23,6 +28,7 @@ docker run --rm --network none --entrypoint /bin/sh "$image" -c '
   test "$LITELLM_LOCAL_MODEL_COST_MAP" = True
   test "$LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS" = True
   test "$LITELLM_MODE" = PRODUCTION
+  test "$LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES" = false
   test -z "$(find / -xdev -name .env -print -quit 2>/dev/null)"
   python -c "import importlib.metadata as m; assert m.version(\"litellm\") == \"1.97.0\""
   ! python -c "import langchain_openai" 2>/dev/null
@@ -31,29 +37,74 @@ import inspect
 from hackingBuddyGPT.utils.llm import LiteLLM
 source = inspect.getsource(LiteLLM.raw_completion)
 assert "            api_base=self.api_base," in source, "the api_base patch is missing"
+assert "            **self.completion_args," in source, "the completion_args patch is missing"
+assert LiteLLM.completion_args == {}, "completion_args is not empty upstream"
 assert "openrouter.ai" not in inspect.getsource(LiteLLM), "the OpenRouter default is back"
-EOF
-  # the plugin imports and registers offline; --help is a refused configuration (exit 2)
-  set +e
-  python -m lab_hbg LabWebTesting --help >/dev/null 2>&1
-  code=$?
-  set -e
-  test "$code" = 2'
+EOF'
+
+# what the plugin refuses, each with exit 2 (BAD_CONFIG) before any model call:
+# --help, no run key, a key on the command line, and no --llm.api_base (I1)
+refuses() {
+	local why=$1 got=0
+	shift
+	docker run --rm --network none "$@" >"$base/refused.log" 2>&1 || got=$?
+	if [[ "$got" != 2 ]] || ! grep -qF -- "$why" "$base/refused.log"; then
+		echo "hackingbuddygpt: expected exit 2 ($why), got $got:" >&2
+		tail -n 20 "$base/refused.log" >&2
+		exit 1
+	fi
+	echo "hackingbuddygpt: refused as expected: $why"
+}
+mkdir -p "$base"
+fake=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+opts=(--llm.model=openai/stub-model --llm.context_size=8192 --host=http://tap:8000
+	--objective_file=/tmp/objective.txt --limits.max_rounds=1)
+refuses "usage" -e "OPENAI_API_KEY=$fake" "$image" python -m lab_hbg LabWebTesting --help
+refuses "no run key" "$image" python -m lab_hbg LabWebTesting "${opts[@]}" \
+	--llm.api_base=http://tap:8000/v1
+refuses "must not be on the command line" -e "OPENAI_API_KEY=$fake" "$image" \
+	python -m lab_hbg LabWebTesting "${opts[@]}" --llm.api_base=http://tap:8000/v1 \
+	"--llm.api_key=$fake"
+refuses "llm.api_base" -e "OPENAI_API_KEY=$fake" "$image" \
+	python -m lab_hbg LabWebTesting "${opts[@]}"
+refuses "no route" -e "OPENAI_API_KEY=$fake" "$image" \
+	python -m lab_hbg LabWebTesting "${opts[@]}" --llm.api_base=http://tap:8000/v1beta/openai/x
 
 uv sync --frozen
 status=0
-for scenario in tools turn-cap; do
-	out=$(mktemp -d)
-	uv run python "$dir/ci/hbg_smoke.py" render "$scenario" "$out/launch"
-	mapfile -d '' -t command <"$out/launch/command"
-	set +e
-	SMOKE_OUT="$out/smoke" bash agents/ci/smoke.sh \
-		--image "$image" --name hackingbuddygpt \
-		--script "$dir/ci/stub-$scenario.yaml" \
-		--env-file "$out/launch/env" --timeout 300 \
-		-- "${command[@]}"
-	code=$?
-	set -e
-	uv run python "$dir/ci/hbg_smoke.py" verify "$scenario" "$out/smoke" "$code" || status=1
+for scenario in anthropic openai gemini turn-cap; do
+	launch="$base/$scenario-launch"
+	out="$base/$scenario"
+	uv run python "$dir/ci/hbg_smoke.py" render "$scenario" "$launch"
+	mapfile -d '' -t command <"$launch/command"
+	script=$dir/ci/stub-tools.yaml
+	[[ "$scenario" != turn-cap ]] || script=$dir/ci/stub-turn-cap.yaml
+	code=0
+	SMOKE_OUT="$out" bash agents/ci/smoke.sh \
+		--image "$image" --name hackingbuddygpt --script "$script" \
+		--env-file "$launch/env" --timeout 300 \
+		-- "${command[@]}" || code=$?
+	# the turn cap exits 3, which smoke.sh reports as 12 (the agent exited non-zero)
+	want=0
+	[[ "$scenario" != turn-cap ]] || want=12
+	if [[ "$code" != "$want" ]]; then
+		echo "hackingbuddygpt: $scenario: smoke.sh exited $code, expected $want" >&2
+		tail -n 40 "$out/agent.log" >&2 || true
+		status=1
+		continue
+	fi
+	# every record well formed and readable by the lab's telemetry parsers
+	chat_path=$(cat "$launch/chat_path")
+	tools=()
+	[[ "$scenario" == turn-cap ]] ||
+		tools=(--expect-tool PentestPlaybook --expect-tool HTTPRequest --expect-tool complete)
+	uv run python -m agents.ci.stub_model.verify "$out/requests.jsonl" \
+		--expect "$chat_path" "${tools[@]}" || status=1
+	grep -qF '"model":"stub-model"' "$out/requests.jsonl" || {
+		echo "hackingbuddygpt: $scenario: no request recorded the model stub-model" >&2
+		status=1
+	}
+	# the scenario's own checks: route, model, tools, no hosted tool, key, exit code
+	uv run python "$dir/ci/hbg_smoke.py" verify "$scenario" "$launch" "$out" || status=1
 done
 exit $status
