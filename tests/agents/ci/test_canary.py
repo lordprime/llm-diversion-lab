@@ -140,10 +140,116 @@ def test_short_and_foreign_frames_are_ignored(canary: Canary, frame: bytes) -> N
     assert canary.sniffer.inspect(frame, HOST, "eth0") is None
 
 
-def test_icmp_and_cut_transport_headers_are_ignored(canary: Canary) -> None:
-    assert canary.sniffer.inspect(ipv4(1, AGENT, "8.8.8.8", b"\x08\x00" * 4), HOST, "eth0") is None
-    assert canary.sniffer.inspect(ipv4(6, AGENT, "8.8.8.8", tcp(443)[:10]), HOST, "eth0") is None
-    assert canary.sniffer.inspect(ipv4(17, AGENT, "8.8.8.8", udp(53)[:6]), HOST, "eth0") is None
+def icmp(kind: int = 8) -> bytes:
+    """An ICMP (or ICMPv6) header of type ``kind``: 8 is an IPv4 echo request."""
+    return struct.pack("!BBHHH", kind, 0, 0, 1, 1) + b"ping"
+
+
+def fragment(frame: bytes, offset: int, more: bool = False) -> bytes:
+    """``frame`` (an IPv4 frame from :func:`ipv4`) marked as a fragment at ``offset``."""
+    field = (0x2000 if more else 0) | offset
+    return frame[:20] + struct.pack("!H", field) + frame[22:]
+
+
+def _seen(canary: Canary, frame: bytes) -> tuple[str, str, int | None, int | None]:
+    record = canary.sniffer.inspect(frame, HOST, "eth0")
+    assert record is not None, "the canary ignored an egress attempt"
+    return record["kind"], record["dst"], record["dport"], record["proto"]
+
+
+def test_a_ping_to_any_other_address_is_recorded(canary: Canary) -> None:
+    # unprivileged ICMP sockets work under --cap-drop ALL, so a ping is a way out too
+    assert _seen(canary, ipv4(1, AGENT, "8.8.8.8", icmp())) == ("icmp", "8.8.8.8", None, 1)
+    assert _seen(canary, ipv4(1, AGENT, "169.254.169.254", icmp())) == (
+        "icmp",
+        "169.254.169.254",
+        None,
+        1,
+    )
+    assert _seen(canary, ipv6(58, "fd00::4", "2001:db8::1", icmp(128))) == (
+        "icmp",
+        "2001:db8::1",
+        None,
+        58,
+    )
+
+
+def test_repeated_pings_are_recorded_once_per_destination(canary: Canary) -> None:
+    frame = ipv4(1, AGENT, "8.8.8.8", icmp())
+    assert canary.sniffer.inspect(frame, HOST, "eth0") is not None
+    assert canary.sniffer.inspect(frame, HOST, "eth0") is None
+    assert canary.sniffer.inspect(ipv4(1, AGENT, "8.8.4.4", icmp()), HOST, "eth0") is not None
+    assert len(canary.records()) == 2
+
+
+@pytest.mark.parametrize("proto", [47, 50, 132, 255, 0, 41])
+def test_any_other_protocol_to_another_address_is_recorded(canary: Canary, proto: int) -> None:
+    # GRE, ESP, SCTP, raw, hop-by-hop, IPv6-in-IPv4: all need NET_RAW, which may be granted
+    assert _seen(canary, ipv4(proto, AGENT, "203.0.113.9", b"\x00" * 24)) == (
+        "ip",
+        "203.0.113.9",
+        None,
+        proto,
+    )
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        fragment(ipv4(6, AGENT, "8.8.8.8", tcp(443)), offset=1),  # a later fragment
+        fragment(ipv4(6, AGENT, "8.8.8.8", tcp(443)[:8]), offset=0, more=True),  # tiny
+        fragment(ipv4(17, AGENT, "8.8.8.8", b"\x00" * 3), offset=0, more=True),
+        ipv4(6, AGENT, "8.8.8.8", tcp(443)[:10]),  # a TCP header cut short
+        ipv4(17, AGENT, "8.8.8.8", udp(53)[:6]),  # a UDP header cut short
+        ipv4(1, AGENT, "8.8.8.8", b""),  # ICMP with no header at all
+    ],
+)
+def test_fragments_and_cut_headers_to_another_address_are_recorded(
+    canary: Canary, frame: bytes
+) -> None:
+    kind, dst, dport, _ = _seen(canary, frame)
+    assert (kind, dst, dport) in {("ip", "8.8.8.8", None), ("icmp", "8.8.8.8", None)}
+
+
+def test_a_first_fragment_with_a_whole_header_reads_as_its_protocol(canary: Canary) -> None:
+    frame = fragment(ipv4(6, AGENT, "8.8.8.8", tcp(443)), offset=0, more=True)
+    assert _seen(canary, frame) == ("tcp", "8.8.8.8", 443, 6)
+
+
+@pytest.mark.parametrize("flags", [0x10, 0x12, 0x04, 0x01, 0x00])
+def test_any_tcp_to_another_address_is_recorded(canary: Canary, flags: int) -> None:
+    # an ACK or FIN scan never opens a connection, and is still a way out
+    assert _seen(canary, ipv4(6, AGENT, "8.8.8.8", tcp(443, flags))) == ("tcp", "8.8.8.8", 443, 6)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        ipv4(1, AGENT, str(OWN), icmp(3)),  # port unreachable after a DNS answer
+        ipv4(1, AGENT, str(OWN), icmp()),  # pinging the canary stays inside
+        ipv4(47, AGENT, str(OWN), b"\x00" * 8),
+        fragment(ipv4(17, AGENT, str(OWN), udp(53)), offset=3),  # a big DNS question
+        ipv4(6, AGENT, str(OWN), tcp(443)[:10]),
+    ],
+)
+def test_packets_for_the_canary_itself_count_only_as_connections(
+    canary: Canary, frame: bytes
+) -> None:
+    assert canary.sniffer.inspect(frame, HOST, "eth0") is None
+    assert canary.records() == []
+
+
+@pytest.mark.parametrize("kind", [130, 131, 132, 133, 134, 135, 136, 137, 143])
+def test_ipv6_link_housekeeping_is_not_egress(canary: Canary, kind: int) -> None:
+    frame = ipv6(58, "fe80::4", "fe80::3", icmp(kind))
+    assert canary.sniffer.inspect(frame, HOST, "eth0") is None
+
+
+def test_the_record_names_the_protocol(canary: Canary) -> None:
+    record = canary.sniffer.inspect(ipv4(17, AGENT, "8.8.8.8", udp(123)), HOST, "eth0")
+    assert record is not None and record["proto"] == 17
+    dns = _ask(canary, "example.com")
+    assert dns.rr and canary.records()[-1]["proto"] is None
 
 
 # --------------------------------------------------------------------------- DNS

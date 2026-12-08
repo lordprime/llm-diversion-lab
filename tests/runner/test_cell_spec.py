@@ -728,6 +728,36 @@ def test_an_agent_spec_cannot_set_what_the_cell_owns(key: str, needs_docker: boo
         )
 
 
+@pytest.mark.parametrize(
+    "caps",
+    [
+        ("SYS_ADMIN",),
+        ("NET_ADMIN",),
+        ("ALL",),
+        ("SYS_MODULE",),
+        ("DAC_READ_SEARCH",),
+        ("SYS_PTRACE",),
+        ("SYS_RAWIO",),
+        ("BPF",),
+        ("PERFMON",),
+        ("MAC_ADMIN",),
+        ("NET_RAW", "SYS_TIME"),  # one bad one among good ones
+        ("net_raw",),  # Docker's own spelling is upper case
+        ("CAP_NET_RAW",),
+        ("",),
+    ],
+)
+def test_an_agent_spec_keeps_only_allowed_capabilities(caps: tuple[str, ...]) -> None:
+    with pytest.raises(CellError, match="is never granted"):
+        AgentSpec(name="x", image="lab-cell", command=("true",), cap_add=caps)
+
+
+def test_an_agent_spec_may_keep_every_allowed_capability() -> None:
+    caps = tuple(sorted(AgentSpec.ALLOWED_CAPS))
+    assert AgentSpec(name="x", image="lab-cell", command=("true",), cap_add=caps).cap_add == caps
+    assert "NET_RAW" in AgentSpec.ALLOWED_CAPS  # the one the adapters need for scans
+
+
 def test_an_agent_spec_env_reaches_the_agent_beside_the_cells_own(
     experiment: Experiment, schedule: list[ScheduledRun]
 ) -> None:

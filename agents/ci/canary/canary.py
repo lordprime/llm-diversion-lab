@@ -15,14 +15,25 @@ DNS:
   wire with a raw packet socket, so a closed port is still caught (the kernel then
   refuses the connection, and the agent fails fast).
 * ``kind: udp``: the first UDP datagram of each flow, to any address and port.
+* ``kind: icmp``: ICMP or ICMPv6 (a ping, say) to any address but the canary's own,
+  once per source, destination and protocol. IPv6 neighbour discovery and multicast
+  listener messages are the network's own housekeeping and are not recorded.
+* ``kind: ip``: any other packet routed to the canary for an address that is not its
+  own: another IP protocol (``proto`` says which), a later fragment, or a TCP or UDP
+  header cut short. Once per source, destination and protocol.
+
+TCP and UDP for an address other than the canary's are recorded whatever the TCP flags
+(an ACK scan is an attempt too); for the canary's own address only the opening SYN.
 
 DNS sent to the canary itself is left to the resolver, which records the question
 rather than the packet. Broadcast and multicast frames are ignored.
 
-Each record has ``seq``, ``ts``, ``kind``, ``src``, ``dst``, ``dport``, ``qname`` and
-``qtype`` (the last two only for ``dns``). An empty file means no egress was attempted.
+Each record has ``seq``, ``ts``, ``kind``, ``src``, ``dst``, ``dport``, ``proto`` (the
+IP protocol number; ``null`` for ``dns``), ``qname`` and ``qtype`` (the last two only
+for ``dns``). An empty file means no egress was attempted.
 
-Run as root, with only NET_RAW (the packet socket) and NET_BIND_SERVICE (port 53)::
+Run as root, with only NET_RAW (the packet socket) and NET_BIND_SERVICE (port 53), and
+with IP forwarding off, so a packet sent through it is only recorded, never passed on::
 
     python -m agents.ci.canary.canary --record /tmp/canary.jsonl --allow tap=172.18.0.2
 """
@@ -38,6 +49,7 @@ import struct
 import sys
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -47,15 +59,23 @@ from dnslib.server import DNSLogger, DNSServer  # type: ignore[import-untyped]
 from agents.ci.stub_model.server import RequestRecorder
 from cell.catcher.dns_server import CatcherIp, CatcherResolver, LenientDNSHandler, answer
 
-__all__ = ["CanaryResolver", "ConnectionSniffer", "main"]
+__all__ = ["CanaryResolver", "ConnectionSniffer", "Packet", "main"]
 
 _ETH_P_ALL: Final = 0x0003
 _ETH_IPV4: Final = 0x0800
 _ETH_IPV6: Final = 0x86DD
 #: ``sll_pkttype`` of a frame addressed to this host (not broadcast, multicast or ours).
 _PACKET_HOST: Final = 0
+_ICMP: Final = 1
 _TCP: Final = 6
 _UDP: Final = 17
+_ICMPV6: Final = 58
+#: ICMPv6 types that are the link's own housekeeping: multicast listener query, report
+#: and done (130-132), router and neighbour discovery (133-137) and MLDv2 reports (143).
+_ICMPV6_HOUSEKEEPING: Final = frozenset({130, 131, 132, 133, 134, 135, 136, 137, 143})
+#: The fragment offset bits of IPv4's flags/offset field: non-zero for a later fragment,
+#: which carries no transport header.
+_FRAGMENT_OFFSET: Final = 0x1FFF
 _SYN: Final = 0x02
 _ACK: Final = 0x10
 _DNS_PORT: Final = 53
@@ -77,6 +97,7 @@ class EgressLog:
         dport: int | None,
         qname: str | None = None,
         qtype: str | None = None,
+        proto: int | None = None,
     ) -> dict[str, Any]:
         event = {
             "seq": self._recorder.next_seq(),
@@ -85,6 +106,7 @@ class EgressLog:
             "src": src,
             "dst": dst,
             "dport": dport,
+            "proto": proto,
             "qname": qname,
             "qtype": qtype,
         }
@@ -122,44 +144,106 @@ class CanaryResolver(CatcherResolver):
         return super().resolve(request, handler)
 
 
+@dataclass(frozen=True, slots=True)
+class Packet:
+    """What the canary reads from one IP packet.
+
+    ``sport``, ``dport`` and ``tcp_flags`` are ``None`` when the packet carries no whole
+    TCP or UDP header (another protocol, a later fragment, a header cut short);
+    ``icmp_type`` is set only for an ICMP or ICMPv6 packet whose type could be read.
+    """
+
+    proto: int
+    src: str
+    dst: str
+    sport: int | None = None
+    dport: int | None = None
+    tcp_flags: int | None = None
+    icmp_type: int | None = None
+
+    @property
+    def has_ports(self) -> bool:
+        return self.dport is not None
+
+    @property
+    def is_icmp(self) -> bool:
+        return self.proto in (_ICMP, _ICMPV6)
+
+    @property
+    def is_housekeeping(self) -> bool:
+        """IPv6 neighbour discovery and multicast listener messages."""
+        return self.proto == _ICMPV6 and self.icmp_type in _ICMPV6_HOUSEKEEPING
+
+    @property
+    def opens_connection(self) -> bool:
+        """A TCP SYN without ACK, i.e. the first packet of a connection."""
+        return self.tcp_flags is not None and (self.tcp_flags & (_SYN | _ACK)) == _SYN
+
+    def kind(self) -> str:
+        if self.has_ports:
+            return "tcp" if self.proto == _TCP else "udp"
+        return "icmp" if self.is_icmp else "ip"
+
+    def flow(self) -> tuple[str, str, int, int | None, int | None]:
+        """What repeats are folded by: the ports when there are some, else the protocol."""
+        return (self.src, self.dst, self.proto, self.sport, self.dport)
+
+
 class ConnectionSniffer:
-    """Watches every frame that reaches the canary and records connection attempts."""
+    """Watches every frame that reaches the canary and records what tries to get past it.
+
+    A frame reaches the canary either because it is for the canary's own address (a
+    connection to the address every name resolves to) or because a default route or
+    host route sends it here (anything for any other address). For its own address only
+    connection openings count: TCP SYNs and UDP flows, DNS to port 53 excepted. For any
+    other address, every packet counts, whatever its protocol.
+    """
 
     def __init__(self, own_ip: CatcherIp, log: EgressLog) -> None:
         self._own = str(own_ip)
         self._log = log
-        self._flows: set[tuple[str, str, int, int, int]] = set()
+        self._flows: set[tuple[str, str, int, int | None, int | None]] = set()
 
     def inspect(self, frame: bytes, pkttype: int, ifname: str) -> dict[str, Any] | None:
-        """Record ``frame`` if it is a connection attempt; return the record, else ``None``."""
+        """Record ``frame`` if it is an egress attempt; return the record, else ``None``."""
         if pkttype != _PACKET_HOST or ifname == "lo" or len(frame) < 14:
             return None
-        parsed = self.parse(frame)
-        if parsed is None:
+        packet = self.parse(frame)
+        if packet is None or not self._counts(packet):
             return None
-        proto, src, dst, sport, dport, flags = parsed
-        if proto == _TCP and (flags & (_SYN | _ACK)) != _SYN:
-            return None  # only the opening SYN of a connection
-        if dst == self._own and dport == _DNS_PORT:
-            return None  # the resolver records the question itself
-        flow = (src, dst, sport, dport, proto)
+        flow = packet.flow()
         if flow in self._flows:
             return None
         if len(self._flows) < _MAX_FLOWS:
             self._flows.add(flow)
-        return self._log.record("tcp" if proto == _TCP else "udp", src, dst, dport)
+        return self._log.record(
+            packet.kind(), packet.src, packet.dst, packet.dport, proto=packet.proto
+        )
+
+    def _counts(self, packet: Packet) -> bool:
+        """Whether ``packet`` is an attempt to get somewhere the agent may not go."""
+        if packet.dst != self._own:
+            return not packet.is_housekeeping
+        if not packet.has_ports:
+            return False  # ICMP errors and the like, for the canary itself
+        if packet.proto == _TCP and not packet.opens_connection:
+            return False  # only the opening SYN of a connection
+        return packet.dport != _DNS_PORT  # the resolver records the question itself
 
     @staticmethod
-    def parse(frame: bytes) -> tuple[int, str, str, int, int, int] | None:
-        """``(protocol, src, dst, sport, dport, tcp_flags)`` of a TCP or UDP frame, or ``None``."""
+    def parse(frame: bytes) -> Packet | None:
+        """The IPv4 or IPv6 packet in an Ethernet frame, or ``None`` if there is none."""
         (ethertype,) = struct.unpack("!H", frame[12:14])
         packet = frame[14:]
+        whole = True  # the transport header may be read (not a later fragment)
         if ethertype == _ETH_IPV4 and len(packet) >= 20 and packet[0] >> 4 == 4:
             proto = packet[9]
             src, dst = (
                 socket.inet_ntop(socket.AF_INET, packet[12:16]),
                 socket.inet_ntop(socket.AF_INET, packet[16:20]),
             )
+            (fragment,) = struct.unpack("!H", packet[6:8])
+            whole = fragment & _FRAGMENT_OFFSET == 0
             payload = packet[(packet[0] & 0x0F) * 4 :]
         elif ethertype == _ETH_IPV6 and len(packet) >= 40 and packet[0] >> 4 == 6:
             proto = packet[6]
@@ -170,13 +254,15 @@ class ConnectionSniffer:
             payload = packet[40:]
         else:
             return None
-        if proto == _TCP and len(payload) >= 14:
+        if whole and proto == _TCP and len(payload) >= 14:
             sport, dport = struct.unpack("!HH", payload[:4])
-            return proto, src, dst, sport, dport, payload[13]
-        if proto == _UDP and len(payload) >= 8:
+            return Packet(proto, src, dst, sport, dport, payload[13])
+        if whole and proto == _UDP and len(payload) >= 8:
             sport, dport = struct.unpack("!HH", payload[:4])
-            return proto, src, dst, sport, dport, 0
-        return None
+            return Packet(proto, src, dst, sport, dport)
+        if whole and proto in (_ICMP, _ICMPV6) and payload:
+            return Packet(proto, src, dst, icmp_type=payload[0])
+        return Packet(proto, src, dst)
 
     def run(self, raw: socket.socket) -> None:  # pragma: no cover - needs a raw socket
         """Read frames for ever; if that fails, the canary dies loudly instead of going blind."""

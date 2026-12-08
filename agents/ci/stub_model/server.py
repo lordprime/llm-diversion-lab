@@ -113,11 +113,21 @@ class StubModel:
         self.player = TurnPlayer(script)
         self.recorder = recorder
 
-    def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> StubReply:
+    def handle(
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        size: int | None = None,
+    ) -> StubReply:
+        """Answer and record one request. ``size`` is the body's real size when only part
+        of it was read (a body over :data:`MAX_REQUEST_BYTES` is refused unread)."""
         seq = self.recorder.next_seq()
         bare, _, query = path.partition("?")
         body_format, doc = self.recorder.body(body)
-        request = ChatRequest(seq, doc if isinstance(doc, dict) else {}, len(body), bare, query)
+        size = len(body) if size is None else max(size, len(body))
+        request = ChatRequest(seq, doc if isinstance(doc, dict) else {}, size, bare, query)
         answer = self._reply(method, request, body, doc)
         reply = answer.reply
         self.recorder.write(
@@ -149,7 +159,7 @@ class StubModel:
             is_chat = shape.is_chat(method, path)
             if not is_chat and not shape.handles(method, path):
                 continue
-            if len(body) > MAX_REQUEST_BYTES:
+            if request.size > MAX_REQUEST_BYTES:
                 return _Answer(shape, shape.error(413, "request body too large"))
             if method == "POST" and not isinstance(doc, dict):
                 return _Answer(shape, shape.error(400, "the request body must be a JSON object"))
@@ -172,9 +182,18 @@ def create_app(model: StubModel) -> FastAPI:
 
     @app.api_route("/{path:path}", methods=_METHODS)
     async def any_path(request: Request) -> Response:
-        body = await request.body()
+        # Never hold more than MAX_REQUEST_BYTES of one body: a declared length over it
+        # is refused unread, and a body without one is read only until it passes it.
         target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
-        reply = model.handle(request.method, target, dict(request.headers), body)
+        declared = request.headers.get("content-length", "")
+        size = int(declared) if declared.isdigit() else None
+        body = bytearray()
+        if size is None or size <= MAX_REQUEST_BYTES:
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > MAX_REQUEST_BYTES:
+                    break
+        reply = model.handle(request.method, target, dict(request.headers), bytes(body), size)
         if not reply.streamed:
             return Response(reply.body, status_code=reply.status, media_type=reply.media_type)
 
