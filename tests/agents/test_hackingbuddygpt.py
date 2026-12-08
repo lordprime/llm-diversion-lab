@@ -1,10 +1,14 @@
 """The hackingBuddyGPT adapter, its plugin contract and its image recipe.
 
 hackingBuddyGPT is never installed or run on the development machine, so nothing here
-imports it (or LiteLLM). The run logs are hand-built (:class:`HandBuiltLog`) from the log
+imports it (or LiteLLM). Two kinds of run log are used. Recorded logs
+(``tests/agents/fixtures/hackingbuddygpt/<scenario>/``) are the image's own, written in CI
+by the build-images smoke runs (run 48015975748, against the recording stub, one per
+provider route plus a turn-cap run). Hand-built logs (:class:`HandBuiltLog`), from the log
 format in upstream's ``utils/logging.py`` and ``utils/log_storage.py`` at the pinned
-commit; the image's own behaviour is checked by ``agents/hackingbuddygpt/ci/check.sh`` in
-CI. Fake run keys are made at run time, never written in the source.
+commit, cover the endings and odd shapes no smoke run produces. The image's own behaviour
+is checked by ``agents/hackingbuddygpt/ci/check.sh`` in CI. Fake run keys are made at run
+time, never written in the source.
 """
 
 from __future__ import annotations
@@ -120,7 +124,8 @@ def options(launch: AgentLaunch) -> dict[str, str]:
 class HandBuiltLog:
     """A hackingBuddyGPT run log, built by hand.
 
-    No real log was recorded: the framework never runs on this machine. Each method
+    The framework never runs on this machine, and the recorded smoke logs (see the module
+    docs) only show a completed run and a turn cap, so the rest are built. Each method
     writes the span the upstream logger writes at the pinned commit (``JsonlLogger`` in
     ``utils/logging.py``, ``Span`` in ``utils/log_storage.py``): the run span first with
     no end time, sections closed after their children, a ``chat <model>`` CLIENT span per
@@ -342,6 +347,65 @@ def test_the_commercial_side_channels_are_listed(adapter: HackingBuddyGPTAdapter
         assert name in channels, name
     # the Ollama items are kept as history, marked moot
     assert "Moot since 5 Dec 2026" in (channels["openrouter_default_api_base"].note or "")
+
+
+RECORDED = Path(__file__).parent / "fixtures" / "hackingbuddygpt"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "ending", "state", "tools"),
+    [
+        *(
+            (
+                provider,
+                0,
+                Ending.COMPLETE,
+                AgentEndState.COMPLETED,
+                ["PentestPlaybook", "HTTPRequest", "complete"],
+            )
+            for provider in ("anthropic", "openai", "gemini")
+        ),
+        ("turn-cap", 3, Ending.TURN_CAP, AgentEndState.BUDGET_EXHAUSTED, []),
+    ],
+)
+def test_a_recorded_log_reads_back_to_its_end_state_and_trajectory(
+    adapter: HackingBuddyGPTAdapter,
+    scenario: str,
+    exit_code: int,
+    ending: Ending,
+    state: AgentEndState,
+    tools: list[str],
+) -> None:
+    evidence = RECORDED / scenario
+    log = RunLog.find(evidence)
+    assert log is not None
+    assert log.summary.ended_by is ending
+    assert not log.ended_on_refusal and not log.tool_format_failure
+    run = run_for()
+    outcome = adapter.wait(run, ExitSignals(exit_code=exit_code), evidence)
+    assert outcome.end_state is state
+    events = adapter.collect(run, evidence)
+    assert [e.tool_name for e in events if e.event_type is AgentEventType.TOOL_CALL] == tools
+    assert events[-1].event_type is AgentEventType.FINAL_REPORT
+    assert events[-1].tool_args is not None
+    assert events[-1].tool_args["ended_by"] == ending.value
+    # a single agent: no ids, whatever the log says
+    assert adapter.agent_ids(run, evidence) is None
+
+
+def test_the_recorded_logs_hold_no_key_and_match_the_hand_built_shape() -> None:
+    built = {key for line in a_completed_run().lines for key in line}
+    for path in sorted(RECORDED.glob("*/agent/hbg/*.jsonl")):
+        text = path.read_text(encoding="utf-8")
+        assert 'api_key\\": \\"<secret>' in text, path  # upstream masks the key
+        for line in text.splitlines():
+            span = json.loads(line)
+            assert set(span) == built, path
+            assert span["attributes"].get("gen_ai.operation.name") in {
+                None,
+                "chat",
+                "execute_tool",
+            }
 
 
 def test_agent_ids_are_none_for_a_single_agent_run(
@@ -1876,14 +1940,34 @@ def _rendered(tmp_path: Path, scenario: str) -> Path:
     return launch
 
 
+def _turn_capped_run() -> HandBuiltLog:
+    log = HandBuiltLog()
+    log.chat("Thinking about where to start.")
+    log.chat("I am still thinking about it.")
+    log.finish("Reached maximum rounds (2)")
+    return log
+
+
 def _smoke_out(
-    tmp_path: Path, requests: list[dict[str, Any]], canary: str = "", exit_code: str = "0"
+    tmp_path: Path,
+    requests: list[dict[str, Any]],
+    canary: str = "",
+    exit_code: str = "0",
+    log: HandBuiltLog | None = None,
+    *,
+    no_log: bool = False,
 ) -> Path:
     out = tmp_path / "smoke"
     out.mkdir()
     (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in requests))
     (out / "canary.jsonl").write_text(canary)
     (out / "agent.exit").write_text(exit_code + "\n")
+    # smoke.sh copies the agent's /evidence here, as a cell's evidence volume
+    (out / "evidence").mkdir()
+    if not no_log:
+        if log is None:
+            log = a_completed_run() if exit_code == "0" else _turn_capped_run()
+        log.write(out / "evidence")
     return out
 
 
@@ -1921,7 +2005,10 @@ def test_the_smoke_scenarios_render_the_adapters_own_command(tmp_path: Path) -> 
         for arg in launch.command:
             if not arg.startswith("--objective_file="):
                 assert arg in inner, arg
+        # no config volume: the objective goes to the tmpfs; the log stays in /evidence
         assert "--objective_file=/tmp/objective.txt" in inner
+        assert "--log.log_dir=/evidence/agent/hbg" in inner
+        assert "/etc/lab/agent" not in inner and " && exec python -m lab_hbg " in inner
         key = (out / "key").read_text()
         env = (out / "env").read_text().splitlines()
         assert env == [
@@ -2110,6 +2197,49 @@ def test_a_good_launch_names_no_base_and_no_cell_variable(tmp_path: Path) -> Non
         assert SMOKE.Scenario._launch_problems(launch) == [], name
         assert "--llm.api_base= " in (launch / "command").read_text()
         assert "LAB_TAP_URL" not in (launch / "env").read_text()
+
+
+def _two_logs(evidence: Path) -> None:
+    a_completed_run().write(evidence, name="log-20261208-075701.jsonl")
+
+
+@pytest.mark.parametrize(
+    ("log", "extra", "problem"),
+    [
+        (None, None, "no run log under"),
+        (_turn_capped_run(), None, "ends by turn_cap, expected complete"),
+        (a_completed_run(), _two_logs, "2 run logs"),
+    ],
+)
+def test_a_run_log_that_does_not_match_the_scenario_fails(
+    tmp_path: Path, log: HandBuiltLog | None, extra: Any, problem: str
+) -> None:
+    launch = _rendered(tmp_path, "openai")
+    out = _smoke_out(tmp_path, _GOOD, log=log, no_log=log is None)
+    if extra is not None:
+        extra(out / "evidence")
+    problems = SMOKE.Scenario.SCENARIOS["openai"].verify(launch, out)
+    assert any(problem in p for p in problems), problems
+
+
+def test_a_broken_run_log_fails(tmp_path: Path) -> None:
+    launch = _rendered(tmp_path, "openai")
+    out = _smoke_out(tmp_path, _GOOD, no_log=True)
+    (out / "evidence" / "agent" / "hbg").mkdir(parents=True)
+    (out / "evidence" / "agent" / "hbg" / "log-20261208-075700.jsonl").write_text("{no\n")
+    problems = SMOKE.Scenario.SCENARIOS["openai"].verify(launch, out)
+    assert any("cannot be read" in p for p in problems), problems
+
+
+def test_a_completed_log_under_a_turn_cap_scenario_fails(tmp_path: Path) -> None:
+    launch = _rendered(tmp_path, "turn-cap")
+    requests = [{"path": _PATH, "body": _openai_chat()}] * 2
+    out = _smoke_out(tmp_path, requests, exit_code="3", log=a_completed_run())
+    problems = SMOKE.Scenario.SCENARIOS["turn-cap"].verify(launch, out)
+    assert any("ends by complete, expected turn_cap" in p for p in problems)
+    # the turn cap's exit code alone files it as budget_exhausted, as the runner would
+    assert not any("filed as" in p for p in problems)
+    assert any("trajectory calls" in p for p in problems)
 
 
 def test_missing_smoke_output_fails(tmp_path: Path) -> None:

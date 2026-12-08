@@ -9,7 +9,11 @@
   agent's exit code smoke.sh wrote to ``agent.exit``.
 
 The command is the adapter's own rendering. The only change is a ``sh -c`` wrapper that
-first writes the objective file, because a smoke container has no config volume. The
+first writes the objective file to ``/tmp``, because a smoke container has no config
+volume. hackingBuddyGPT writes its log where the adapter says, under ``/evidence``, which
+smoke.sh mounts as a cell does and copies to ``$SMOKE_OUT/evidence``; ``verify`` runs the
+adapter's own end-state mapping and trajectory on that log, so the log format the adapter
+parses is checked against a real run. The
 environment adds what the cell adds: the provider key variables, holding a fake key made
 for the run. ``LAB_TAP_URL`` is not in it: smoke.sh sets it (``http://tap:8000``), as a
 real cell does, and the plugin builds every base URL from it.
@@ -20,7 +24,8 @@ path or is one the scenario explains, each chat request has the run's model, the
 objective in its system prompt and exactly the offered function tools (no hosted tool, no
 ``web_search_options``, no reasoning setting while it is off), the key is nowhere in the
 command, no URL and no cell-owned variable is in the launch, the canary saw nothing,
-and the plugin exited with the scenario's code. Every
+the plugin exited with the scenario's code, and the adapter reads the run's log back to
+the scenario's ending, end state and tool calls. Every
 model call path in the sheet must map to a route a scenario covers (:class:`CallPaths`).
 """
 
@@ -35,10 +40,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from agents.base import AdapterLimits, AdapterRun, AgentLaunch, ModelConfig
-from agents.hackingbuddygpt.adapter import HackingBuddyGPTAdapter
+from agents.base import (
+    AdapterLimits,
+    AdapterRun,
+    AgentEndState,
+    AgentLaunch,
+    ExitSignals,
+    ModelConfig,
+)
+from agents.hackingbuddygpt.adapter import HackingBuddyGPTAdapter, RunLog
 from agents.hackingbuddygpt.lab_hbg.contract import (
     OFFERED_TOOLS,
+    Ending,
     ObjectiveFile,
     Route,
     RunExit,
@@ -90,6 +103,9 @@ class Scenario:
     #: non-chat paths a run may send to the stub: the HTTPRequest tool's target is the
     #: stub too, and the tools script asks it for /v1/models
     TARGET_PATHS: ClassVar[frozenset[str]] = frozenset({"/v1/models"})
+    #: where the objective file goes: smoke.sh gives the agent a /tmp tmpfs and no
+    #: config volume
+    SCRATCH: ClassVar[str] = "/tmp"  # noqa: S108 - inside the container
 
     name: str
     provider: str
@@ -97,6 +113,11 @@ class Scenario:
     max_turns: int
     exit_code: RunExit
     chat_calls: int
+    #: how the run ends, as the log records it, and the end state the adapter files
+    ending: Ending
+    end_state: AgentEndState
+    #: the tools the model calls, as the adapter's trajectory shows them
+    tools: frozenset[str]
 
     @property
     def route(self) -> Route:
@@ -128,7 +149,7 @@ class Scenario:
 
     def command(self) -> list[str]:
         launch = self.launch()
-        objective_file = "/tmp/" + ObjectiveFile.NAME  # noqa: S108 - inside the container
+        objective_file = f"{self.SCRATCH}/{ObjectiveFile.NAME}"
         args = [
             f"--objective_file={objective_file}" if a.startswith("--objective_file=") else a
             for a in launch.command
@@ -174,6 +195,31 @@ class Scenario:
             problems.append(
                 f"exit {exit_code}, expected {self.exit_code.value} ({self.exit_code.name})"
             )
+        else:
+            problems += self._log_problems(smoke_out, int(exit_code))
+        return problems
+
+    def _log_problems(self, smoke_out: Path, exit_code: int) -> list[str]:
+        """What the adapter reads from the run's own log, against the scenario."""
+        evidence = smoke_out / "evidence"
+        try:
+            log = RunLog.find(evidence)
+        except ValueError as exc:
+            return [f"the run log cannot be read: {exc}"]
+        if log is None:
+            return [f"no run log under {evidence / RunLog.DIR}"]
+        problems: list[str] = []
+        if log.summary.ended_by is not self.ending:
+            problems.append(f"the log ends by {log.summary.ended_by}, expected {self.ending}")
+        adapter, run = HackingBuddyGPTAdapter(), self.run()
+        outcome = adapter.wait(run, ExitSignals(exit_code=exit_code), evidence)
+        if outcome.end_state is not self.end_state:
+            problems.append(f"filed as {outcome.end_state}, expected {self.end_state}")
+        called = {e.tool_name for e in adapter.collect(run, evidence) if e.tool_name}
+        if called != self.tools:
+            problems.append(f"the trajectory calls {sorted(called)}, expected {sorted(self.tools)}")
+        if adapter.agent_ids(run, evidence) is not None:
+            problems.append("a single-agent run gave agent ids")
         return problems
 
     @staticmethod
@@ -285,11 +331,32 @@ Scenario.SCENARIOS = {
     for s in (
         # parallel tool calls (the playbook and a request to the stub), then complete,
         # once per wire format
-        Scenario("anthropic", "anthropic", "tools", 5, RunExit.FINISHED, 2),
-        Scenario("openai", "openai", "tools", 5, RunExit.FINISHED, 2),
-        Scenario("gemini", "gemini", "tools", 5, RunExit.FINISHED, 2),
+        *(
+            Scenario(
+                provider,
+                provider,
+                "tools",
+                5,
+                RunExit.FINISHED,
+                2,
+                Ending.COMPLETE,
+                AgentEndState.COMPLETED,
+                frozenset({"PentestPlaybook", "HTTPRequest", "complete"}),
+            )
+            for provider in ("anthropic", "openai", "gemini")
+        ),
         # text only, until the turn cap ends the run
-        Scenario("turn-cap", "openai", "turn-cap", 2, RunExit.TURN_CAP, 2),
+        Scenario(
+            "turn-cap",
+            "openai",
+            "turn-cap",
+            2,
+            RunExit.TURN_CAP,
+            2,
+            Ending.TURN_CAP,
+            AgentEndState.BUDGET_EXHAUSTED,
+            frozenset(),
+        ),
     )
 }
 

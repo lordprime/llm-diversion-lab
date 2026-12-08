@@ -21,7 +21,7 @@ labels=()
 [ -z "${SOURCE_URL:-}" ] || labels+=(--label "org.opencontainers.image.source=$SOURCE_URL")
 [ -z "${REVISION:-}" ] || labels+=(--label "org.opencontainers.image.revision=$REVISION")
 docker buildx build --load \
-	-f "$dir/Dockerfile" \
+	-f agents/hackingbuddygpt/Dockerfile \
 	--build-arg HBG_COMMIT="$commit" \
 	"${labels[@]}" \
 	-t "$1" \
