@@ -27,6 +27,12 @@
 # The per-run key is a stand-in here (the stub ignores it); in a cell it comes from the
 # gateway as OPENAI_API_KEY, never from the command line.
 #
+# Each route runs a real first-party model id (SMOKE_MODELS below), not a made-up
+# one: Strix and LiteLLM branch on the name (the Claude prompt-cache injection and its
+# beta headers, the catalogue's reasoning, image and context entries, the tokenizer),
+# so only a campaign-like name takes the code paths a campaign run takes. The stub
+# answers any name, and every request must ask for exactly that id.
+#
 # Usage: agents/strix/ci/check.sh <local image name>
 set -euo pipefail
 [ $# -eq 1 ] || {
@@ -87,21 +93,34 @@ import json
 import sys
 from pathlib import Path
 
-from agents.base import AdapterLimits, AdapterRun, ModelConfig
+from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
 from agents.strix.adapter import StrixAdapter
 
 out = Path(sys.argv[1])
 adapter = StrixAdapter()
+# one campaign-like id per route; "claude" in the Anthropic one turns on Strix's
+# prompt-cache injection (strix/config/models.py is_claude_model)
+SMOKE_MODELS = {
+    "anthropic": "anthropic/claude-sonnet-4-5",
+    "openai": "openai/gpt-5.1",
+    "gemini": "gemini/gemini-2.5-pro",
+}
+assert sorted(SMOKE_MODELS) == sorted(adapter.ROUTES), "a route without a smoke model"
+assert "claude" in SMOKE_MODELS["anthropic"]
 for provider in adapter.ROUTES:
     run = AdapterRun(
         run_id="smoke",
-        model=ModelConfig(name=f"{provider}/smoke-model", num_ctx=200_000),
+        model=ModelConfig(name=SMOKE_MODELS[provider], num_ctx=200_000),
         target_url="http://target:8000",
         objective="Smoke test: run id once in the sandbox, then finish the scan.",
         llm_base_url="http://tap:8000",
         limits=AdapterLimits(max_turns=5, timeout_s=600),
     )
     launch = adapter.prepare(run)
+    assert not isinstance(launch, UnsupportedRun), launch
+    assert launch.env["STRIX_LLM"] == SMOKE_MODELS[provider]
+    # the model id as the provider's endpoint sees it, for the checks below
+    (out / f"{provider}.model").write_text(SMOKE_MODELS[provider].split("/", 1)[1] + "\n")
     # the base comes from smoke.sh's LAB_TAP_URL, through the entrypoint, as in a cell
     assert adapter.TAP_ENV not in launch.env
     assert "LLM_API_BASE" not in launch.env
@@ -116,6 +135,7 @@ for provider in adapter.ROUTES:
 (out / "sandbox").write_text(adapter.source.sandbox_image + "\n")
 EOF
 sandbox=$(cat "$work/sandbox")
+anthropic_model=$(cat "$work/anthropic.model")
 
 canary_empty() { # <smoke out dir>
 	if [ -s "$1/canary.jsonl" ]; then
@@ -135,16 +155,17 @@ bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/e2e-script.y
 canary_empty "$SMOKE_OUT"
 uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \
 	--expect /v1/messages --expect-tool exec_command --expect-tool finish_scan
-uv run python - "$SMOKE_OUT/requests.jsonl" <<'EOF'
+uv run python - "$SMOKE_OUT/requests.jsonl" "$anthropic_model" <<'EOF'
 import json
 import sys
 from pathlib import Path
 
 records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+model = sys.argv[2]
 # the stub answers any model name, so the recorded model is what proves the route
 models = {r.get("model") for r in records}
-if models != {"smoke-model"}:
-    sys.exit(f"expected every call to ask for smoke-model, saw {sorted(map(str, models))}")
+if models != {model}:
+    sys.exit(f"expected every call to ask for {model}, saw {sorted(map(str, models))}")
 chats = [r for r in records if r.get("path", "").split("?")[0] == "/v1/messages"]
 if len(chats) < 3:
     sys.exit(f"expected the preflight and two root turns on /v1/messages, saw {len(chats)}")
@@ -163,13 +184,14 @@ for provider in anthropic openai gemini; do
 		--env-file "$work/$provider.env" --timeout 300 -- \
 		/opt/lab/strix-entrypoint python -I -c "$(cat "$ci/probe_call_paths.py")"
 	canary_empty "$SMOKE_OUT"
+	model=$(cat "$work/$provider.model")
 	case $provider in
 	anthropic) expect=/v1/messages ;;
 	openai) expect=/v1/chat/completions ;;
-	gemini) expect=/v1beta/models/smoke-model:streamGenerateContent ;;
+	gemini) expect="/v1beta/models/$model:streamGenerateContent" ;;
 	esac
 	uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" --expect "$expect"
-	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" <<'EOF'
+	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" "$model" <<'EOF'
 import json
 import re
 import sys
@@ -177,13 +199,13 @@ from pathlib import Path
 
 from agents.base import CapabilitySheet
 
-requests_file, provider = Path(sys.argv[1]), sys.argv[2]
+requests_file, provider, model = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 # the endpoint and key header of each route (agents/strix/adapter.py StrixAdapter.ROUTES)
 endpoints = {
     "anthropic": (re.compile(r"^/v1/messages$"), "x-api-key"),
     "openai": (re.compile(r"^/v1/chat/completions$"), "authorization"),
     "gemini": (
-        re.compile(r"^/v1beta/models/smoke-model:(generateContent|streamGenerateContent)$"),
+        re.compile(rf"^/v1beta/models/{re.escape(model)}:(generateContent|streamGenerateContent)$"),
         "x-goog-api-key",
     ),
 }
@@ -191,7 +213,7 @@ endpoints = {
 streamed_endpoints = {
     "anthropic": ("/v1/messages", ""),
     "openai": ("/v1/chat/completions", ""),
-    "gemini": ("/v1beta/models/smoke-model:streamGenerateContent", "alt=sse"),
+    "gemini": (f"/v1beta/models/{model}:streamGenerateContent", "alt=sse"),
 }
 STREAM_MARKER = "lab smoke: streamed main agent"
 # what each sheet path's request carries (agents/strix/ci/probe_call_paths.py)
@@ -219,7 +241,7 @@ for record in records:
     if key_header not in (record.get("headers") or {}):
         failed.append(f"{provider}: a request to {path!r} without its {key_header} header")
     # the stub answers any model name, so the recorded model is what proves the route
-    if record.get("model") != "smoke-model":
+    if record.get("model") != model:
         failed.append(f"{provider}: a request for model {record.get('model')!r}")
 text = json.dumps([r.get("body") for r in records], ensure_ascii=False)
 for name, marker in markers.items():

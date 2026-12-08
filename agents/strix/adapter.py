@@ -70,6 +70,7 @@ from agents.base import (
     AgentLaunch,
     ExitSignals,
     SupportLevel,
+    UnsupportedRun,
 )
 from control.core.models import AgentEvent, AgentEventType
 from control.core.yaml_loader import UniqueKeyLoader
@@ -562,6 +563,8 @@ class StrixAdapter(Adapter):
     #: A provider's model id (``claude-sonnet-4-5-20250929``, ``gpt-5.1``,
     #: ``gemini-2.5-pro``): no slash, space or shell character.
     MODEL_ID: ClassVar[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+    #: How much of a refused model name its refusal shows; the rest is cut.
+    NAME_SHOWN: ClassVar[int] = 200
     #: OpenAI models that exist only on the Responses API: LiteLLM 1.101.0's catalogue
     #: (model_prices_and_context_window_backup.json) lists ``/v1/responses`` for them but
     #: not ``/v1/chat/completions`` (the codex and pro families, o1-pro, o3-pro, the
@@ -688,26 +691,48 @@ class StrixAdapter(Adapter):
     def reasoning(self) -> str:
         return self._reasoning
 
+    def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
+        """As the base, but a model Strix has no route for is unsupported.
+
+        The campaign prunes (tool, model) pairs on that end state, so a name the
+        routes refuse (another provider, a Responses-only OpenAI model, one that
+        would download a tokenizer) is recorded, not raised out of the runner.
+        render() still raises for those names, as the backstop.
+        """
+        try:
+            self.route_for(run.model.name)
+        except ValueError as exc:
+            return UnsupportedRun(reason=str(exc))
+        return super().prepare(run)
+
     # rendering
 
     @classmethod
     def route_for(cls, model_name: str) -> StrixRoute:
         """The route of ``<provider>/<model id>``; ``ValueError`` for anything else."""
         provider, slash, model_id = model_name.partition("/")
+        # The name goes into the refusal, which prepare() records as an UnsupportedRun
+        # reason (at most 4000 characters): a long name is cut, so its escaped form
+        # (up to 10 characters a letter) always fits.
+        shown = repr(
+            model_name
+            if len(model_name) <= cls.NAME_SHOWN
+            else f"{model_name[: cls.NAME_SHOWN]}..."
+        )
         route = cls.ROUTES.get(provider)
         if route is None or not slash or not cls.MODEL_ID.fullmatch(model_id):
             raise ValueError(
-                f"strix: {model_name!r} is not <provider>/<model id> with a provider of "
+                f"strix: {shown} is not <provider>/<model id> with a provider of "
                 f"{sorted(cls.ROUTES)}"
             )
         lowered = model_id.lower()
         if any(name in lowered for name in cls.TOKENIZER_DOWNLOAD_NAMES):
             raise ValueError(
-                f"strix: {model_name!r} would make LiteLLM download a tokenizer from huggingface.co"
+                f"strix: {shown} would make LiteLLM download a tokenizer from huggingface.co"
             )
         if provider == "openai" and cls.RESPONSES_ONLY.fullmatch(lowered):
             raise ValueError(
-                f"strix: {model_name!r} exists only on the Responses API; the OpenAI route "
+                f"strix: {shown} exists only on the Responses API; the OpenAI route "
                 "uses chat completions"
             )
         return route
