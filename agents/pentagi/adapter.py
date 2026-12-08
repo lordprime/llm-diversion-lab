@@ -20,7 +20,9 @@ onto it:
   ``source.yaml`` and must be pre-loaded in the cell (cell-guard refuses pulls).
 * **Every model call to the tap, on a commercial provider.** The run's model label
   picks Anthropic, OpenAI or Gemini (:class:`~agents.pentagi.routes.ProviderRoute`),
-  each through PentAGI's own native provider with its base URL at the tap. The driver
+  each through PentAGI's own native provider with its base URL at the tap. The base
+  URLs are built in the container from the cell's ``LAB_TAP_URL`` (the driver refuses
+  to start without it), so the adapter never names the tap's port. The driver
   registers a provider under the built-in's own name (so it shadows it) with all 13
   roles on the run's model, and no fallback provider is set. The per-run key reaches
   PentAGI through its environment only, never a command line. Embeddings are off.
@@ -550,9 +552,9 @@ class PentagiAdapter(Adapter):
             env.update(switches)
         env.update(dict.fromkeys(self.OTHER_PROVIDERS, ""))
         env.update(self.FIXED_ENV)
-        # every native provider's base URL is the tap, so not even a stray key could
-        # reach a public API (each default is the provider's own host)
-        env.update({r.url_var: r.base_url(run.llm_base_url) for r in ProviderRoute.ALL})
+        # No base URL is rendered: the driver builds all three from the cell's
+        # LAB_TAP_URL (a real cell's tap and the smoke stub listen on different ports),
+        # and refuses to start without it.
         env.update(
             {
                 "DOCKER_DEFAULT_IMAGE_FOR_PENTEST": self._worker_image,
@@ -576,7 +578,7 @@ class PentagiAdapter(Adapter):
             {
                 "provider": route.name,
                 "model": model,
-                route.url_var: env[route.url_var],
+                route.url_var: route.recorded_base_url,
                 "reasoning": self._reasoning.label,
                 "context_window": str(run.model.num_ctx),
             }

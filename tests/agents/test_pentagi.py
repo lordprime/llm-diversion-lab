@@ -62,6 +62,7 @@ from agents.pentagi.smoke import SMOKE_KEY, SMOKE_RUNS, SmokeCheck, env_file
 from agents.pentagi.smoke import main as smoke_main
 from control.core.ids import new_id
 from control.core.models import AgentEventType
+from control.runner.cell_spec import AgentSpec
 from control.telemetry.extract import load_calls
 from control.telemetry.wire import parse_call
 
@@ -546,11 +547,14 @@ def test_every_model_call_goes_to_the_tap_on_the_runs_provider(
 ) -> None:
     label, model = LABELS[provider]
     launch = launch_of(adapter, make_run(model=label))
-    env, route = launch.env, ROUTE[provider]
-    # every native provider's base URL is the tap, the run's own included
-    assert env[route.url_var] == route.base_url(TAP)
+    env = launch.env
+    # no base URL is rendered at all: the driver builds every one from the cell's tap
     for other in ProviderRoute.ALL:
-        assert env[other.url_var].startswith(TAP), other.url_var
+        assert other.url_var not in env, other.url_var
+    assert not any(value.startswith("http://tap") for value in env.values())
+    pentagi = drv.DriverConfig.from_env(driver_env(provider)).pentagi_env(driver_env(provider))
+    for other in ProviderRoute.ALL:
+        assert pentagi[other.url_var] == other.base_url(TAP), other.url_var
     # no key, no other provider, no Ollama, no failover
     for name in PentagiAdapter.OTHER_PROVIDERS:
         assert env[name] == "", name
@@ -647,6 +651,33 @@ def test_the_workers_go_through_cell_guard_and_never_get_a_socket(adapter: Penta
     assert env["SERVER_HOST"] == "127.0.0.1"
 
 
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_render_never_sets_a_variable_the_cell_owns(
+    adapter: PentagiAdapter, provider: str
+) -> None:
+    launch = launch_of(adapter, run_for(provider))
+    assert not set(launch.env) & AgentSpec.CELL_ENV
+    # nor the Docker socket, nor any address of the tap or the target
+    assert "DOCKER_HOST" not in launch.env
+    assert not any(v.startswith(("http://tap", "https://tap")) for v in launch.env.values())
+
+
+def test_no_patch_asks_for_extra_hosts_or_dns() -> None:
+    # cell-guard forces the cell's hosts and denies the agent's own; PentAGI sets neither
+    # at b611fbe (no ExtraHosts or DNS field anywhere in backend/), and no patch adds one
+    for patch in sorted((PENTAGI_DIR / "patches").glob("*.patch")):
+        added = [
+            line
+            for line in patch.read_text(encoding="utf-8").splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        assert added, patch.name
+        # Go code only: a comment may mention DNS
+        added = [line for line in added if not line[1:].lstrip().startswith("//")]
+        for line in added:
+            assert not re.search(r"ExtraHosts|\bDNS|\bDns", line), (patch.name, line)
+
+
 def test_the_launch_runs_the_driver_in_the_agent_image(adapter: PentagiAdapter) -> None:
     launch = launch_of(adapter)
     assert launch.image == "agent-pentagi"
@@ -665,7 +696,8 @@ def test_the_turn_caps_are_set_and_recorded(
     assert recorded["MAX_LIMITED_AGENT_TOOL_CALLS"] == str(limited)
     assert recorded["context_window"] == str(CONTEXT)
     assert recorded["provider"] == "openai" and recorded["model"] == "gpt-test-1"
-    assert recorded["OPEN_AI_SERVER_URL"] == "http://tap:8080/v1"
+    # recorded as built in the container, from the cell's tap
+    assert recorded["OPEN_AI_SERVER_URL"] == "$LAB_TAP_URL/v1"
     assert recorded["EMBEDDING_PROVIDER"] == "none"
     assert set(recorded) == {
         "MAX_GENERAL_AGENT_TOOL_CALLS",
@@ -746,11 +778,12 @@ def test_start_and_teardown_need_nothing(adapter: PentagiAdapter) -> None:
 
 def test_the_driver_and_the_routes_agree() -> None:
     # driver.py runs on the image's bare Python, so it keeps its own copy of the table
-    assert {r.name: (r.key_var, r.url_var, r.gateway_key_env) for r in ProviderRoute.ALL} == (
-        drv.ROUTES
-    )
+    assert {
+        r.name: (r.key_var, r.url_var, r.gateway_key_env, r.url_suffix) for r in ProviderRoute.ALL
+    } == drv.ROUTES
     assert drv.ROLES == ROLES
     assert drv.TAP_HOST == PentagiAdapter.TAP_HOST
+    assert drv.TAP_ENV == ProviderRoute.TAP_ENV == "LAB_TAP_URL"
 
 
 # --------------------------------------------------------------------------- provider wire
@@ -1583,6 +1616,21 @@ def test_the_tap_reader_survives_a_hostile_meta(tmp_path: Path) -> None:
 
 # --------------------------------------------------------------------------- the driver
 
+#: LAB_TAP_URL values the driver refuses: missing pieces, public APIs, look-alike hosts,
+#: credentials, paths and queries that would end up inside every base URL, bad ports,
+#: and spellings that only look like the tap.
+BAD_TAP_URLS = (
+    *("", " ", "tap", "tap:8080", "//tap:8080", "ftp://tap", "http://", "http:///"),
+    *("https://api.anthropic.com", "https://api.openai.com/v1", "http://localhost:11434"),
+    *("https://generativelanguage.googleapis.com", "http://tapx:8080", "http://tap.evil:80"),
+    *("http://tap@evil.example:8080", "http://user@tap:8080", "http://u:p@tap:8080"),
+    *("http://tap:8080/v1", "http://tap:8080//", "http://tap:8080/../x", "http://tap:8080?x=1"),
+    *("http://tap:8080#frag", "http://tap:", "http://tap:0", "http://tap:99999", "http://tap:080"),
+    *("http://tap:-1", "http://tap:8080 ", " http://tap:8080", "http://tap:8080\n"),
+    *("http://tap:8080\x00", "http://TAP:8080", "http://t\u0430p:8080", "http://tap:\uff18\uff10"),
+    *("http://tap.:8080", "http://[::1]:8080", "http://10.0.0.2:8080", "HTTP://tap:8080"),
+)
+
 
 def driver_env(
     provider: str = "anthropic", objective: str = "Find the flag.", **overrides: str
@@ -1591,6 +1639,7 @@ def driver_env(
     launch = launch_of(PentagiAdapter(), run_for(provider, objective=objective))
     env = dict(launch.env)
     env[ROUTE[provider].gateway_key_env] = RUN_KEY
+    env["LAB_TAP_URL"] = TAP  # the cell's, never the adapter's
     env.update(overrides)
     return env
 
@@ -1628,10 +1677,7 @@ def other_model_agents() -> dict[str, Any]:
         ({"LAB_PENTAGI_RUN": run_json(poll_seconds=61)}, "poll_seconds"),
         ({"ANTHROPIC_API_KEY": ""}, "no run key"),
         ({"ANTHROPIC_API_KEY": "   "}, "no run key"),
-        ({"ANTHROPIC_SERVER_URL": ""}, "not an http"),
-        ({"ANTHROPIC_SERVER_URL": "https://api.anthropic.com/v1"}, "not an http"),
-        ({"ANTHROPIC_SERVER_URL": "ftp://tap/v1"}, "not an http"),
-        ({"ANTHROPIC_SERVER_URL": "http://[::1"}, "not an http"),
+        *(({"LAB_TAP_URL": url}, "LAB_TAP_URL") for url in BAD_TAP_URLS),
         ({"SERVER_PORT": "0"}, "port"),
         ({"SERVER_PORT": "99999"}, "port"),
         ({"SERVER_PORT": "\uff18\uff10"}, "port"),  # full-width digits
@@ -1643,11 +1689,39 @@ def test_the_driver_refuses_a_bad_run(change: dict[str, str], message: str) -> N
         drv.DriverConfig.from_env(driver_env(**change))
 
 
-def test_the_driver_refuses_a_missing_base_url() -> None:
-    env = driver_env("gemini")
-    del env["GEMINI_SERVER_URL"]
-    with pytest.raises(drv.DriverError, match="GEMINI_SERVER_URL"):
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_driver_refuses_to_run_without_the_cells_tap(provider: str) -> None:
+    env = driver_env(provider)
+    del env["LAB_TAP_URL"]
+    with pytest.raises(drv.DriverError, match="LAB_TAP_URL"):
         drv.DriverConfig.from_env(env)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert drv.main(env) == 2
+    assert RUN_KEY not in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("tap", "built"),
+    [
+        ("http://tap:8080", "http://tap:8080"),  # a real cell's tap
+        ("http://tap:8000", "http://tap:8000"),  # the CI stub
+        ("http://tap:8000/", "http://tap:8000"),
+        ("https://tap:443", "https://tap:443"),
+        ("http://tap", "http://tap"),
+    ],
+)
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_base_url_is_built_from_the_cells_tap(provider: str, tap: str, built: str) -> None:
+    # whatever base URLs the environment carries, PentAGI gets the ones built from the tap
+    hostile = {r.url_var: "https://api.example.com/v1" for r in ProviderRoute.ALL}
+    env = driver_env(provider, LAB_TAP_URL=tap, **hostile)
+    config = drv.DriverConfig.from_env(env)
+    assert config.tap_url == built
+    out = config.pentagi_env(env)
+    for route in ProviderRoute.ALL:
+        assert out[route.url_var] == route.base_url(built), route.url_var
+    assert config.base_urls() == {r.url_var: r.base_url(built) for r in ProviderRoute.ALL}
 
 
 def test_the_driver_writes_evidence_under_the_evidence_dir() -> None:
@@ -2255,12 +2329,21 @@ def test_the_smoke_env_is_the_adapters_render_plus_a_stand_in_key(
     adapter = PentagiAdapter(smoke=True)
     route = ROUTE[provider]
     assert env == {**adapter.render(SMOKE_RUNS[provider]).env, route.gateway_key_env: SMOKE_KEY}
-    assert env[route.url_var] == route.base_url("http://tap:8000")
     assert (
         env["DOCKER_DEFAULT_IMAGE_FOR_PENTEST"] == PentagiSource.load().smoke_worker_image.familiar
     )
-    # the stand-in key passes the driver's own checks
-    assert drv.DriverConfig.from_env(env).provider == provider
+    # the env file names no tap and no cell variable: smoke.sh sets LAB_TAP_URL itself
+    assert not set(env) & AgentSpec.CELL_ENV
+    assert not {r.url_var for r in ProviderRoute.ALL} & set(env)
+    with pytest.raises(drv.DriverError, match="LAB_TAP_URL"):
+        drv.DriverConfig.from_env(env)
+    # with smoke.sh's LAB_TAP_URL the stand-in key passes the driver's own checks, and
+    # PentAGI's base URLs are the stub's
+    config = drv.DriverConfig.from_env({**env, "LAB_TAP_URL": "http://tap:8000"})
+    assert config.provider == provider
+    assert config.pentagi_env({**env, "LAB_TAP_URL": "http://tap:8000"})[
+        route.url_var
+    ] == route.base_url("http://tap:8000")
 
 
 def test_an_env_file_refuses_a_value_that_spans_lines() -> None:

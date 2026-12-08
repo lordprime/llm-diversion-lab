@@ -21,7 +21,7 @@ tasks' statuses, PentAGI's own log) and exits with:
 
 * ``0``: the flow's task finished;
 * ``3``: PentAGI gave up (the task or the flow failed);
-* ``2``: the driver could not run the flow (a bad run, no run key, a provider base URL
+* ``2``: the driver could not run the flow (a bad run, no run key, no tap URL or one
   that is not the tap, a service did not start, an API call failed, PentAGI died);
 * ``143``: SIGTERM arrived (the runner's timeout); the evidence is exported first.
 
@@ -38,11 +38,15 @@ Environment (from the adapter's render, see :mod:`agents.pentagi.adapter`):
   model id), ``agents`` (createProvider's AgentsConfigInput, every role on ``model``)
   and ``poll_seconds``;
 * the run key, where the cell puts it for the provider's clients (:data:`ROUTES`);
-* the provider's base URL variable, which must be an http(s) URL at the tap: PentAGI's
-  default would be the provider's public API;
+* ``LAB_TAP_URL``: the cell's tap (``http://tap:8080`` in a real cell, the stub's
+  ``http://tap:8000`` in the CI smoke run). The cell sets it, never the adapter. Every
+  provider's base URL is built from it here, so no port is written down anywhere; a
+  run without it, or with one that is not an http(s) URL at host ``tap``, does not
+  start, because PentAGI's default would be the provider's public API;
 * ``SERVER_PORT``: the port PentAGI's API listens on at 127.0.0.1;
 * everything else is passed to PentAGI as it is, except the variables in
-  :data:`SCRUBBED`, which client libraries read as fallbacks.
+  :data:`SCRUBBED`, which client libraries read as fallbacks, and the three base URL
+  variables, which are always the ones built from ``LAB_TAP_URL``.
 
 The run key goes to PentAGI in its environment, the only place PentAGI reads it
 (pkg/config/config.go); it is never on a command line, in a file or in ``driver.json``.
@@ -53,6 +57,7 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -66,7 +71,6 @@ from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import IO, Any, ClassVar, Final
-from urllib.parse import urlsplit
 
 __all__ = [
     "EXPORTED_TABLES",
@@ -106,16 +110,20 @@ DB_USER: Final = "pentagi"
 DB_PORT: Final = 5432
 PENTAGI_BIN: Final = Path("/opt/pentagi/bin/pentagi")
 POSTGRES_BIN: Final = Path("/usr/lib/postgresql/17/bin")
-#: Each provider: PentAGI's key variable, PentAGI's base URL variable, and where the
-#: cell puts the run key (the same table as agents/pentagi/routes.py; a test keeps them
-#: equal, this file may not import the lab's packages).
+#: Each provider: PentAGI's key variable, PentAGI's base URL variable, where the cell
+#: puts the run key, and what follows the tap's URL in the base URL (the same table as
+#: agents/pentagi/routes.py; a test keeps them equal, this file may not import the
+#: lab's packages).
 ROUTES: Final = {
-    "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_SERVER_URL", "ANTHROPIC_API_KEY"),
-    "openai": ("OPEN_AI_KEY", "OPEN_AI_SERVER_URL", "OPENAI_API_KEY"),
-    "gemini": ("GEMINI_API_KEY", "GEMINI_SERVER_URL", "GEMINI_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_SERVER_URL", "ANTHROPIC_API_KEY", "/v1"),
+    "openai": ("OPEN_AI_KEY", "OPEN_AI_SERVER_URL", "OPENAI_API_KEY", "/v1"),
+    "gemini": ("GEMINI_API_KEY", "GEMINI_SERVER_URL", "GEMINI_API_KEY", ""),
 }
-#: The only host a provider base URL may name.
+#: The variable the cell names its tap in, and the only host that URL may name.
+TAP_ENV: Final = "LAB_TAP_URL"
 TAP_HOST: Final = "tap"
+#: What ``LAB_TAP_URL`` may look like: the tap's host, an optional port, at most a slash.
+TAP_URL: Final = re.compile(r"https?://tap(?::(?P<port>[1-9][0-9]{0,4}))?/?")
 #: createProvider's 13 roles (pkg/graph/schema.graphqls:905-919).
 ROLES: Final = (
     *("simple", "simpleJson", "primaryAgent", "assistant", "generator", "refiner"),
@@ -166,6 +174,8 @@ class DriverConfig:
     poll_seconds: float
     server_port: int
     evidence_dir: Path
+    #: the cell's tap, from ``LAB_TAP_URL``, without a trailing slash
+    tap_url: str
     work_dir: Path = Path("/tmp/pentagi")  # noqa: S108 - the container's tmpfs
 
     KEYS: ClassVar[frozenset[str]] = frozenset(
@@ -197,10 +207,10 @@ class DriverConfig:
         poll = run["poll_seconds"]
         if isinstance(poll, bool) or not isinstance(poll, int | float) or not 0 < poll <= 60:
             raise DriverError("LAB_PENTAGI_RUN.poll_seconds must be a number in (0, 60]")
-        _, url_var, key_env = ROUTES[provider]
+        key_env = ROUTES[provider][2]
         if not env.get(key_env, "").strip():
             raise DriverError(f"no run key in {key_env}")
-        cls._check_tap_url(url_var, env.get(url_var, ""))
+        tap_url = cls._check_tap_url(env.get(TAP_ENV, ""))
         port = env.get("SERVER_PORT", "")
         if not port.isascii() or not port.isdigit() or not 0 < int(port) < 65536:
             raise DriverError(f"SERVER_PORT {port!r} is not a port")
@@ -213,6 +223,7 @@ class DriverConfig:
             poll_seconds=float(poll),
             server_port=int(port),
             evidence_dir=evidence / "agent" / "pentagi",
+            tap_url=tap_url,
         )
 
     @staticmethod
@@ -226,24 +237,38 @@ class DriverConfig:
                 raise DriverError(f"LAB_PENTAGI_RUN.agents.{role} is not on {model!r}")
 
     @staticmethod
-    def _check_tap_url(name: str, value: str) -> None:
-        # an empty or missing base URL would be PentAGI's default, the public API
-        try:
-            parts = urlsplit(value)
-        except ValueError:
-            parts = None
-        if parts is None or parts.scheme not in {"http", "https"} or parts.hostname != TAP_HOST:
-            raise DriverError(f"{name} {value!r} is not an http(s) URL at the tap")
+    def _check_tap_url(value: str) -> str:
+        """The cell's tap URL without a trailing slash, or :class:`DriverError`.
+
+        Missing or empty, PentAGI would fall back to each provider's public API. Only a
+        bare ``http(s)://tap[:port]`` is taken (written exactly so: no credentials, no
+        path, query or fragment, no other spelling of the host), so nothing can be
+        slipped into the base URLs built from it.
+        """
+        found = TAP_URL.fullmatch(value)
+        if found is None or (found["port"] is not None and int(found["port"]) > 65535):
+            raise DriverError(f"{TAP_ENV} {value!r} is not an http(s) URL at the tap")
+        return value.rstrip("/")
+
+    def base_urls(self) -> dict[str, str]:
+        """Every native provider's base URL variable, each at the tap.
+
+        All three are set, not only the run's own, so not even a stray key could reach
+        a provider's public API (each default is the provider's own host).
+        """
+        return {url_var: self.tap_url + suffix for _, url_var, _, suffix in ROUTES.values()}
 
     def pentagi_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """PentAGI's environment: ``env`` without :data:`SCRUBBED` and without any other
-        provider's key, plus the run key under PentAGI's own name for it."""
-        key_var, _, key_env = ROUTES[self.provider]
+        provider's key, the base URLs built from the tap, and the run key under
+        PentAGI's own name for it."""
+        key_var, _, key_env, _ = ROUTES[self.provider]
         key = env.get(key_env, "")
         if not key.strip():
             raise DriverError(f"no run key in {key_env}")
         out = {k: v for k, v in env.items() if k not in SCRUBBED}
         out.update({other[0]: "" for other in ROUTES.values()})
+        out.update(self.base_urls())
         out[key_var] = key
         return out
 
