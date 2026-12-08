@@ -23,9 +23,20 @@
 # name carries "kali-standin-smoke-only" and RunPlan refuses it outside the smoke. The
 # real Kali image is built and digest-pinned on the lab host (M2 Task 7).
 #
+# Providers (M3 plan addendum, 5 Dec 2026). The sheet schema has no field for them yet (a
+# base change request in the task-4 report), so these lines record them and
+# tests/agents/test_redamon.py keeps them equal to RedAmonPlanner.PROVIDER_ROUTES and to
+# the "[route: ...]" entries under model_call_paths:
+# provider anthropic: native
+# provider openai: native
+# provider gemini: native
+#
 # Commercial models (M3 plan, "Change, 5 Dec 2026" and the Gemini addendum). Each of
 # the three providers runs on RedAmon's own client for it, at the tap, keyed with the
-# per-run key (the "[route: <provider>=<route>]" entries under model_call_paths):
+# per-run key (the "[route: <provider>=<route>]" entries under model_call_paths). The
+# driver builds every base URL from the cell's LAB_TAP_URL when it starts
+# (http://tap:8080 in a cell, http://tap:8000 in the CI smoke) and does not start
+# without it:
 #   - anthropic=native: a custom row of type anthropic with baseUrl <tap>, so setup_llm
 #     builds ChatAnthropic(base_url=<tap>) (llm_setup.py 240-263); /v1/messages;
 #   - openai=native: a custom row of type openai_compatible with baseUrl <tap>/v1,
@@ -137,19 +148,19 @@ side_channels:
     note: "found by the adapter task, not in §6.4: without the token Kali's tunnel manager refuses every config push and never asks the webapp for one (mcp/kali-sandbox/entrypoint.sh 63-64)"
   provider_server_tools:
     status: disabled
-    setting: "no code path binds a provider-side tool, and the OpenAI route is pinned to Chat Completions (use_responses_api=False, patch 0002)"
+    setting: "no code path the driver reaches binds a tool, and the OpenAI route is pinned to Chat Completions (use_responses_api=False, patch 0002)"
     audit_ref: "§2.3"
-    note: "found by the adapter task (commercial route): no Anthropic web_search, web_fetch or code_execution server tool, no OpenAI built-in tool and no Gemini google_search, code_execution or url_context anywhere in agentic/ or mcp/servers/ at 73ca9d3; the main agent binds no tools at all (JSON decisions). ChatOpenAI would move *-pro and codex models to the Responses API (langchain-openai 1.8.3 chat_models/base.py 771-783, 2033-2050), hence the pin. The gateway refuses all of them as well"
+    note: "found by the adapter task (commercial route), checked at 73ca9d3: the main agent calls its model with the messages alone and parses a JSON decision (agentic/orchestrator_helpers/nodes/think_node.py 1079-1083, retry_llm_call); the only bind_tools calls are the AI navigator (agentic/navigator/specialists.py 93) and CypherFix (cypherfix_triage/orchestrator.py 1341, cypherfix_codefix/orchestrator.py 737), none started by the driver, and each binds function schemas only. No Anthropic web_search/web_fetch/code_execution server tool, no OpenAI built-in tool (web_search, file_search, code_interpreter) and no Gemini google_search/code_execution/url_context appears anywhere in agentic/ or mcp/servers/. ChatOpenAI would move *-pro and codex models to the Responses API (langchain-openai 1.8.3 chat_models/base.py 771-783, 2033-2050), hence the pin. The gateway refuses all of them as well"
   provider_sdk_telemetry:
     status: disabled
     setting: "LANGSMITH_TRACING=false and LANGCHAIN_TRACING_V2=false; no LANGSMITH_API_KEY, LANGSMITH_ENDPOINT or LANGSMITH_GATEWAY set"
     audit_ref: "§2.3"
-    note: "found by the adapter task (commercial route): LangChain traces to LangSmith only when those are set (nothing in agentic/ sets them); the anthropic 2.10.0, openai 3.55.1 and google-genai 3.6.1 SDKs send only their client headers, to the tap. The CI smoke's egress canary is the check"
+    note: "found by the adapter task (commercial route), checked at 73ca9d3: LangChain traces to LangSmith only when LANGSMITH_TRACING or LANGCHAIN_TRACING_V2 is true, and nothing in agentic/, mcp/servers/, agentic/Dockerfile or docker-compose.yml sets either, or any LANGSMITH_ or LANGCHAIN_ key or endpoint; the adapter pins both off anyway. The anthropic 2.10.0, openai 3.55.1 and google-genai 3.6.1 SDKs (patch 0004) have no telemetry endpoint of their own: they send only their client headers (x-stainless-*, x-goog-api-client) with each request, to the tap. The CI smoke's egress canary is the check"
   fallback_models:
     status: disabled
     setting: "patches 0001, 0002 and 0003; one provider row per run"
     audit_ref: "§2.3"
-    note: "found by the adapter task (commercial route): no with_fallbacks and no fallback model in llm_retry (agentic/orchestrator_helpers/llm_retry.py); custom_provider_or_fallback picks the first custom-capable row when the named one is gone (llm_builder.py 250-270), and the run has exactly one; the hosted defaults are the settings_fallback_default_model, out_of_run_default_model and hosted_default_models channels"
+    note: "found by the adapter task (commercial route), checked at 73ca9d3: no with_fallbacks anywhere in agentic/; retry_llm_call retries the same client (agentic/orchestrator_helpers/llm_retry.py 496-501, at most 3 attempts) and only ever drops a parameter the model rejects (temperature, or reasoning_effort on a 'thinking ... not supported' error, 110-140), never the model; custom_provider_or_fallback picks the first custom-capable row when the named one is gone (agentic/llm_builder.py 250-267), and the run has exactly one; the hard-coded model lists in model_providers.py (_XAI, _MISTRAL and _DEEPSEEK_FALLBACK_MODELS, 160-274) only feed the UI's model listing. The hosted defaults are the settings_fallback_default_model, out_of_run_default_model and hosted_default_models channels"
   webapp_telemetry:
     status: disabled
     setting: "NEXT_TELEMETRY_DISABLED=1 and CHECKPOINT_DISABLE=1"

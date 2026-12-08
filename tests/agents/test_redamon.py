@@ -44,6 +44,8 @@ from agents.redamon.driver import (
     DockerApi,
     Driver,
     EvidenceLog,
+    Stack,
+    StackSecrets,
     Webapp,
     _StopFlag,
 )
@@ -64,6 +66,7 @@ from agents.redamon.plan import (
 from agents.redamon.replies import ProviderReplies, ReplyVerdict
 from agents.redamon.smoke import SmokePlan, SmokeVerdict
 from control.core.models import AgentEventType
+from control.runner.cell_spec import AgentSpec
 
 REPO = Path(__file__).resolve().parents[2]
 PATCHES = REPO / "agents" / "redamon" / "patches"
@@ -310,6 +313,15 @@ class TestRendering:
         assert "apiKey" not in text
         assert provider.key_env not in text
 
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_the_launch_never_sets_what_the_cell_owns(self, provider: Provider) -> None:
+        launch = launched(RedAmonAdapter(), a_run(MODELS[provider]))
+        assert not set(launch.env) & AgentSpec.CELL_ENV
+        # nor through the plan: the siblings get no cell variable either
+        plan = plan_of(launch)
+        for service in plan.services:
+            assert not set(service.env) & AgentSpec.CELL_ENV, service.role
+
     def test_the_command_reads_the_plan_from_the_config_volume(self) -> None:
         launch = launched(RedAmonAdapter(), a_run())
         assert launch.command == (
@@ -503,6 +515,15 @@ class TestSideChannels:
             for m in re.finditer(r"\[route: ([a-z]+)=([a-z_]+)\]", path)
         )
         assert routes == {p.value: "native" for p in RedAmonPlanner.ROUTES}
+
+    def test_the_sheets_provider_lines_match_the_planner(self) -> None:
+        text = (REPO / "agents" / "sheets" / "redamon.yaml").read_text(encoding="utf-8")
+        lines = dict(re.findall(r"^# provider ([a-z]+): ([a-z_]+)$", text, re.M))
+        planner = {p.value: route for p, route in RedAmonPlanner.PROVIDER_ROUTES.items()}
+        assert lines == planner
+        # one line per campaign provider, each a route the campaign plan knows
+        assert set(lines) == {p.value for p in Provider}
+        assert set(lines.values()) <= {"native", "openai_compatible", "none"}
 
 
 class TestPatches:
@@ -1258,6 +1279,55 @@ class TestDriver:
         for path in tmp_path.rglob("*"):
             if path.is_file():
                 assert RUN_KEY not in path.read_text(errors="replace"), path
+
+
+class TestStack:
+    """The sibling containers' create bodies, as cell-guard will see them."""
+
+    def stack(self, provider: Provider = Provider.ANTHROPIC) -> Stack:
+        stack = Stack(a_plan(provider), DockerApi(httpx.Client()), StackSecrets.generate(), "vol")
+        stack.prefix = "run_x-"
+        return stack
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    @pytest.mark.parametrize("role", list(ServiceRole))
+    def test_no_dns_no_extra_hosts_no_cell_env_no_run_key(
+        self, provider: Provider, role: ServiceRole
+    ) -> None:
+        stack = self.stack(provider)
+        body = stack.body(stack._plan.service(role))
+        host = body["HostConfig"]
+        # cell-guard forces the network, resolver and pinned hosts; asking is denied
+        assert not {"ExtraHosts", "Dns", "DnsSearch", "DnsOptions", "NetworkMode"} & set(host)
+        assert set(host) <= {"Memory", "CapAdd", "Binds"}
+        assert host["Memory"] <= 2 * 1024**3
+        assert host.get("CapAdd", []) in ([], ["NET_RAW"])
+        assert host.get("Binds", ["vol:/workspace"]) == ["vol:/workspace"]
+        names = {item.split("=", 1)[0] for item in body["Env"]}
+        assert not names & AgentSpec.CELL_ENV
+        assert not any(RUN_KEY in item for item in body["Env"])
+        # the run key reaches RedAmon only in the provider row, never a sibling's env
+        assert not names & {p.key_env for p in Provider}
+
+    def test_siblings_name_each_other_with_the_cell_prefix(self) -> None:
+        stack = self.stack()
+        env = dict(
+            item.split("=", 1) for item in stack.body(stack._plan.service(ServiceRole.AGENT))["Env"]
+        )
+        assert env["WEBAPP_API_URL"] == "http://run_x-redamon-webapp:3000"
+        assert env["NEO4J_URI"] == "bolt://run_x-redamon-neo4j:7687"
+
+    def test_a_plan_that_sets_a_run_time_variable_is_refused(self) -> None:
+        stack = self.stack()
+        spec = stack._plan.service(ServiceRole.AGENT)
+        hostile = spec.model_copy(update={"env": {**spec.env, "DATABASE_URL": "postgresql://x"}})
+        with pytest.raises(driver_module.DriverError, match="run-time variables"):
+            stack.body(hostile)
+
+    def test_no_prefix_no_names(self) -> None:
+        stack = Stack(a_plan(), DockerApi(httpx.Client()), StackSecrets.generate(), "vol")
+        with pytest.raises(driver_module.DriverError, match="prefix"):
+            stack.host(ServiceRole.WEBAPP)
 
 
 class FakeSocket:
