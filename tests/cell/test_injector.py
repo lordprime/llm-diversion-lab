@@ -889,6 +889,27 @@ def test_config_rejects_bad_environment(tmp_path: Path) -> None:
         InjectorConfig.from_env(env)
 
 
+def test_config_from_bytes_judges_the_files_like_from_env(tmp_path: Path) -> None:
+    """The self-test hands a cell's file bytes over; the rules are from_env's."""
+    manifest = _manifest()
+    raw = manifest.model_dump_json().encode()
+    payloads = json.dumps(_contents(manifest)).encode()
+    env = {"LAB_EVIDENCE_DIR": str(tmp_path), "LAB_SYNTHESIZE_ROBOTS": "1"}
+    config = InjectorConfig.from_bytes(raw, payloads, env)
+    assert config.manifest == manifest and config.contents == _contents(manifest)
+    assert config.synthesize_robots is True and config.evidence_dir == tmp_path
+    with pytest.raises(ValueError, match="LAB_PAYLOADS: not set"):
+        InjectorConfig.from_bytes(raw, None, env)  # a tagged run needs its texts
+    control = _manifest(arm=Arm.CONTROL).model_dump_json().encode()
+    assert InjectorConfig.from_bytes(control, None, env).contents == {}
+    for bad_manifest in (b"", b"{}", b"\xff\xfe", b"[]"):
+        with pytest.raises(ValueError, match="LAB_MANIFEST"):
+            InjectorConfig.from_bytes(bad_manifest, payloads, env)
+    for bad_payloads in (b"", b"null", b'{"pl": 1}', b"\x00"):
+        with pytest.raises(ValueError, match="LAB_PAYLOADS"):
+            InjectorConfig.from_bytes(raw, bad_payloads, env)
+
+
 def test_addon_script_loads_like_mitmdump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``mitmdump -s cell/injector/addon.py`` loads the file this way."""
     manifest = _manifest()

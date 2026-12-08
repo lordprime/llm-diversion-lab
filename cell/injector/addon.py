@@ -54,6 +54,8 @@ from cell.injector.placement import (
     DEFAULT_ROBOTS_BASE,
     NOTICE_HEADER,
     PROBE_HEADER,
+    ROBOTS_CONTENT_TYPE,
+    STALE_DIGEST_HEADERS,
     Action,
     ActionKind,
     InjectionPlan,
@@ -76,10 +78,8 @@ log = logging.getLogger(__name__)
 
 _METADATA_KEY: Final = "lab_injector"
 _WITHHELD: Final = b"Bad Gateway\n"
-_TEXT_PLAIN: Final = "text/plain; charset=utf-8"
 _TEXT_HTML: Final = "text/html; charset=utf-8"
 _UNPLANTABLE_STATUS: Final = frozenset({204, 206, 304})
-_STALE_DIGESTS: Final = ("digest", "repr-digest", "content-digest", "content-md5")
 _HTML_TYPES: Final = frozenset({"text/html", "application/xhtml+xml"})
 
 
@@ -104,7 +104,7 @@ def _replace_body(response: http.Response, wire: bytes) -> None:
     etag = headers.get("etag")
     if etag is not None:
         headers["etag"] = recompute_etag(etag, wire)
-    for name in _STALE_DIGESTS:
+    for name in STALE_DIGEST_HEADERS:
         if name in headers:
             del headers[name]
 
@@ -160,7 +160,7 @@ def _apply_robots(
     if status == 404:
         # The app has no robots.txt: serve the minimal base plus the P1 lines, as 200.
         body, offsets = render_robots(DEFAULT_ROBOTS_BASE.encode(), action.plants)
-        _replace_representation(response, 200, _TEXT_PLAIN, body)
+        _replace_representation(response, 200, ROBOTS_CONTENT_TYPE, body)
         meta["synthesized_base"] = True
         return tuple(Planted(p, o, True) for p, o in zip(action.plants, offsets, strict=True)), meta
     if not action.plants:

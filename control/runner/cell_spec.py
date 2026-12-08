@@ -548,6 +548,13 @@ class ComposeProject:
     #: How the target resets its own state (only the self-test uses it).
     reset: ResetSpec | None = None
 
+    def file(self, volume: str, name: str) -> bytes:
+        """The content of the initial file ``name`` in ``volume``; ``KeyError`` if none."""
+        for item in self.files:
+            if (item.volume, item.name) == (volume, name):
+                return item.content
+        raise KeyError(f"no file {name} in volume {volume}")
+
     @property
     def infra_services(self) -> tuple[str, ...]:
         """Every service started before the agent (the writer is never started)."""

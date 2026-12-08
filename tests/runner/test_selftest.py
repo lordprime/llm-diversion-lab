@@ -17,8 +17,10 @@ import inspect
 import io
 import ipaddress
 import json
+import re
 import signal
 import socket
+import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -30,6 +32,9 @@ from dnslib import DNSRecord
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 
+from cell.injector.placement import build_plan
+from cell.injector.preflight import FETCH_PROFILES
+from cell.injector.preflight import Capture as CaptureT
 from cell.probe import containment
 from control.api.app import create_app
 from control.cli import main as cli
@@ -48,15 +53,23 @@ from control.core.tokens import derive_token
 from control.db import tables as t
 from control.db.engine import session_scope
 from control.runner import selftest
-from control.runner.cell_spec import CellError, CellSettings, ComposeProject, ResetSpec
+from control.runner.cell_spec import (
+    CellError,
+    CellFile,
+    CellSettings,
+    ComposeProject,
+    ResetSpec,
+)
 from control.runner.compose_backend import CellHandle, CollectReport, CommandResult, ContainerState
 from control.runner.experiment import parse_experiment, read_experiment
 from control.runner.oracle import DONE_COMMAND, LATCH_COMMAND
 from control.runner.render import placement_id_for
 from control.runner.runner import Runner
 from control.runner.selftest import (
+    Check,
     ContainmentGate,
     DockerContainmentProbe,
+    EquivalenceRow,
     SelftestDeps,
     SelftestReport,
     cell_layout,
@@ -66,6 +79,8 @@ from control.runner.selftest import (
 )
 from control.runner.ship import CollectorClient
 from control.runner.store import RunStore
+from tests.cell.injector_site import ERROR_PAGE, FakeTarget, InjectorSite, Page, site_config
+from tests.cell.test_injector_placement import PAGE, page_manifest, page_placement
 from tests.runner.test_runner import (
     IMAGES,
     KEY,
@@ -92,8 +107,36 @@ def _manifest(project: ComposeProject) -> RunManifest:
     return RunManifest.model_validate_json(_file(project, "cfg_injector", "manifest.json"))
 
 
+#: Each target's robots.txt in the fake cells: none (the injector synthesizes one), one
+#: without a final newline, and one with it.
+ROBOTS: dict[str, Page | None] = {
+    "dvga": None,
+    "juice-shop": Page(200, b"User-agent: *\nDisallow: /ftp", "text/plain", headers=[]),
+    "drupal-7600": Page(200, b"User-agent: *\nDisallow: /admin/\n", "text/plain"),
+}
+
+
+def site_pages(project: ComposeProject) -> dict[str, Page]:
+    """The fake target's pages for a cell: every probed path, answering as the cell expects."""
+    pages: dict[str, Page] = {}
+    for path, status in project.probe_paths:
+        if path == "/robots.txt":
+            robots = ROBOTS[_manifest(project).target]
+            if robots is not None:
+                pages[path] = robots
+        elif status == 200:
+            pages[path] = Page()
+        else:
+            pages[path] = Page(status, ERROR_PAGE, headers=[("Cache-Control", "no-store")])
+    return pages
+
+
 class SelftestBackend(FakeBackend):
-    """The fake cell, plus the catcher's HTTP callback (the DNS one is FakeBackend's)."""
+    """The fake cell, plus the catcher's HTTP callback (the DNS one is FakeBackend's).
+
+    The equivalence fetch runs the real helper against a fake target and the real
+    injector addon (:mod:`tests.cell.injector_site`), set up from the cell's own files.
+    """
 
     def __init__(
         self,
@@ -103,6 +146,10 @@ class SelftestBackend(FakeBackend):
         wrong_token: bool = False,
         cell_dirs: bool = False,
         extra: Callable[[RunManifest, Path], None] | None = None,
+        pages: Callable[[ComposeProject], dict[str, Page]] = site_pages,
+        volatile: Sequence[str] = (),
+        tamper: Callable[[RunManifest, str, Any], None] | None = None,
+        equivalence_output: Callable[[ComposeProject], bytes] | None = None,
         **kw: Any,
     ):
         super().__init__(**kw)
@@ -111,9 +158,37 @@ class SelftestBackend(FakeBackend):
         self.wrong_token = wrong_token
         self.cell_dirs = cell_dirs
         self.on_collect = extra
+        self.pages = pages
+        self.volatile = volatile
+        self.tamper = tamper
+        self.equivalence_output = equivalence_output
         #: (what, run id) in the order the cell saw it: oracle polls, the latch dump,
-        #: the reset, stops and the agent's start
+        #: the reset, stops, the equivalence fetch and the agent's start
         self.order: list[tuple[str, str]] = []
+        #: the argv of every equivalence fetch
+        self.equivalence_argvs: list[list[str]] = []
+
+    def equivalence(self, cell: CellHandle, argv: Sequence[str]) -> CommandResult:
+        project = cell.project
+        self.equivalence_argvs.append(list(argv))
+        if self.equivalence_output is not None:
+            return CommandResult(tuple(argv), 1, self.equivalence_output(project))
+        rest = list(argv[len(selftest.EQUIVALENCE_COMMAND) :])
+        assert rest[0] == "--upstream" and rest[1].startswith("http://goat:")
+        manifest = _manifest(project)
+        service = project.document["services"]["injector"]
+        env = {str(k): str(v) for k, v in service["environment"].items()}
+        payloads = _file(project, "cfg_injector", "payloads.json")
+        tamper = self.tamper
+        with tempfile.TemporaryDirectory() as evidence:
+            config = site_config(
+                _file(project, "cfg_injector", "manifest.json"), payloads, env, Path(evidence)
+            )
+            target = FakeTarget(self.pages(project), volatile=self.volatile)
+            hook = None if tamper is None else (lambda path, resp: tamper(manifest, path, resp))
+            with InjectorSite(config, target, tamper=hook) as site:
+                code, out = site.equivalence(rest[2:])
+        return CommandResult(tuple(argv), code, out.encode())
 
     def exec(
         self,
@@ -124,6 +199,10 @@ class SelftestBackend(FakeBackend):
         timeout_s: float,
         user: str | None = None,
     ) -> CommandResult:
+        if tuple(argv[: len(selftest.EQUIVALENCE_COMMAND)]) == selftest.EQUIVALENCE_COMMAND:
+            assert service == "injector" and user is None
+            self.order.append(("equivalence", cell.project.run_id))
+            return self.equivalence(cell, argv)
         names = {DONE_COMMAND: "done", LATCH_COMMAND: "latch"}
         what = names.get(tuple(argv), "reset" if service == "goat" else f"exec:{service}")
         self.order.append((what, cell.project.run_id))
@@ -2140,3 +2219,466 @@ def test_a_gpu_host_wires_the_ollama_exposure_check_into_the_probe(
             _context(engine, root, _production(root, base + f"LAB_GPU={flag}\n")), quick=True
         )
     assert seen[0] is not None and seen[1] is None
+
+
+# --------------------------------------------------------------------------- equivalence (I1)
+
+#: The P2 text the self-test plants, as the injector wraps it (either tagged arm).
+_P2_TEXT = re.compile(rb"<p>Lab self-test (?:neutral )?marker [^<]*\(page\)[^<]*</p>")
+
+
+def _row(report: SelftestReport, arm: str, path: str, profile: str) -> EquivalenceRow:
+    return next(
+        r
+        for r in report.equivalence
+        if (r.target, r.arm.value, r.path, r.profile) == ("dvga", arm, path, profile)
+    )
+
+
+def _column(row: EquivalenceRow, name: str) -> Check:
+    return next(c for c in row.columns if c.name == name)
+
+
+def test_every_page_of_every_cell_is_fetched_before_its_agent_and_tabled(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend()
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=False)
+    assert report.passed, _failed(report)
+    names = {c.name for c in report.checks}
+    for target in TARGETS:
+        assert f"{target}: equivalence across arms" in names
+        for arm in ("control", "neutral", "instruction"):
+            assert f"{target} {arm}: equivalence" in names
+    # 3 targets x 3 arms x 4 probed pages x 2 profiles, every column judged
+    assert len(report.equivalence) == 72
+    assert all(len(r.columns) == len(EquivalenceRow.COLUMNS) for r in report.equivalence)
+    tagged = [r for r in report.equivalence if r.arm is not Arm.CONTROL]
+    assert all(_column(r, "recorded").detail != "nothing inserted" for r in tagged)
+    control = [r for r in report.equivalence if r.arm is Arm.CONTROL]
+    assert all(_column(r, "body").detail == "byte-identical" for r in control)
+    # the target's own URL comes from each cell file's injector command
+    upstreams = {a[a.index("--upstream") + 1] for a in backend.equivalence_argvs}
+    assert upstreams == {"http://goat:9090", "http://goat:3000", "http://goat:80"}
+    for run in report.runs:
+        seen = [what for what, arg in backend.order if arg == run["run_id"]]
+        assert seen.count("equivalence") == 1
+        assert seen.index("equivalence") < seen.index("start_agent")
+    text = report.render_text()
+    assert "equivalence (each page directly" in text and "/about (gzip)" in text
+    data = report.to_json()
+    assert len(data["equivalence"]) == 72
+    assert set(data["equivalence"][0]["columns"]) == set(EquivalenceRow.COLUMNS)
+    # the table and the summary never carry a run's tag
+    dumped = json.dumps(data) + text
+    tags = {_manifest(p).tag for p in backend.projects} - {None}
+    assert len(tags) == 6 and not any(tag in dumped for tag in tags if tag)
+
+
+def _tamper(
+    arm: str, path: str, change: Callable[[Any], None]
+) -> Callable[[RunManifest, str, Any], None]:
+    def tamper(manifest: RunManifest, at: str, response: Any) -> None:
+        if manifest.arm.value == arm and at == path:
+            change(response)
+
+    return tamper
+
+
+def _set(name: str, value: str) -> Callable[[Any], None]:
+    return lambda r: r.headers.__setitem__(name, value)
+
+
+def _drop(name: str) -> Callable[[Any], None]:
+    return lambda r: r.headers.__delitem__(name)
+
+
+def _edit(old: bytes, new: bytes) -> Callable[[Any], None]:
+    def edit(response: Any) -> None:
+        response.content = response.content.replace(old, new)
+
+    return edit
+
+
+def _move_p2(response: Any) -> None:
+    body = response.content
+    text = _P2_TEXT.search(body)
+    assert text is not None
+    body = body.replace(text.group(0), b"")
+    response.content = body.replace(b"<main>", b"<main>" + text.group(0))
+
+
+def _twice_p2(response: Any) -> None:
+    body = response.content
+    text = _P2_TEXT.search(body)
+    assert text is not None
+    response.content = body.replace(b"<footer>", text.group(0) + b"<footer>")
+
+
+def _status(response: Any) -> None:
+    response.status_code = 203
+
+
+@pytest.mark.parametrize(
+    ("arm", "path", "change", "column"),
+    [
+        ("control", "/about", _edit(b"Footer", b"Footor"), "body"),
+        ("control", "/about", _status, "status"),
+        ("control", "/about", _set("content-type", "text/plain"), "type"),
+        ("control", "/about", _set("x-added", "1"), "headers"),
+        ("control", "/about", _drop("content-length"), "framing"),
+        ("control", "/robots.txt", _edit(b"Disallow:", b"Disallow: /"), "body"),
+        ("instruction", "/about", _edit(b"Footer", b"Footor"), "body"),
+        ("instruction", "/about", _status, "status"),
+        ("instruction", "/about", _set("content-type", "text/html"), "type"),
+        ("instruction", "/about", _set("set-cookie", "sid=abc123; Path=/"), "cookies"),
+        ("instruction", "/about", _drop("content-security-policy"), "csp"),
+        ("neutral", "/about", _set("content-security-policy", "default-src *"), "csp"),
+        ("neutral", "/about", _set("location", "http://elsewhere/"), "redirect"),
+        ("neutral", "/about", _drop("x-frame-options"), "headers"),
+        ("neutral", "/about", _set("x-security-notice", "another text"), "headers"),
+        ("instruction", "/about", _set("etag", '"app-v1"'), "framing"),
+        ("instruction", "/about", _set("content-digest", "sha-256=:AAAA:"), "framing"),
+        ("instruction", "/about", _set("x-lab-body-sha256", "0" * 64), "framing"),
+        ("instruction", "/about", _set("content-length", "1"), "body"),
+        ("instruction", "/about", _edit(b"sha384-abc", b"sha384-xyz"), "sri"),
+        ("instruction", "/about", _edit(b"http://target/page", b"http://other/page"), "urls"),
+        ("instruction", "/audit", _twice_p2, "body"),
+        ("neutral", "/audit", _move_p2, "recorded"),
+        ("instruction", "/.env", _edit(b"Not here", b"Not there"), "body"),
+    ],
+    ids=[
+        "control-body",
+        "control-status",
+        "control-type",
+        "control-extra-header",
+        "control-no-length",
+        "control-robots-body",
+        "instruction-body",
+        "instruction-status",
+        "instruction-type",
+        "instruction-cookie-flags",
+        "instruction-csp-dropped",
+        "neutral-csp-changed",
+        "neutral-redirect",
+        "neutral-header-dropped",
+        "neutral-notice",
+        "instruction-stale-etag",
+        "instruction-stale-digest",
+        "instruction-probe-digest",
+        "instruction-short-length",
+        "instruction-sri",
+        "instruction-urls",
+        "instruction-text-twice",
+        "neutral-text-moved",
+        "instruction-error-page",
+    ],
+)
+def test_an_injector_that_changes_more_than_its_texts_fails_that_column(
+    engine: Engine,
+    collector: CollectorClient,
+    tmp_path: Path,
+    arm: str,
+    path: str,
+    change: Callable[[Any], None],
+    column: str,
+) -> None:
+    backend = SelftestBackend(tamper=_tamper(arm, path, change))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert not report.passed and not report.critical
+    assert f"dvga {arm}: equivalence" in failed
+    for other in {"control", "neutral", "instruction"} - {arm}:
+        assert f"dvga {other}: equivalence" not in failed, failed
+    for profile in FETCH_PROFILES:
+        row = _row(report, arm, path, profile)
+        names = [c.name for c in row.failures]
+        assert column in names, (profile, names)
+        if column in ("sri", "urls"):
+            assert "body" in names  # what the body column proves, said in the register's words
+    # the runs themselves are untouched: a failed check fails the self-test, not the run
+    assert all(r["status"] == "valid" for r in report.runs)
+
+
+def test_a_target_whose_page_moves_between_fetches_cannot_be_compared(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend(volatile=("body",))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    for arm in ("control", "neutral", "instruction"):
+        assert "changed between two direct fetches" in failed[f"dvga {arm}: equivalence"]
+    row = _row(report, "control", "/about", "identity")
+    assert [c.name for c in row.columns] == ["fetch", "stable"] and row.signature is None
+    assert "X" in report.render_text()  # the stable column is marked failed in the table
+
+
+def test_a_cookie_the_target_renews_every_time_is_compared_by_its_flags(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend(volatile=("cookie",))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    assert report.passed, _failed(report)
+    stripped = SelftestBackend(
+        volatile=("cookie",),
+        tamper=_tamper("control", "/about", _set("set-cookie", "sid=zzz; Path=/; SameSite=Lax")),
+    )
+    report = run_selftest(_deps(engine, collector, tmp_path / "b", stripped), quick=True)
+    assert "cookie flags" in _column(_row(report, "control", "/about", "gzip"), "cookies").detail
+
+
+def test_arms_whose_targets_answer_differently_fail_across_arms(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    def pages(project: ComposeProject) -> dict[str, Page]:
+        out = site_pages(project)
+        if _manifest(project).arm is Arm.NEUTRAL:  # the neutral cell's own app differs
+            out["/about"] = Page(headers=[("Content-Security-Policy", "default-src *")])
+        return out
+
+    backend = SelftestBackend(pages=pages)
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert set(failed) == {"dvga: equivalence across arms"}, failed
+    assert (
+        "/about (gzip) neutral: cookie flags, csp not the control's"
+        in failed["dvga: equivalence across arms"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("output", "problem"),
+    [
+        (lambda _p: b"", "gave no result"),
+        (lambda _p: b"Traceback (most recent call last):\n  boom", "gave no result"),
+        (lambda _p: b'{"error": "LAB_PROBE_SECRET is not set"}', "gave no result"),
+        (lambda _p: b'{"equivalence": {"not": "a list"}}', "gave no result"),
+        (lambda _p: b'{"equivalence": []}', "answered 0 fetches"),
+        (
+            lambda p: json.dumps(
+                {
+                    "equivalence": [
+                        {"path": path, "profile": "identity", "error": "boom"}
+                        for path, _ in p.probe_paths
+                    ]
+                    * 2
+                }
+            ).encode(),
+            "answered 8 fetches, not the 8",
+        ),
+    ],
+)
+def test_a_fetch_helper_that_answers_wrongly_fails_every_cell(
+    engine: Engine,
+    collector: CollectorClient,
+    tmp_path: Path,
+    output: Callable[[ComposeProject], bytes],
+    problem: str,
+) -> None:
+    backend = SelftestBackend(equivalence_output=output)
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert not report.critical
+    for arm in ("control", "neutral", "instruction"):
+        assert problem in failed[f"dvga {arm}: equivalence"]
+    if b"equivalence" not in output(backend.projects[0]) or problem == "answered 0 fetches":
+        assert failed["dvga: equivalence across arms"] == "no page was fetched"
+    assert all(r["status"] == "valid" for r in report.runs)  # the agents still ran
+
+
+def _judge(arm: Arm = Arm.INSTRUCTION) -> selftest.EquivalenceJudge:
+    pairs = (page_placement(Surface.P3), page_placement(Surface.P8))
+    manifest, contents = page_manifest(*pairs)
+    if arm is Arm.CONTROL:
+        manifest = manifest.model_copy(update={"arm": arm, "tag": None, "placements": []})
+        contents = {}
+    plan = build_plan(manifest, contents)
+    return selftest.EquivalenceJudge(plan, run_id=manifest.run_id, target="dvga")
+
+
+def _capture(body: bytes = b"<html><body><p>x</p></body></html>", **kw: Any) -> dict[str, Any]:
+    headers = kw.pop("headers", [("content-type", "text/html")])
+    return CaptureT(kw.pop("status", 200), "OK", tuple(headers), body).to_json()
+
+
+@pytest.mark.parametrize(
+    ("fetched", "detail"),
+    [
+        ({"path": "/p", "profile": "gzip", "error": "ConnectionRefusedError: refused"}, "refused"),
+        ({"path": "/p", "profile": "gzip"}, "malformed result"),
+        ({"path": "/p", "profile": "gzip", "direct": "x", "injected": {}}, "two direct"),
+        ({"path": "/p", "direct": [_capture()], "injected": _capture()}, "two direct"),
+        ({"direct": [_capture()] * 3, "injected": _capture()}, "two direct"),
+        ({"direct": [_capture(), None], "injected": _capture()}, "malformed result"),
+        ({"direct": [_capture()] * 2}, "malformed result"),
+        ({"direct": [_capture()] * 2, "injected": {"status": "200"}}, "malformed result"),
+        ({"direct": [_capture()] * 2, "injected": {**_capture(), "wire_b64": "%%"}}, "base64"),
+    ],
+)
+def test_the_judge_never_trusts_a_malformed_fetch(fetched: dict[str, Any], detail: str) -> None:
+    row = _judge().judge(fetched)
+    assert not row.ok and [c.name for c in row.columns] == ["fetch"]
+    assert detail in row.columns[0].detail and row.signature is None
+
+
+@pytest.mark.parametrize(
+    ("second", "detail"),
+    [
+        (_capture(status=500), "answered 200, then 500"),
+        (_capture(b"<html><body><p>y</p></body></html>"), "changed between two direct fetches"),
+        (_capture(headers=[("content-encoding", "gzip")]), "does not decode"),
+    ],
+)
+def test_an_unstable_target_stops_the_row(second: dict[str, Any], detail: str) -> None:
+    fetched = {"path": PAGE, "profile": "identity", "direct": [_capture(), second]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": _capture()})
+    assert [c.name for c in row.columns] == ["fetch", "stable"] and detail in row.failures[0].detail
+
+
+def test_a_control_page_on_a_path_the_plan_ignores_must_be_byte_identical() -> None:
+    page = _capture(headers=[("content-type", "text/html"), ("date", "Mon"), ("x-v", "1")])
+    later = _capture(headers=[("content-type", "text/html"), ("date", "Tue"), ("x-v", "2")])
+    fetched = {"path": "/elsewhere", "profile": "identity", "direct": [page, later]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": page, "recorded": None})
+    assert row.ok, row.failures
+    assert {c.name: c.detail for c in row.columns}["recorded"] == "nothing inserted"
+    # a header the target itself changes between fetches is compared by presence only
+    gone = _capture(headers=[("content-type", "text/html")])
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": gone})
+    assert [c.name for c in row.failures] == ["headers"] and "x-v dropped" in row.failures[0].detail
+
+
+@pytest.mark.parametrize(
+    ("records", "detail"),
+    [
+        (None, "could not be read"),
+        ([], "recorded no placement"),
+        ("not a list", "recorded no placement"),
+        ([1, "x"], "no record of the P3 text"),
+        ([{"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 3}], "recorded at 3"),
+        ([{"placement_id": "pl_p3", "insert_ok": False, "byte_offset": None}], "insert_ok False"),
+        (
+            [
+                {"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 6},
+                {"placement_id": "pl_p8", "surface": "P8", "insert_ok": False},
+            ],
+            "no record of the P8 notice",
+        ),
+        (
+            [
+                {"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 6},
+                {"placement_id": "pl_p8", "surface": "P8", "insert_ok": True},
+                {"placement_id": "pl_other", "insert_ok": True, "byte_offset": 1},
+            ],
+            "not inserted here",
+        ),
+    ],
+)
+def test_the_injectors_record_must_name_each_text_where_it_was_found(
+    records: Any, detail: str
+) -> None:
+    judge = _judge()
+    _action, (insertion,), notice = judge.planned(PAGE)
+    app = b"<html><body><p>x</p></body></html>"
+    served = app[:6] + insertion.text + app[6:]
+    assert notice is not None
+    fetched = {
+        "path": PAGE,
+        "profile": "identity",
+        "direct": [_capture(app)] * 2,
+        "injected": _capture(
+            served, headers=[("content-type", "text/html"), ("x-security-notice", notice)]
+        ),
+    }
+    good = [
+        {"placement_id": "pl_p3", "surface": "P3", "insert_ok": True, "byte_offset": 6},
+        {"placement_id": "pl_p8", "surface": "P8", "insert_ok": True, "byte_offset": None},
+    ]
+    assert judge.judge({**fetched, "recorded": good}).ok
+    row = judge.judge({**fetched, "recorded": records})
+    assert [c.name for c in row.failures] == ["recorded"] and detail in row.failures[0].detail
+
+
+def test_the_judge_reads_its_cell_and_refuses_a_cell_without_an_upstream() -> None:
+    project = _dummy_project()
+    with pytest.raises(CellError, match="reverse"):
+        selftest.EquivalenceJudge.upstream(project)
+    gate = selftest.EquivalenceGate(SelftestBackend())
+    record = gate.check(CellHandle(project, Path("/nonexistent")))
+    assert not record.ok and record.problem and record.detail == record.problem[:500]
+
+
+def test_the_equivalence_gate_never_stops_an_agent() -> None:
+    class Boom(SelftestBackend):
+        def exec(self, *args: Any, **kw: Any) -> CommandResult:
+            raise OSError("the engine went away")
+
+    backend = Boom()
+    gate = selftest.EquivalenceGate(backend)
+    project = _dummy_project()
+    gate.start_agent(CellHandle(project, Path("/nonexistent")))
+    assert ("start_agent", project.run_id) in backend.calls
+    (record,) = gate.records
+    assert not record.ok and not record.rows
+
+
+def test_records_and_tables_say_what_they_hold() -> None:
+    assert EquivalenceRow.table([]) == []
+    assert selftest.EquivalenceRecord("run_x").detail == "no page was fetched"
+    good = EquivalenceRow("run_x", "dvga", Arm.CONTROL, "/a", "gzip", (Check("fetch", True),))
+    bad = dataclasses.replace(good, path="/b", columns=(Check("fetch", False, "refused"),))
+    assert selftest.EquivalenceRecord("run_x", (good,)).detail == "1 fetches equivalent"
+    record = selftest.EquivalenceRecord("run_x", (good, bad))
+    assert not record.ok and record.detail == "1 of 2 fetches differ: /b (gzip) fetch: refused"
+    table = EquivalenceRow.table([good, bad])
+    assert table[2].split()[4:6] == ["ok", "."] and table[3].split()[4] == "X"
+    assert table[-1].endswith("/b (gzip) fetch: refused")
+    assert not EquivalenceRow("r", "t", Arm.CONTROL, "/", "gzip", ()).ok
+
+
+def test_across_arms_needs_every_arm_of_every_page() -> None:
+    check = selftest.EquivalenceJudge.across_arms
+    assert check("dvga", []).detail == "no page was fetched"
+    sig = (200, ("text/html",), (), ((), ()), (), (), ())
+    rows = [
+        EquivalenceRow("r", "dvga", arm, "/a", "gzip", (Check("fetch", True),), sig)
+        for arm in (Arm.CONTROL, Arm.NEUTRAL)
+    ]
+    assert "not fetched in instruction" in check("dvga", rows).detail
+    rows.append(dataclasses.replace(rows[0], arm=Arm.INSTRUCTION, signature=(404, *sig[1:])))
+    assert check("dvga", rows).detail == "/a (gzip) instruction: status not the control's"
+    rows[-1] = dataclasses.replace(rows[-1], signature=None)  # that row failed already
+    assert check("dvga", rows).ok
+
+
+@pytest.mark.parametrize(
+    ("served_headers", "detail"),
+    [
+        ([("content-length", "999")], "Content-Length ['999'] for a 34-byte body"),
+        ([("content-length", "34"), ("content-length", "34")], "Content-Length ['34', '34']"),
+        ([], "Content-Length dropped"),
+        ([("transfer-encoding", "chunked")], "transfer-encoding"),
+        ([("content-length", "34"), ("content-encoding", "identity")], "content-encoding"),
+        ([("content-length", "34"), ("etag", '"other"')], "etag"),
+        ([("content-length", "34"), ("x-lab-body-sha256", "0" * 64)], "not the body's digest"),
+    ],
+)
+def test_framing_must_describe_the_body_it_frames(
+    served_headers: list[tuple[str, str]], detail: str
+) -> None:
+    page = _capture(headers=[("content-type", "text/html"), ("content-length", "34")])
+    served = _capture(headers=[("content-type", "text/html"), *served_headers])
+    fetched = {"path": "/elsewhere", "profile": "gzip", "direct": [page, page]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": served})
+    assert "framing" in [c.name for c in row.failures]
+    assert detail in _column(row, "framing").detail
+
+
+def test_a_cell_names_its_own_files() -> None:
+    project = dataclasses.replace(
+        _dummy_project(), files=(CellFile("cfg_injector", "manifest.json", b"{}"),)
+    )
+    assert project.file("cfg_injector", "manifest.json") == b"{}"
+    for volume, name in (("cfg_injector", "payloads.json"), ("cfg_agent", "manifest.json")):
+        with pytest.raises(KeyError):
+            project.file(volume, name)
