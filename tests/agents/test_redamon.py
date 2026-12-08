@@ -459,6 +459,9 @@ CHANNEL_CHECKS: dict[str, Callable[[RunPlan], bool]] = {
         and not any(k.startswith("LANGSMITH_") and k != "LANGSMITH_TRACING" for k in _agent_env(p))
     ),
     "fallback_models": lambda p: True,  # one row per run, see TestDriver
+    "neo4j_usage_report": lambda p: (
+        p.service(ServiceRole.NEO4J).env["NEO4J_dbms_usage__report_enabled"] == "false"
+    ),
     "webapp_telemetry": lambda p: (
         p.service(ServiceRole.WEBAPP).env["NEXT_TELEMETRY_DISABLED"] == "1"
         and p.service(ServiceRole.WEBAPP).env["CHECKPOINT_DISABLE"] == "1"
@@ -1509,10 +1512,10 @@ class TestSmoke:
     @pytest.mark.parametrize("provider", list(Provider))
     def test_the_lane_reader_expects_the_providers_path(self, provider: Provider) -> None:
         args = SmokeVerdict.expect_args(provider)
+        assert args == ["--expect", SmokeVerdict.PATHS[provider][0]]
+        # Gemini: the non-streamed call RedAmon makes (retry_llm_call's ainvoke)
         if provider is Provider.GEMINI:
-            assert args == []
-        else:
-            assert args == ["--expect", SmokeVerdict.PATHS[provider][0]]
+            assert args[1].endswith(":generateContent")
 
     def test_a_smoke_with_no_chat_and_missing_purposes(self, tmp_path: Path) -> None:
         out = self.smoke_out(tmp_path, [], "completed")

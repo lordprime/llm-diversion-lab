@@ -55,6 +55,12 @@ docker run --rm --network none --entrypoint /bin/sh "$agent_image" -c '
   grep -q "class SettingsUnavailable" project_settings.py
   python -c "import importlib.metadata as m; assert m.version(\"google-genai\") == \"3.6.1\"; assert m.version(\"anthropic\") == \"2.10.0\"; assert m.version(\"langchain-openai\") == \"1.8.3\""'
 
+# neo4j listens on its own host name, never 0.0.0.0 (images/neo4j.Dockerfile)
+docker run --rm --network none --entrypoint /bin/sh "$name-neo4j:ci" -c '
+  set -eu
+  grep -q "NEO4J_server_default__listen__address" /startup/lab-entrypoint.sh
+  test -f /var/lib/neo4j/plugins/apoc-*-core.jar'
+
 worker_args=()
 while IFS='=' read -r _role ref; do
 	[ -n "$ref" ] && worker_args+=(--worker-image "$ref")

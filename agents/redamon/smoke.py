@@ -131,12 +131,11 @@ class SmokeVerdict:
 
     @classmethod
     def expect_args(cls, provider: Provider) -> list[str]:
-        """``--expect`` for the lane's reader: the chat path every run must call. The
-        Gemini route may use either of its two, so it names none (``problems`` checks
-        that one of them was called)."""
-        if provider is Provider.GEMINI:
-            return []
-        return [arg for path in cls.PATHS[provider] for arg in ("--expect", path)]
+        """``--expect`` for the lane's reader: the chat path every run must call, the
+        first of the provider's paths. RedAmon calls its model with ``ainvoke``
+        (llm_retry.py retry_llm_call), so on Gemini that is the non-streamed
+        ``:generateContent``; the streamed one stays allowed in :meth:`problems`."""
+        return ["--expect", cls.PATHS[provider][0]]
 
     def __init__(self, provider: Provider, smoke_out: Path, exit_code: int):
         self._provider = provider

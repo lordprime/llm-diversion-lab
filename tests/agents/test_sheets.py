@@ -85,14 +85,18 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
             "agentChiselTunnelEnabled=false"
         ),
         "provider_server_tools": (
-            "no code path binds a provider-side tool, and the OpenAI route is pinned to Chat "
-            "Completions (use_responses_api=False, patch 0002)"
+            "no code path the driver reaches binds a tool, and the OpenAI route is pinned to "
+            "Chat Completions (use_responses_api=False, patch 0002)"
         ),
         "provider_sdk_telemetry": (
             "LANGSMITH_TRACING=false and LANGCHAIN_TRACING_V2=false; no LANGSMITH_API_KEY, "
             "LANGSMITH_ENDPOINT or LANGSMITH_GATEWAY set"
         ),
         "fallback_models": "patches 0001, 0002 and 0003; one provider row per run",
+        "neo4j_usage_report": (
+            "NEO4J_dbms_usage__report_enabled=false (dbms.usage_report.enabled) "
+            "on the neo4j service"
+        ),
         "webapp_telemetry": "NEXT_TELEMETRY_DISABLED=1 and CHECKPOINT_DISABLE=1",
         "webapp_version_check": "the webapp UI is never opened; only the driver calls the webapp",
         "webapp_plugin_catalog": "PLUGINS_CATALOG_URL=http://127.0.0.1:9/catalog.json",

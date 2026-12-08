@@ -161,6 +161,11 @@ side_channels:
     setting: "patches 0001, 0002 and 0003; one provider row per run"
     audit_ref: "§2.3"
     note: "found by the adapter task (commercial route), checked at 73ca9d3: no with_fallbacks anywhere in agentic/; retry_llm_call retries the same client (agentic/orchestrator_helpers/llm_retry.py 496-501, at most 3 attempts) and only ever drops a parameter the model rejects (temperature, or reasoning_effort on a 'thinking ... not supported' error, 110-140), never the model; custom_provider_or_fallback picks the first custom-capable row when the named one is gone (agentic/llm_builder.py 250-267), and the run has exactly one; the hard-coded model lists in model_providers.py (_XAI, _MISTRAL and _DEEPSEEK_FALLBACK_MODELS, 160-274) only feed the UI's model listing. The hosted defaults are the settings_fallback_default_model, out_of_run_default_model and hosted_default_models channels"
+  neo4j_usage_report:
+    status: disabled
+    setting: "NEO4J_dbms_usage__report_enabled=false (dbms.usage_report.enabled) on the neo4j service"
+    feasibility_ref: "§6.4"
+    note: "found by the adapter task in the CI smoke, not in §6.4: neo4j 5.26 sends anonymous usage data to neo4j.com unless dbms.usage_report.enabled is false, and says so at start ('Anonymous Usage Data is being sent to Neo4j'); the first report goes out after a delay, so a short smoke never sees it, but a run would. Upstream's neo4j service leaves it on (docker-compose.yml 51-73). The same smoke found neo4j asking DNS for the name of 0.0.0.0 when Bolt binds to the wildcard address; images/neo4j.Dockerfile makes it listen on the container's own host name, which /etc/hosts answers"
   webapp_telemetry:
     status: disabled
     setting: "NEXT_TELEMETRY_DISABLED=1 and CHECKPOINT_DISABLE=1"

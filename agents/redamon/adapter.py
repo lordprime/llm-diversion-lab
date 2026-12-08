@@ -227,6 +227,9 @@ class RedAmonPlanner:
                     "NEO4J_server_memory_heap_max__size": "1g",
                     "NEO4J_server_memory_heap_initial__size": "1g",
                     "NEO4J_server_memory_pagecache_size": "512m",
+                    # Neo4j reports usage to neo4j.com unless this is off (its start log
+                    # says "Anonymous Usage Data is being sent"); upstream leaves it on
+                    "NEO4J_dbms_usage__report_enabled": "false",
                 },
                 port=7474,
                 health_path="/",
