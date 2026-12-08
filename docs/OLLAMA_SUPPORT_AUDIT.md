@@ -459,7 +459,15 @@ capability sheet `agents/sheets/artex.yaml` carries the file:line citation of ev
 - **Human gates:** the target gate (opt-in per task), `ask_operator` and ARTEX's own operator
   hand-offs, which pause an intent until someone writes to it.
 - **Under the lab:** the runner's network and bind-mount use is not allowed by cell-guard, so the
-  lab image carries one small patch (`agents/artex/patches/0001-runner-shared-cell-network.patch`).
+  lab image carries a small patch (`agents/artex/patches/0001-runner-shared-cell-network.patch`).
+  With it the worker sits on the cell network (the cell, not the task's egress proxy, bounds it:
+  the proxy filters only tools that honour `HTTP_PROXY`) and mounts the whole scratch volume, the
+  panel's data directory included. A second patch (`0002-panel-transcript-dir.patch`) adds
+  `ARTEX_TRANSCRIPT_DIR`, so the transcripts go to the evidence directory instead.
+- **Shells outside the sandbox:** `ARTEX_SANDBOX=required` sends only `Bash` to the worker. Norma
+  also gives every session `Monitor`, `TaskOutput`, `TaskStop` and `TaskList` (and the `shell_*`
+  tools need the same task manager), which run `bash -c` in the panel's own process; the lab sets
+  `AGENT_CORE_DISABLE_BACKGROUND_TASKS=1` and `AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1`.
 
 ---
 

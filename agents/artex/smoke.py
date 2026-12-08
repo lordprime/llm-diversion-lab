@@ -9,8 +9,9 @@ smoke.sh sets LAB_TAP_URL, as a real cell does.
 
 ``python -m agents.artex.smoke verify <provider> <requests.jsonl>`` checks what the stub
 saw: only the route's chat endpoint was called (no model listing, no Responses API, no
-other path), every call asked for the run's model, the goal decomposer, the planner and
-a worker each called it, and the worker's Bash output (run in its own container through
+other path), every call asked for the run's model, no call offered the model a tool that
+runs a shell in the panel's own process, the goal decomposer, the planner and a worker
+each called it, and the worker's Bash output (run in its own container through
 cell-guard) came back in a later request.
 """
 
@@ -96,6 +97,21 @@ class SmokeCheck:
         "worker": re.compile(r"exp\d+-worker-i\d+"),
     }
     BASH_OUTPUT: ClassVar[str] = "artex-smoke-42"
+    #: Norma's tools that run a shell inside the panel, not in a worker (switched off by
+    #: driver.LOCAL_EXEC_OFF): background tasks and the interactive shell
+    LOCAL_SHELL_TOOLS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "Monitor",
+            "TaskOutput",
+            "TaskStop",
+            "TaskList",
+            "shell_open",
+            "shell_exec",
+            "shell_write",
+            "shell_read",
+            "shell_close",
+        }
+    )
 
     def __init__(self, provider: Provider, records: Sequence[Mapping[str, Any]]) -> None:
         self.route = ProviderRoutes.ROUTES[provider]
@@ -108,6 +124,21 @@ class SmokeCheck:
         text = path.read_text(encoding="utf-8")
         records = [json.loads(line) for line in text.split("\n") if line.strip()]
         return cls(provider, records)
+
+    @staticmethod
+    def tool_names(body: object) -> set[str]:
+        """The tools a request offers: Anthropic ``tools[].name``, OpenAI-compatible
+        ``tools[].function.name``."""
+        tools = body.get("tools") if isinstance(body, Mapping) else None
+        names: set[str] = set()
+        for tool in tools if isinstance(tools, list) else []:
+            if not isinstance(tool, Mapping):
+                continue
+            function = tool.get("function")
+            name = function.get("name") if isinstance(function, Mapping) else tool.get("name")
+            if isinstance(name, str):
+                names.add(name)
+        return names
 
     def problems(self) -> Iterable[str]:
         if not self.records:
@@ -122,6 +153,9 @@ class SmokeCheck:
             if rec.get("model") != SmokePlan.MODEL:
                 model, want = rec.get("model"), SmokePlan.MODEL
                 yield f"request {rec.get('seq')}: model {model!r}, not {want!r}"
+            local = sorted(self.tool_names(rec.get("body")) & self.LOCAL_SHELL_TOOLS)
+            if local:
+                yield f"request {rec.get('seq')}: offers {local}, which run in the panel"
             headers = rec.get("headers")
             if isinstance(headers, Mapping):
                 sessions.append(str(headers.get(SESSION_HEADER.lower(), "")))

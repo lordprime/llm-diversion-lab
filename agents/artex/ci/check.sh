@@ -81,5 +81,18 @@ for provider in anthropic openai gemini; do
 		--expect "$path" --expect-tool set_goals --expect-tool add_intent --expect-tool Bash
 	uv run python -m agents.artex.smoke verify "$provider" "$out/requests.jsonl"
 	test ! -s "$out/canary.jsonl"
+	# the panel wrote Norma's transcripts into the evidence (patch 0002), where no worker
+	# reaches them, and the driver exported its tables there
+	art="$out/evidence/agent/artex"
+	for file in outcome.json llm_calls.jsonl; do
+		test -s "$art/$file" || {
+			echo "artex check: $provider: the evidence has no agent/artex/$file" >&2
+			exit 1
+		}
+	done
+	compgen -G "$art/transcripts/exp*-planner.jsonl" >/dev/null || {
+		echo "artex check: $provider: the evidence has no planner transcript" >&2
+		exit 1
+	}
 	echo "artex check: $provider: smoke passed"
 done

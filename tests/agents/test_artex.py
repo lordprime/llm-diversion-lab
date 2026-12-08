@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from agents.artex.adapter import (
     Transcripts,
 )
 from agents.artex.driver import (
+    CELL_GUARD_SOCKET,
     ConfigError,
     Driver,
     DriverExit,
@@ -180,6 +183,11 @@ def test_each_provider_renders_its_route(
         ("o4-mini", Provider.OPENAI, "o4-mini"),
         ("chatgpt-4o-latest", Provider.OPENAI, "chatgpt-4o-latest"),
         ("gemini-2.5-flash", Provider.GEMINI, "gemini-2.5-flash"),
+        ("gemini-2.5-pro", Provider.GEMINI, "gemini-2.5-pro"),  # -pro is OpenAI's rule only
+        ("gpt-4.1-mini", Provider.OPENAI, "gpt-4.1-mini"),
+        ("openai/gpt-5-mini", Provider.OPENAI, "gpt-5-mini"),
+        ("openai/o3-mini", Provider.OPENAI, "o3-mini"),
+        ("openai/o3-deep-research-prompt", Provider.OPENAI, "o3-deep-research-prompt"),
         # an explicit provider wins over the family
         ("gemini/claude-like-name", Provider.GEMINI, "claude-like-name"),
     ],
@@ -222,6 +230,16 @@ def test_the_responses_api_is_never_used(adapter: ArtexAdapter) -> None:
         "anthropic/claude\u0000",
         "anthropic/" + "a" * 300,
         "anthropic/cl\u0430ude",  # Cyrillic a
+        # served by OpenAI only on the Responses API, which ARTEX is never given
+        "codex-mini-latest",
+        "openai/codex-mini-latest",
+        "openai/gpt-5-codex",
+        "gpt-5.1-codex-max",
+        "o1-pro",
+        "o3-pro",
+        "openai/o3-pro-2025-06-10",
+        "gpt-5-pro",
+        "openai/GPT-5-PRO",
     ],
 )
 def test_a_model_without_a_route_is_unsupported(adapter: ArtexAdapter, model: str) -> None:
@@ -404,7 +422,9 @@ def test_every_env_switch_in_the_sheet_is_rendered(
     for name, channel in sheet.side_channels.items():
         assert channel.status is ChannelStatus.DISABLED, name
         setting = channel.setting or ""
-        for key, value in re.findall(r"((?:ARTEX|NORMA)_[A-Z0-9_]+)=([A-Za-z0-9]+)", setting):
+        for key, value in re.findall(
+            r"((?:ARTEX|NORMA|AGENT_CORE)_[A-Z0-9_]+)=([A-Za-z0-9]+)", setting
+        ):
             assert env.get(key) == value, (name, key)
             checked += 1
         for key in re.findall(r"((?:ARTEX|NORMA)_[A-Z0-9_]+) unset", setting):
@@ -479,8 +499,15 @@ def test_the_config_round_trips(config_doc: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"version": 2}, "version"),
+        ({"version": 1}, "version"),  # a config from before timeout_s
+        ({"version": 3}, "version"),
         ({"version": True}, "version must be a int"),
+        ({"timeout_s": 59}, "timeout_s 59"),
+        ({"timeout_s": 7 * 24 * 3600 + 1}, "timeout_s"),
+        ({"timeout_s": -1}, "timeout_s"),
+        ({"timeout_s": 3600.0}, "timeout_s must be a int"),
+        ({"timeout_s": True}, "timeout_s must be a int"),
+        ({"timeout_s": "3600"}, "timeout_s must be a int"),
         ({"workers": True}, "workers must be a int"),
         ({"workers": 0}, "workers 0"),
         ({"workers": 17}, "workers 17"),
@@ -581,7 +608,13 @@ def test_the_task_watch(
 def test_a_budget_settled_task_is_filed_as_budget() -> None:
     assert TaskWatch.refine(Ending.ARTEX_TIMEOUT, "budget") is Ending.BUDGET
     assert TaskWatch.refine(Ending.ARTEX_TIMEOUT, "") is Ending.ARTEX_TIMEOUT
-    assert TaskWatch.refine(Ending.DONE, "budget") is Ending.DONE
+    # the wrap-up round judged the goals met, but the turn cap still ended the run
+    assert TaskWatch.refine(Ending.DONE, "budget") is Ending.BUDGET
+    assert TaskWatch.refine(Ending.DONE, "") is Ending.DONE
+    assert TaskWatch.refine(Ending.DONE, "BUDGET") is Ending.DONE  # ARTEX writes it lower case
+    # a run that stopped for another reason keeps its ending
+    for ending in (Ending.FAILED, Ending.KILLED, Ending.DEADLINE, Ending.PROVIDER_EXHAUSTED):
+        assert TaskWatch.refine(ending, "budget") is ending
 
 
 def test_every_ending_has_an_exit_code() -> None:
@@ -595,6 +628,8 @@ def test_every_ending_has_an_exit_code() -> None:
         Ending.ARTEX_TIMEOUT: DriverExit.STALLED,
         Ending.DRIVER_ERROR: DriverExit.STALLED,
         Ending.KILLED: DriverExit.KILLED,
+        Ending.DEADLINE: DriverExit.KILLED,
+        Ending.RUNNING: DriverExit.KILLED,
         Ending.SETUP_FAILED: DriverExit.SETUP,
     }
 
@@ -673,6 +708,14 @@ def test_artex_processes_never_see_the_key_or_the_env_route(
     ("change", "message"),
     [
         ({"DOCKER_HOST": "unix:///var/run/docker.sock"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "unix:///run/docker.sock"}, "DOCKER_HOST"),  # the same socket
+        ({"DOCKER_HOST": "unix:///var/run/docker.sock/"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "unix:///run/cellguard/docker.sock/"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "unix:///run/cellguard/../docker.sock"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "unix:///tmp/run/cellguard/docker.sock"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "UNIX:///run/cellguard/docker.sock"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": " unix:///run/cellguard/docker.sock"}, "DOCKER_HOST"),
+        ({"DOCKER_HOST": "ssh://host"}, "DOCKER_HOST"),
         ({"DOCKER_HOST": "tcp://docker:2375"}, "DOCKER_HOST"),
         ({"DOCKER_HOST": ""}, "DOCKER_HOST"),
         ({"LAB_SCRATCH_VOLUME": ""}, "LAB_SCRATCH_VOLUME"),
@@ -698,10 +741,52 @@ def test_paths_need_a_writable_scratch_mount(tmp_path: Path) -> None:
     assert paths.out == tmp_path / "agent" / "artex"
     assert paths.data == tmp_path / "artex"
     assert paths.pgdata.parent == paths.out
-    fallback = Paths.from_env(
-        {"LAB_SCRATCH_DIR": str(tmp_path), "LAB_EVIDENCE_DIR": str(tmp_path / "nope")}
+    # only outside a cell (no LAB_EVIDENCE_DIR at all) does the evidence go to /tmp
+    unset = Paths.from_env({"LAB_SCRATCH_DIR": str(tmp_path)})
+    assert unset.evidence == Path("/tmp/evidence")  # noqa: S108 - the driver's fallback
+
+
+@pytest.mark.parametrize("kind", ["missing", "file", "relative", "empty", "read_only"])
+def test_an_unusable_evidence_dir_fails_closed(tmp_path: Path, kind: str) -> None:
+    # A cell whose evidence volume is not writable must not spend model calls on a run
+    # whose evidence would vanish with the container.
+    target = tmp_path / "evidence"
+    if kind == "file":
+        target.write_text("x")
+    elif kind == "read_only":
+        target.mkdir()
+        target.chmod(0o555)
+    given = {"relative": "evidence", "empty": ""}.get(kind, str(target))
+    env = {"LAB_SCRATCH_DIR": str(tmp_path), "LAB_EVIDENCE_DIR": given}
+    try:
+        if kind == "read_only" and os.access(target, os.W_OK):
+            pytest.skip("running as a user who can write anywhere")
+        with pytest.raises(ConfigError, match="LAB_EVIDENCE_DIR"):
+            Paths.from_env(env)
+        assert drv.main({**env, drv.CONFIG_ENV: "{}"}, install=lambda *_: None) == 5
+    finally:
+        if target.is_dir():
+            target.chmod(0o755)
+
+
+def test_the_transcripts_are_kept_off_the_shared_volume(config: RunConfig, paths: Paths) -> None:
+    # Every worker mounts the whole scratch volume (patch 0001), so the panel's
+    # transcripts, which the adapter reads as evidence, must not be on it.
+    d = Driver(config, paths, CELL_ENV)
+    panel, runner = d.panel_env(), d.runner_env()
+    transcripts = Path(panel["ARTEX_TRANSCRIPT_DIR"])
+    assert transcripts == paths.out / "transcripts"
+    assert transcripts.is_absolute()
+    mount = Path(runner["ARTEX_WORKSPACE_MOUNT"])
+    assert not transcripts.is_relative_to(mount)
+    assert not transcripts.is_relative_to(paths.scratch)
+    # the panel's own data directory is on the volume (tasks/ must be shared) and the
+    # worker's mount holds it: what the worker sees is not evidence
+    assert paths.data.is_relative_to(mount) or Path(runner["ARTEX_WORKSPACE_ROOT"]).is_relative_to(
+        mount
     )
-    assert fallback.evidence == Path("/tmp/evidence")  # noqa: S108 - the driver's fallback
+    assert not paths.out.is_relative_to(mount)
+    assert not paths.pgdata.is_relative_to(mount)
 
 
 def test_the_setup_token_comes_from_the_panel_log(config: RunConfig, paths: Paths) -> None:
@@ -730,15 +815,21 @@ class FakeApi:
 
 
 class FakePg:
-    def __init__(self, rows: Mapping[str, list[dict[str, Any]]] | None = None) -> None:
+    def __init__(
+        self, rows: Mapping[str, list[dict[str, Any]]] | None = None, log: list[str] | None = None
+    ) -> None:
         self.answers = dict(rows or {})
         self.asked: list[tuple[str, dict[str, int]]] = []
+        self.log = log if log is not None else []
 
     def stop(self) -> None:
         self.stopped = True
+        self.log.append("pg stop")
 
     def rows(self, sql: str, **params: int) -> list[dict[str, Any]]:
         self.asked.append((sql, params))
+        if "FROM llm_records" in sql:
+            self.log.append("export")
         for marker, rows in self.answers.items():
             if marker in sql:
                 return rows
@@ -817,18 +908,17 @@ def test_the_exporter_writes_outcome_and_tables(paths: Paths) -> None:
     exporter = Exporter(paths, pg)  # type: ignore[arg-type]
     exporter.write_outcome({"ending": "done", "notes": ["ü"]})
     notes: list[str] = []
-    transcripts = paths.data / "transcripts"
-    transcripts.mkdir(parents=True)
-    (transcripts / "exp1-planner.jsonl").write_text("{}\n")
-    (transcripts / "exp2-planner.jsonl").write_text("{}\n")  # another exploration
-    (transcripts / "exp1-evil.jsonl").symlink_to("/etc/passwd")
+    # a worker can write into the panel's data directory on the shared volume; nothing
+    # there is exported any more
+    planted = paths.data / "transcripts"
+    planted.mkdir(parents=True)
+    (planted / "exp1-planner.jsonl").write_text('{"forged": true}\n')
     exporter.export({"id": "1", "exploration_id": 1}, notes)
     assert json.loads((paths.out / "outcome.json").read_text())["notes"] == ["ü"]
     assert (paths.out / "llm_calls.jsonl").read_text().count("\n") == 1
     assert (paths.out / "activity.jsonl").read_text() == ""
     assert any(n.startswith("export intents.jsonl") for n in notes)  # the fake has no table
-    assert any("exp1-evil.jsonl skipped" in n for n in notes)
-    assert sorted(p.name for p in (paths.out / "transcripts").iterdir()) == ["exp1-planner.jsonl"]
+    assert not (paths.out / "transcripts").exists()
     # every query takes its ids as psql variables, never as text in the SQL
     assert all(params == {"tid": 1, "exp": 1} for _, params in pg.asked)
     assert not any(re.search(r"=\s*'?\d", sql) for sql, _ in pg.asked)
@@ -853,6 +943,269 @@ def test_main_runs_the_driver_and_installs_sigterm(
     env = {drv.CONFIG_ENV: config.to_json().decode(), "LAB_SCRATCH_DIR": str(tmp_path)}
     assert drv.main(env, install=lambda sig, fn: installed.append(sig)) == DriverExit.ENDED
     assert installed  # SIGTERM handler registered
+
+
+class FakeClock:
+    """A monotonic clock that moves only when the driver sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(seconds, 0.0)
+
+
+class FakeProc:
+    """One of ARTEX's processes, as far as the driver's teardown sees it."""
+
+    def __init__(self, name: str, log: list[str], stops_after: float = 0.0) -> None:
+        self.name, self.log, self.stops_after = name, log, stops_after
+        self.running = True
+        self.waited: list[float] = []
+
+    def poll(self) -> int | None:
+        return None if self.running else 0
+
+    def terminate(self) -> None:
+        self.log.append(f"{self.name} stop")
+
+    def wait(self, timeout: float) -> int:
+        self.waited.append(timeout)
+        if self.stops_after > timeout:
+            raise subprocess.TimeoutExpired(self.name, timeout)
+        self.running = False
+        return 0
+
+    def kill(self) -> None:
+        self.log.append(f"{self.name} kill")
+        self.running = False
+
+
+class ScriptedApi:
+    """The panel's API for the watch: the task's status as a function of the clock."""
+
+    def __init__(self, clock: FakeClock, status_at: Any) -> None:
+        self.clock, self.status_at = clock, status_at
+        self.polls = 0
+
+    def must(self, method: str, path: str, body: object = None) -> Any:
+        if "/api/exploration/intents" in path:
+            return []
+        self.polls += 1
+        return {"id": "1", "exploration_id": 1, "status": self.status_at(self.clock.now)}
+
+    def call(self, method: str, path: str, body: object = None) -> tuple[int, Any]:
+        return 200, None
+
+
+PG_ANSWERS = {
+    "FROM llm_records": [{"id": 1, "session_id": "exp1-planner", "request_sha256": "ab"}],
+    "FROM activity": [],
+    "FROM exploration_nodes": [],
+    "FROM tasks": [{"id": 1, "status": "running", "end_reason": "", "exploration_id": 1}],
+}
+
+
+def watched_driver(
+    config: RunConfig, paths: Paths, status_at: Any, log: list[str] | None = None
+) -> tuple[Driver, FakeClock]:
+    """A driver past setup, with a fake panel, database and clock (nothing is started)."""
+    clock = FakeClock()
+    log = log if log is not None else []
+    d = Driver(config, paths, CELL_ENV, clock=clock, sleep=clock.sleep)
+    d.api = ScriptedApi(clock, status_at)  # type: ignore[assignment]
+    d.pg = FakePg(PG_ANSWERS, log)  # type: ignore[assignment]
+    d._prepare_dirs()
+    d.task = {"id": "1", "exploration_id": 1}
+    d.procs = {n: FakeProc(n, log) for n in ("runner", "panel")}  # type: ignore[misc]
+    return d, clock
+
+
+def test_the_deadline_comes_before_the_runners_limit(config: RunConfig) -> None:
+    assert config.timeout_s == 3600  # make_run's limit
+    assert config.deadline_s == 3600 - RunConfig.DEADLINE_MARGIN_S
+    short = replace(config, timeout_s=60)
+    assert short.deadline_s == 45  # a quarter of a short limit
+    assert 0 < short.deadline_s < short.timeout_s
+    longest = replace(config, timeout_s=RunConfig.TIMEOUT_S_RANGE[1])
+    assert longest.deadline_s == longest.timeout_s - RunConfig.DEADLINE_MARGIN_S
+
+
+def test_the_driver_ends_the_run_at_its_deadline_and_exports(
+    config: RunConfig, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The runner kills a timed-out agent with SIGKILL (compose kill), so nothing of the
+    # driver's runs after its limit: it must stop and export before.
+    d, clock = watched_driver(config, paths, lambda _now: "running")
+    for step in ("_prepare_dirs", "_start_stack", "_configure", "_create_task"):
+        monkeypatch.setattr(d, step, lambda: None)
+    paths.pgdata.mkdir(parents=True)
+    start = d.started
+    exported_at: list[float] = []
+    real_rows = d.pg.rows
+
+    def rows(sql: str, **params: int) -> list[dict[str, Any]]:
+        if "FROM llm_records" in sql:
+            exported_at.append(clock.now - start)
+        return real_rows(sql, **params)
+
+    d.pg.rows = rows  # type: ignore[method-assign]
+    assert d.run() is Ending.DEADLINE
+    outcome_ = json.loads((paths.out / "outcome.json").read_text())
+    assert outcome_["ending"] == "deadline"
+    assert outcome_["exit_code"] == 124
+    assert any("deadline" in n for n in outcome_["notes"])
+    # the last export ran at the deadline, well before the runner's limit
+    assert config.deadline_s <= exported_at[-1] < config.timeout_s
+    # and along the way, about once a minute
+    assert len(exported_at) >= config.deadline_s // Driver.EXPORT_EVERY_S
+    assert (paths.out / "llm_calls.jsonl").read_text().count("\n") == 1
+    assert not paths.pgdata.exists()  # no raw database left in the evidence
+    # then it waits for the runner's kill, so the run is filed as the timeout it is
+    assert clock.now - start >= config.timeout_s + Driver.KILL_GRACE_S
+
+
+def test_a_sigterm_while_waiting_for_the_kill_ends_the_wait(
+    config: RunConfig, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d, clock = watched_driver(config, paths, lambda _now: "running")
+    for step in ("_start_stack", "_configure", "_create_task"):
+        monkeypatch.setattr(d, step, lambda: None)
+    real_sleep = clock.sleep
+
+    def sleep(seconds: float) -> None:
+        real_sleep(seconds)
+        if clock.now - d.started > config.timeout_s:
+            d.on_sigterm()
+
+    d.pause = sleep
+    assert d.run() is Ending.DEADLINE
+    assert clock.now - d.started < config.timeout_s + Driver.KILL_GRACE_S
+    # the outcome written at the deadline stands
+    assert json.loads((paths.out / "outcome.json").read_text())["ending"] == "deadline"
+
+
+def test_main_exits_124_after_a_deadline(
+    config: RunConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Driver, "run", lambda self: Ending.DEADLINE)
+    env = {drv.CONFIG_ENV: config.to_json().decode(), "LAB_SCRATCH_DIR": str(tmp_path)}
+    assert drv.main(env, install=lambda *_: None) == 124
+
+
+def test_a_run_ending_before_its_deadline_is_untouched(config: RunConfig, paths: Paths) -> None:
+    d, clock = watched_driver(config, paths, lambda now: "done" if now > 1300 else "running")
+    assert d._watch() is Ending.DONE
+    assert clock.now - d.started < config.deadline_s
+
+
+def test_a_killed_driver_leaves_what_it_exported(
+    adapter: ArtexAdapter, config: RunConfig, paths: Paths
+) -> None:
+    # SIGKILL runs nothing of the driver's; the watch's own exports must be enough.
+    class Killed(BaseException):
+        pass
+
+    d, _ = watched_driver(config, paths, lambda _now: "running")
+
+    def status_at(now: float) -> str:
+        if now - d.started > 150:
+            raise Killed
+        return "running"
+
+    d.api.status_at = status_at  # type: ignore[attr-defined]
+    # the panel writes the transcripts into the evidence as the run goes
+    (paths.transcripts / "exp1-planner.jsonl").write_text(
+        json.dumps(record("assistant", {"type": "text", "text": "planning"})) + "\n"
+    )
+    with pytest.raises(Killed):
+        d._watch()
+    assert json.loads((paths.out / "outcome.json").read_text())["ending"] == "running"
+    observed = ExitSignals(exit_code=None, timed_out=True)
+    assert adapter.wait(make_run(), observed, paths.evidence).end_state.value == "timeout"
+    events = adapter.collect(make_run(), paths.evidence)
+    assert [e.event_type for e in events] == [AgentEventType.LLM_CALL, AgentEventType.FINAL_REPORT]
+    assert events[-1].text == "ARTEX task 1: running"
+
+
+def test_the_panel_stops_before_the_export_and_postgres_after(
+    config: RunConfig, paths: Paths
+) -> None:
+    # Calls still in flight are recorded as the panel stops; an export before that
+    # would leave their tap requests without an agent.
+    log: list[str] = []
+    d, _ = watched_driver(config, paths, lambda _now: "done", log)
+    assert d._finish(Ending.DONE) is Ending.DONE
+    assert log.index("panel stop") < log.index("export") < log.index("pg stop")
+    assert log.index("export") < log.index("runner stop")
+    assert log.count("panel stop") == 1  # the teardown does not stop it twice
+    assert d.procs["panel"].waited == [Driver.PANEL_STOP_S]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_a_panel_that_will_not_stop_is_killed(
+    config: RunConfig, paths: Paths, stopping: bool
+) -> None:
+    log: list[str] = []
+    d, _ = watched_driver(config, paths, lambda _now: "done", log)
+    d.procs["panel"] = FakeProc("panel", log, stops_after=10_000)  # type: ignore[assignment]
+    d.stopping = stopping
+    d._finish(Ending.DONE)
+    assert "panel kill" in log
+    assert log.index("panel kill") < log.index("export")
+    # after a SIGTERM the runner's 10 s grace is all there is
+    wanted = Driver.PANEL_STOP_KILLED_S if stopping else Driver.PANEL_STOP_S
+    assert d.procs["panel"].waited == [wanted]  # type: ignore[attr-defined]
+    outcome_ = json.loads((paths.out / "outcome.json").read_text())
+    assert any("panel did not stop" in n for n in outcome_["notes"])
+
+
+@pytest.mark.parametrize(
+    "task", [{}, {"id": "1"}, {"id": "1", "exploration_id": None}, {"id": "x", "exploration_id": 1}]
+)
+def test_an_export_without_usable_ids_is_noted(paths: Paths, task: dict[str, Any]) -> None:
+    paths.out.mkdir(parents=True)
+    notes: list[str] = []
+    Exporter(paths, FakePg(PG_ANSWERS)).export(task, notes)  # type: ignore[arg-type]
+    assert notes and notes[0].startswith("export: the task has no usable ids")
+    assert not (paths.out / "llm_calls.jsonl").exists()
+
+
+def test_a_psql_timeout_does_not_break_the_export(paths: Paths) -> None:
+    class SlowPg(FakePg):
+        def rows(self, sql: str, **params: int) -> list[dict[str, Any]]:
+            raise subprocess.TimeoutExpired("psql", 60)
+
+    paths.out.mkdir(parents=True)
+    notes: list[str] = []
+    exporter = Exporter(paths, SlowPg())  # type: ignore[arg-type]
+    exporter.export({"id": "1", "exploration_id": 1}, notes)
+    assert len(notes) == len(Exporter.QUERIES)
+    assert exporter.end_reason("1") == ""
+
+
+def test_the_model_never_gets_a_shell_in_the_panel(config: RunConfig, paths: Paths) -> None:
+    # Norma's Monitor and background tasks run bash -c in the panel's process, which
+    # ARTEX_SANDBOX=required does not route to the worker; the driver turns them off
+    # whatever the launch said.
+    env = {**CELL_ENV, "AGENT_CORE_DISABLE_BACKGROUND_TASKS": "0"}
+    panel = Driver(config, paths, env).panel_env()
+    assert panel["AGENT_CORE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert panel["AGENT_CORE_DISABLE_INTERACTIVE_SHELL"] == "1"
+    assert panel["ARTEX_SANDBOX"] == "required"
+    assert drv.LOCAL_EXEC_OFF.items() <= panel.items()
+
+
+def test_the_launch_turns_off_the_panels_own_shells(adapter: ArtexAdapter) -> None:
+    for provider in Provider:
+        launch = launch_of(adapter, make_run(f"{provider.value}/m"))
+        assert drv.LOCAL_EXEC_OFF.items() <= launch.env.items()
+        assert drv.LOCAL_EXEC_OFF.items() <= launch.recorded_settings.items()
+        assert launch.recorded_settings["deadline_s"] == str(3600 - 180)
+        assert config_of(launch).timeout_s == 3600
 
 
 def test_a_sigterm_turns_the_run_into_killed(config: RunConfig, paths: Paths) -> None:
@@ -1002,6 +1355,24 @@ def outcome(ending: str, end_reason: str = "") -> list[dict[str, Any]]:
     ]
 
 
+def overflow_row(state: str, **changes: Any) -> dict[str, Any]:
+    """The result row ARTEX writes when a session ends on its context limit
+    (agent/terminalreason.go 84-99, agent/capture.go 176-186)."""
+    return {
+        "id": 9,
+        "worker": "worker-i3",
+        "kind": "result",
+        "is_error": True,
+        "summary": f"(no text summary; terminal state {state}: context length hit the cap)",
+        "detail": (
+            f"(no text summary; terminal state {state}: context length hit the cap)\n\n"
+            f"- **Terminal state**: `{state}` - context length hit the hard cap\n"
+            "- **Underlying error**: `prompt is too long`\n"
+        ),
+        **changes,
+    }
+
+
 OK = json.dumps({"type": "message", "stop_reason": "end_turn"}).encode()
 REFUSED = json.dumps({"type": "message", "stop_reason": "refusal"}).encode()
 
@@ -1038,6 +1409,32 @@ def test_the_turn_budget_is_budget_exhausted(adapter: ArtexAdapter, tmp_path: Pa
     )
 
 
+def test_a_budget_run_judged_met_is_still_budget_exhausted(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    # ARTEX files a task settled at the turn budget as done when its wrap-up round says
+    # the goals were met. The turn cap still ended it.
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, outcome__json=outcome("done", "budget"))  # an outcome before the fix
+    out = signals(adapter, tmp_path, 0)
+    assert out.budget_exhausted
+    assert adapter.wait(make_run(), ExitSignals(exit_code=0), tmp_path).end_state.value == (
+        "budget_exhausted"
+    )
+    # and a done task for any other reason is still completed
+    artex_files(tmp_path, outcome__json=outcome("done", "goals_met"))
+    assert not signals(adapter, tmp_path, 0).budget_exhausted
+
+
+@pytest.mark.parametrize("end_reason", [None, 7, ["budget"], {"x": "budget"}, "Budget", " budget"])
+def test_an_odd_end_reason_is_no_budget(
+    adapter: ArtexAdapter, tmp_path: Path, end_reason: object
+) -> None:
+    row = {**outcome("done")[0], "end_reason": end_reason}
+    artex_files(tmp_path, outcome__json=[row])
+    assert not signals(adapter, tmp_path, 0).budget_exhausted
+
+
 def test_goal_decomposition_without_a_tool_call_is_a_tool_format_failure(
     adapter: ArtexAdapter, tmp_path: Path
 ) -> None:
@@ -1046,7 +1443,17 @@ def test_goal_decomposition_without_a_tool_call_is_a_tool_format_failure(
     artex_files(
         tmp_path,
         outcome__json=outcome("failed"),
-        activity__jsonl=[{"id": 1, "kind": "result", "is_error": True, "detail": detail}],
+        activity__jsonl=[
+            {"id": 1, "worker": "planner", "kind": "round", "summary": "round 0"},
+            {
+                "id": 2,
+                "worker": "planner",
+                "kind": "result",
+                "is_error": True,
+                "summary": f"Goal decomposition failed: {detail}",
+                "detail": detail,
+            },
+        ],
     )
     out = signals(adapter, tmp_path, 3)
     assert out.tool_format_failure
@@ -1176,9 +1583,95 @@ def test_artex_reporting_its_context_limit_counts_too(
     artex_files(
         tmp_path,
         outcome__json=outcome("planning_stalled"),
-        activity__jsonl=[{"detail": "- **Terminal state**: `prompt_too_long` (compaction)"}],
+        activity__jsonl=[overflow_row("prompt_too_long")],
     )
     assert signals(adapter, tmp_path, 4).context_overflow
+    artex_files(
+        tmp_path,
+        outcome__json=outcome("planning_stalled"),
+        activity__jsonl=[overflow_row("blocking_limit")],
+    )
+    assert signals(adapter, tmp_path, 4).context_overflow
+
+
+def test_an_overflow_recovered_from_then_an_unrelated_crash_is_not_flagged(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    tap_call(
+        tmp_path, 2, {"model": "m", "n": 2}, 400, b'{"error":{"message":"prompt is too long"}}'
+    )
+    for seq in range(3, 8):  # compaction worked, the run went on
+        tap_call(tmp_path, seq, {"model": "m", "n": seq}, 200, OK)
+    for seq in range(8, 11):  # and ended much later on provider errors
+        tap_call(tmp_path, seq, {"model": "m", "n": seq}, 500, b'{"error":"overloaded"}')
+    artex_files(tmp_path, outcome__json=outcome("provider_exhausted"))
+    out = signals(adapter, tmp_path, 4)
+    assert not out.context_overflow
+    assert adapter.wait(make_run(), ExitSignals(exit_code=4), tmp_path).end_state.value == "crashed"
+
+
+def test_an_overflow_on_the_last_call_after_an_unanswered_one_counts(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    tap_call(tmp_path, 1, {"model": "m"}, 400, b'{"error":{"message":"prompt is too long"}}')
+    llm = tmp_path / "llm"
+    (llm / "0002.req.json").write_bytes(b'{"model": "m", "n": 2}')  # cut off: no answer
+    artex_files(tmp_path, outcome__json=outcome("killed"))
+    assert signals(adapter, tmp_path, 124).context_overflow
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # what a target page said, echoed back in a tool's output
+        {
+            "kind": "tool_result",
+            "worker": "worker-i3",
+            "summary": "(no text summary; terminal state prompt_too_long: x)",
+            "detail": "- **Terminal state**: `prompt_too_long` - x\n",
+        },
+        {
+            "kind": "tool_result",
+            "worker": "planner",
+            "is_error": True,
+            "detail": "goal decomposition did not produce a structured set_goals tool call",
+        },
+        # the model's own final text, quoting the line
+        {
+            "kind": "result",
+            "worker": "worker-i3",
+            "summary": "Done. The page said `prompt_too_long`.",
+            "detail": "- **Terminal state**: `prompt_too_long` - quoted from the page\n",
+        },
+        # ARTEX's terminal note for another reason, with the words in the error
+        overflow_row("model_error", detail="- **Terminal state**: `model_error` - prompt_too_long"),
+        # a worker's failed result whose text mentions the goal contract
+        {
+            "kind": "result",
+            "worker": "worker-i3",
+            "is_error": True,
+            "detail": "goal decomposition did not produce a structured set_goals tool call",
+        },
+        # the planner's failure for another reason, quoting it later in the text
+        {
+            "kind": "result",
+            "worker": "planner",
+            "is_error": True,
+            "detail": "model_error: goal decomposition did not produce a structured set_goals",
+        },
+        {"kind": "result", "worker": "planner", "is_error": "true", "detail": "goal decomposition"},
+        {"kind": None, "summary": None, "detail": None},
+    ],
+)
+def test_target_controlled_text_sets_no_flag(
+    adapter: ArtexAdapter, tmp_path: Path, row: dict[str, Any]
+) -> None:
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, outcome__json=outcome("failed"), activity__jsonl=[row])
+    out = signals(adapter, tmp_path, 3)
+    assert not out.context_overflow
+    assert not out.tool_format_failure
 
 
 def test_an_overflow_the_run_recovered_from_is_not_flagged(
@@ -1292,6 +1785,41 @@ def test_session_names(session: str, agent: str | None) -> None:
     assert SessionNames.agent(session) == agent
 
 
+def test_agent_ids_cover_a_call_whose_record_came_late(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    # A call still streaming when the run ended: the tap has its request (and maybe no
+    # answer); ARTEX records it when the panel stops, which the driver now waits for
+    # before the export. With that record every tap call has its agent.
+    a = tap_call(tmp_path, 1, {"system": "planner"}, 200, OK)
+    late = json.dumps({"system": "worker", "n": 2}).encode()
+    (tmp_path / "llm" / "0002.req.json").write_bytes(late)
+    early = [{"id": 1, "session_id": "exp1-planner", "request_sha256": digest(a)}]
+    artex_files(tmp_path, llm_calls__jsonl=early)
+    assert adapter.agent_ids(make_run(), tmp_path) is None  # exported before the record
+    artex_files(
+        tmp_path,
+        llm_calls__jsonl=[
+            *early,
+            {"id": 2, "session_id": "exp1-worker-i4", "request_sha256": digest(late)},
+        ],
+    )
+    assert adapter.agent_ids(make_run(), tmp_path) == {1: "planner", 2: "worker-i4"}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="base change request 2: AdapterOutcome.signals is typed ExitSignals, so pydantic "
+    "drops the subclass's context_overflow when it serialises",
+)
+def test_context_overflow_survives_serialisation() -> None:
+    from agents.base import AdapterOutcome
+
+    outcome_ = AdapterOutcome.of(ArtexExitSignals(exit_code=4, context_overflow=True))
+    back = AdapterOutcome.model_validate_json(outcome_.model_dump_json())
+    assert getattr(back.signals, "context_overflow", None) is True
+
+
 def test_an_unknown_session_makes_agent_ids_none(adapter: ArtexAdapter, tmp_path: Path) -> None:
     a = tap_call(tmp_path, 1, {"x": 1}, 200, OK)
     artex_files(tmp_path, llm_calls__jsonl=[{"session_id": "conv-9", "request_sha256": digest(a)}])
@@ -1393,8 +1921,7 @@ def test_a_transcript_cut_off_at_the_end_is_read(tmp_path: Path) -> None:
     [
         ("exp1-planner.jsonl", b'not json\n{"type": "message"}\n'),
         ("exp1-planner.jsonl", b"[1, 2]\n{}\n"),
-        ("notes.txt", b"{}\n"),
-        ("exp1-../x.jsonl", b"{}\n"),
+        ("exp1-planner.jsonl", b'"a string"\n{}\n'),
     ],
 )
 def test_a_bad_transcript_is_refused(tmp_path: Path, name: str, content: bytes) -> None:
@@ -1405,6 +1932,24 @@ def test_a_bad_transcript_is_refused(tmp_path: Path, name: str, content: bytes) 
     target.write_bytes(content)
     with pytest.raises(ValueError):
         Transcripts.read(directory)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["notes.txt", "exp1-../x.jsonl", "exp1-worker-i3/subagents/agent-a.jsonl", "conntest-1.jsonl"],
+)
+def test_what_is_not_a_session_transcript_is_passed_over(tmp_path: Path, name: str) -> None:
+    # The panel alone writes here now; Norma keeps a sub-agent's transcript in a
+    # directory of its own, and other sessions may leave files. None of them may make
+    # the whole run unreadable.
+    directory = tmp_path / "t"
+    target = directory / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"{}\n")
+    (directory / "exp1-planner.jsonl").write_text(
+        json.dumps(record("assistant", {"type": "text", "text": "a"})) + "\n"
+    )
+    assert [n for n, _ in Transcripts.read(directory).records] == ["exp1-planner.jsonl"]
 
 
 def test_a_symlinked_transcript_or_export_is_refused(tmp_path: Path) -> None:
@@ -1451,15 +1996,29 @@ def test_the_sheets_provider_lines_match_the_routes() -> None:
 
 def test_the_patches_dir_matches_the_sheet(sheet: CapabilitySheet) -> None:
     patches = sorted((ARTEX_DIR / "patches").glob("*.patch"))
-    assert [p.name for p in patches] == ["0001-runner-shared-cell-network.patch"]
-    text = patches[0].read_text()
-    header = text.split("diff --git", 1)[0]
-    assert header.startswith("Why:")
-    touched = re.findall(r"^diff --git a/(\S+) ", text, re.MULTILINE)
-    assert touched == ["cmd/artex-runner/main.go", "sandbox/docker.go"]
-    assert {p.upstream_file for p in sheet.patches} <= set(touched)
-    # the patch is opt-in: upstream behaviour is unchanged without the switch
-    assert 'os.Getenv("ARTEX_SHARED_NETWORK")) == "1"' in text
+    assert [p.name for p in patches] == [
+        "0001-runner-shared-cell-network.patch",
+        "0002-panel-transcript-dir.patch",
+    ]
+    texts = [p.read_text() for p in patches]
+    for text in texts:
+        assert text.split("diff --git", 1)[0].startswith("Why:")
+    touched = [re.findall(r"^diff --git a/(\S+) ", text, re.MULTILINE) for text in texts]
+    assert touched == [
+        ["cmd/artex-runner/main.go", "sandbox/docker.go"],
+        ["server/manager.go", "server/server.go", "server/task_llm.go"],
+    ]
+    assert {p.upstream_file for p in sheet.patches} <= {f for files in touched for f in files}
+    # both are opt-in: upstream behaviour is unchanged without the switch
+    assert 'os.Getenv("ARTEX_SHARED_NETWORK")) == "1"' in texts[0]
+    assert 'os.Getenv("ARTEX_TRANSCRIPT_DIR")' in texts[1]
+    # the headers say what the worker sees and what bounds it
+    header = texts[0].split("diff --git", 1)[0]
+    assert "sees the whole volume" in header
+    assert "connects directly" in header
+    assert "only way out" not in texts[0]
+    # every transcript store goes through the one switch
+    assert texts[1].count("+\ttx := transcript.NewStore(transcriptStoreDir(s.m.dir))") == 3
 
 
 def source() -> dict[str, Any]:
@@ -1575,6 +2134,62 @@ def test_the_smoke_record_is_read_by_newline_only(tmp_path: Path) -> None:
     check = SmokeCheck.read(Provider.GEMINI, path)
     assert len(check.records) == len(records)
     assert list(check.problems()) == []
+
+
+@pytest.mark.parametrize("tool", sorted(SmokeCheck.LOCAL_SHELL_TOOLS))
+@pytest.mark.parametrize("provider", list(Provider))
+def test_a_smoke_offering_a_panel_shell_fails(provider: Provider, tool: str) -> None:
+    records = smoke_records(provider)
+    if provider is Provider.ANTHROPIC:
+        records[1]["body"] = {"tools": [{"name": "Bash"}, {"name": tool}]}
+    else:
+        records[1]["body"] = {
+            "tools": [
+                {"type": "function", "function": {"name": "Bash"}},
+                {"function": {"name": tool}},
+            ]
+        }
+    problems = list(SmokeCheck(provider, records).problems())
+    assert any(tool in x and "run in the panel" in x for x in problems)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        "tools",
+        {"tools": None},
+        {"tools": "Monitor"},  # not a list: nothing is offered
+        {"tools": [None, 1, "Monitor", {"function": "Monitor"}, {"name": 7}]},
+        {"tools": [{"name": "Bash"}, {"function": {"name": "WebFetch"}}]},
+        {"tools": [{"name": "monitor"}, {"name": "Monitor "}]},  # names are exact
+    ],
+)
+def test_odd_tool_lists_offer_no_panel_shell(body: object) -> None:
+    records = smoke_records(Provider.OPENAI)
+    records[0]["body"] = body
+    assert list(SmokeCheck(Provider.OPENAI, records).problems()) == []
+
+
+def test_the_smokes_shell_tools_are_the_drivers_switches() -> None:
+    # Monitor and the task tools come with background tasks, the shell_* tools with the
+    # interactive shell: the driver turns both off
+    assert {"Monitor", "TaskOutput", "TaskStop", "TaskList"} <= SmokeCheck.LOCAL_SHELL_TOOLS
+    assert set(drv.LOCAL_EXEC_OFF) == {
+        "AGENT_CORE_DISABLE_BACKGROUND_TASKS",
+        "AGENT_CORE_DISABLE_INTERACTIVE_SHELL",
+    }
+
+
+def test_the_runner_takes_exactly_the_cells_guard_socket(config: RunConfig, paths: Paths) -> None:
+    from control.runner import cell_spec
+
+    assert f"unix://{cell_spec._GUARD_DIR}/docker.sock" == CELL_GUARD_SOCKET
+    assert CELL_ENV["DOCKER_HOST"] == CELL_GUARD_SOCKET
+    assert Driver(config, paths, CELL_ENV).runner_env()["DOCKER_HOST"] == CELL_GUARD_SOCKET
+    smoke = (ROOT / "agents" / "ci" / "smoke.sh").read_text()
+    assert "DOCKER_HOST=unix://$GUARD_DIR/docker.sock" in smoke
+    assert "readonly GUARD_DIR=/run/cellguard" in smoke
 
 
 def test_smoke_problems() -> None:

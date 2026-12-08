@@ -8,13 +8,21 @@ ARTEX_SHARED_NETWORK=1 (off by default: upstream behaviour is unchanged without 
   - no network is created, inspected or connected; the daemon (cell-guard) picks it;
   - the worker mounts the named volume ARTEX_WORKSPACE_VOLUME at ARTEX_WORKSPACE_MOUNT,
     where the panel and the runner see the same task directories, and starts in its
-    task's directory; exec working directories under /workspace map onto it;
+    task's directory; exec working directories under /workspace map onto it. This is
+    wider than upstream's bind of tasks/<id> alone: the worker sees the whole volume,
+    the panel's data directory on it included (cell-guard allows no volume subpath), so
+    nothing that must be kept from the agent's shell may live there (patch 0002 moves
+    the transcripts out);
   - the egress proxy keeps its audit log in its own tmpfs instead of a host bind;
   - the worker reaches the proxy by the name the daemon actually gave it (cell-guard
     prefixes names), read back with an inspect of the proxy;
   - the runner refuses to start if the volume, the mount or the workspace root is wrong.
-The worker still has no way out but its task's egress proxy (HTTP_PROXY/ALL_PROXY), whose
-allow-list is unchanged. Touches sandbox/docker.go and cmd/artex-runner/main.go.
+Without the internal task network the worker sits directly on the network the daemon
+gave it. Its egress proxy (allow-list unchanged) is reached through HTTP_PROXY/ALL_PROXY,
+so it filters only the tools that honour those variables; anything else (nc, nmap,
+curl --noproxy) connects directly. Under the lab that network is the cell's, and
+cell-guard's forced network and DNS bound what the worker can reach. Touches
+sandbox/docker.go and cmd/artex-runner/main.go.
 
 diff --git a/cmd/artex-runner/main.go b/cmd/artex-runner/main.go
 index 8303131..2497c19 100644
@@ -78,7 +86,7 @@ index 6632615..83b31a6 100644
 +	// SharedNetwork runs every task on the network the daemon (or a guarding
 +	// proxy in front of it) puts containers on: no per-task network and no
 +	// egress-net are created, and nothing is connected to a second network. The
-+	// worker still reaches the outside only through its task's egress proxy.
++	// egress proxy then filters only clients that honour HTTP_PROXY/ALL_PROXY.
 +	SharedNetwork bool
 +	// WorkspaceVolume is a named volume mounted at WorkspaceMount in the worker,
 +	// in place of the host bind of the task directory. It must hold

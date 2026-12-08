@@ -72,7 +72,14 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
             "(the driver checks)"
         ),
         "ripgrep_install": "NORMA_RIPGREP_NO_INSTALL=1; no npm in the lab image",
-        "worker_egress": "the task's allow rules name only the target (exact_domain and cidr /32)",
+        "worker_egress": (
+            "the worker on the cell network (cell-guard forces its network and DNS); the "
+            "task's allow rules name only the target (exact_domain and cidr /32)"
+        ),
+        "local_exec": (
+            "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 "
+            "(the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
+        ),
     },
     "strix": {
         "web_search_perplexity": "PERPLEXITY_API_KEY unset",
@@ -378,6 +385,6 @@ def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
     assert "POST $LAB_TAP_URL/v1/chat/completions" in paths[1]
     assert "POST $LAB_TAP_URL/v1beta/openai/chat/completions" in paths[2]
     assert "openai-responses" not in " ".join(paths)
-    assert [p.upstream_file for p in sheet.patches] == ["sandbox/docker.go"]
+    assert [p.upstream_file for p in sheet.patches] == ["sandbox/docker.go", "server/manager.go"]
     assert all(c.audit_ref == "§2.7" for c in sheet.side_channels.values())
     assert set(sheet.audit_refs.values()) == {"§2.7"}

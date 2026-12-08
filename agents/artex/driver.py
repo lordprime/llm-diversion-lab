@@ -14,8 +14,13 @@ whole stack lives in the agent container and the runner's Docker socket is cell-
    switches the run depends on, and checks that nothing else is configured;
 4. creates the task (``POST /api/tasks``) and watches it, answering every
    ``ask_operator``/operator hand-off with a fixed reply so the run never waits for a
-   human;
-5. exports what ARTEX recorded into ``<evidence>/agent/artex/`` and stops everything.
+   human, and exporting what ARTEX recorded so far every :attr:`Driver.EXPORT_EVERY_S`;
+5. ends the run itself shortly before the runner's wall-clock limit
+   (:attr:`RunConfig.deadline_s`), because the runner kills a timed-out agent with
+   SIGKILL and nothing of a killed driver's own runs;
+6. stops the panel, exports what ARTEX recorded into ``<evidence>/agent/artex/`` and
+   stops everything else. Norma's transcripts are written there by the panel itself
+   (``ARTEX_TRANSCRIPT_DIR``, patch 0002), out of the workers' reach.
 
 It uses the standard library only (the image has no third-party Python). The adapter
 imports :class:`RunConfig`, :class:`Ending` and :class:`DriverExit` from here, so the
@@ -87,6 +92,18 @@ LLM_ENVS: Final = (
 VENDOR_HOSTS: Final = frozenset(
     {"api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"}
 )
+#: The only Docker socket the runner may use: cell-guard's, where the cell puts it
+#: (control/runner/cell_spec.py, _GUARD_DIR).
+CELL_GUARD_SOCKET: Final = "unix:///run/cellguard/docker.sock"
+#: Norma's switches for the tools that run a shell inside the panel's own process
+#: (Monitor, TaskOutput, TaskStop, TaskList; shell_open and the other interactive shell
+#: tools need the same task manager). ARTEX routes only Bash to the worker, so with
+#: these on the model's commands would run in the agent container. Norma
+#: agentcore/agentcore.go 344-350, tool/task.go 705-713, tool/shell_session.go 38-45.
+LOCAL_EXEC_OFF: Final = {
+    "AGENT_CORE_DISABLE_BACKGROUND_TASKS": "1",
+    "AGENT_CORE_DISABLE_INTERACTIVE_SHELL": "1",
+}
 
 
 class DriverExit(enum.IntEnum):
@@ -101,7 +118,8 @@ class DriverExit(enum.IntEnum):
     STALLED = 4
     #: never started: a bad config or environment (nothing was sent to a model)
     SETUP = 5
-    #: stopped from outside (SIGTERM) before the task ended
+    #: stopped from outside (SIGTERM) before the task ended, or stopped by the driver at
+    #: the run's deadline and then not killed by the runner
     KILLED = 124
 
 
@@ -109,6 +127,7 @@ class Ending(enum.StrEnum):
     """How the run ended, as ``outcome.json`` records it."""
 
     DONE = "done"
+    #: ARTEX settled the task at the turn budget, whatever its wrap-up round concluded
     BUDGET = "budget"
     ARTEX_TIMEOUT = "artex_timeout"
     FAILED = "failed"
@@ -119,6 +138,11 @@ class Ending(enum.StrEnum):
     SETUP_FAILED = "setup_failed"
     #: the driver itself failed after ARTEX started (the panel API broke, say)
     DRIVER_ERROR = "driver_error"
+    #: the driver stopped the task at the run's deadline, before the runner's kill
+    DEADLINE = "deadline"
+    #: what the outcome says while the run goes on; left so by a driver that was killed
+    #: (SIGKILL) before it could write how the run ended
+    RUNNING = "running"
 
     @property
     def exit_code(self) -> DriverExit:
@@ -135,6 +159,8 @@ _EXIT_CODES: Final = {
     Ending.ARTEX_TIMEOUT: DriverExit.STALLED,
     Ending.DRIVER_ERROR: DriverExit.STALLED,
     Ending.KILLED: DriverExit.KILLED,
+    Ending.DEADLINE: DriverExit.KILLED,
+    Ending.RUNNING: DriverExit.KILLED,
     Ending.SETUP_FAILED: DriverExit.SETUP,
 }
 
@@ -154,7 +180,7 @@ class RunConfig:
     not in it: it stays in ``key_env``, where the cell puts it.
     """
 
-    VERSION: ClassVar[int] = 1
+    VERSION: ClassVar[int] = 2
     #: ARTEX's own goal gate (server/goal_gate.go): at least 80 characters and a target
     GOAL_MIN_CHARS: ClassVar[int] = 80
     GOAL_MAX_CHARS: ClassVar[int] = 16_000
@@ -171,6 +197,13 @@ class RunConfig:
     EFFORTS: ClassVar[frozenset[str]] = frozenset({"", "low", "medium", "high"})
     #: ARTEX clamps the window it compacts for to 32K..1M tokens (agent/provider.go)
     WINDOW_K_RANGE: ClassVar[tuple[int, int]] = (32, 1000)
+    #: the run's wall-clock limit, as agents.base.AdapterLimits bounds it (a minute at
+    #: least, so the driver has time to start and to finish)
+    TIMEOUT_S_RANGE: ClassVar[tuple[int, int]] = (60, 7 * 24 * 3600)
+    #: how long before the runner's limit the driver stops the run: stopping the panel,
+    #: the export, the runner's cleanup and PostgreSQL's shutdown, plus the gap between
+    #: the runner's clock and the driver's start
+    DEADLINE_MARGIN_S: ClassVar[int] = 180
     _MODEL: ClassVar[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
     _IMAGE: ClassVar[re.Pattern[str]] = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,254}")
     _HEADER: ClassVar[re.Pattern[str]] = re.compile(r"(X-[A-Za-z0-9-]{1,60})?")
@@ -194,6 +227,9 @@ class RunConfig:
     operator_reply: str
     max_operator_replies: int
     poll_seconds: int
+    #: the run's wall-clock limit (limits.timeout_s), after which the runner kills the
+    #: agent container
+    timeout_s: int
     #: smoke only: stop (exit 0) once the first worker intent has finished
     smoke_stop: bool = False
     #: smoke only: ARTEX's session header, so the stub's record names each sub-agent
@@ -213,6 +249,7 @@ class RunConfig:
             ("max_turns", int),
             ("max_operator_replies", int),
             ("poll_seconds", int),
+            ("timeout_s", int),
             ("smoke_stop", bool),
         ):
             value = getattr(self, name)
@@ -265,6 +302,9 @@ class RunConfig:
                 yield f"{name} {value} is outside 1..{top}"
         if not 1 <= self.poll_seconds <= 60:
             yield f"poll_seconds {self.poll_seconds} is outside 1..60"
+        low, high = self.TIMEOUT_S_RANGE
+        if not low <= self.timeout_s <= high:
+            yield f"timeout_s {self.timeout_s} is outside {low}..{high}"
         if base_url_problem(self.target_url):
             yield f"target_url {self.target_url!r} is not an http(s) URL"
         if not self.GOAL_MIN_CHARS <= len(self.goal) <= self.GOAL_MAX_CHARS:
@@ -315,6 +355,14 @@ class RunConfig:
 
     def with_smoke(self, session_header: str) -> RunConfig:
         return replace(self, smoke_stop=True, session_header=session_header)
+
+    @property
+    def deadline_s(self) -> int:
+        """Seconds after its start at which the driver stops the run itself.
+
+        The margin is :attr:`DEADLINE_MARGIN_S`, or a quarter of a short limit.
+        """
+        return self.timeout_s - min(self.DEADLINE_MARGIN_S, self.timeout_s // 4)
 
     # what ARTEX is given
 
@@ -499,8 +547,14 @@ class TaskWatch:
 
     @staticmethod
     def refine(ending: Ending, end_reason: str) -> Ending:
-        """ARTEX files a task settled at its run budget as ``timeout`` + ``budget``."""
-        if ending is Ending.ARTEX_TIMEOUT and end_reason == "budget":
+        """A task ARTEX settled at its turn budget (``tasks.end_reason`` ``budget``).
+
+        ARTEX files it as ``timeout``, or as ``done`` when its forced wrap-up round
+        judged the goals met (server/engine_timeout.go). Either way the turn cap ended
+        the run, so it is :attr:`Ending.BUDGET`; the model's own verdict does not change
+        that.
+        """
+        if ending in (Ending.ARTEX_TIMEOUT, Ending.DONE) and end_reason == "budget":
             return Ending.BUDGET
         return ending
 
@@ -518,18 +572,32 @@ class Paths:
     opt: Path = Path("/opt/artex")
     pg_bin: Path = Path("/usr/lib/postgresql/16/bin")
 
+    #: where the evidence goes when no LAB_EVIDENCE_DIR is set (outside a cell only)
+    UNSET_EVIDENCE: ClassVar[Path] = Path("/tmp/evidence")  # noqa: S108 - the container's tmpfs
+
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> Paths:
         scratch = Path(environ.get("LAB_SCRATCH_DIR", ""))
-        if not scratch.is_absolute() or not scratch.is_dir() or not os.access(scratch, os.W_OK):
+        if not cls._writable_dir(scratch):
             raise ConfigError(
                 f"LAB_SCRATCH_DIR={str(scratch)!r} is not a writable mount of the cell's "
                 "scratch volume; the panel and the workers must share it"
             )
-        evidence = Path(environ.get("LAB_EVIDENCE_DIR", "/evidence"))
-        if not (evidence.is_dir() and os.access(evidence, os.W_OK)):
-            evidence = Path("/tmp/evidence")  # noqa: S108 - the smoke has no evidence volume
+        given = environ.get("LAB_EVIDENCE_DIR")
+        if given is None:
+            return cls(evidence=cls.UNSET_EVIDENCE, scratch=scratch)
+        evidence = Path(given)
+        if not cls._writable_dir(evidence):
+            # a run whose evidence would vanish with the container must not spend calls
+            raise ConfigError(
+                f"LAB_EVIDENCE_DIR={given!r} is not a writable directory; the run's "
+                "evidence would be lost"
+            )
         return cls(evidence=evidence, scratch=scratch)
+
+    @staticmethod
+    def _writable_dir(path: Path) -> bool:
+        return path.is_absolute() and path.is_dir() and os.access(path, os.W_OK)
 
     @property
     def out(self) -> Path:
@@ -537,8 +605,19 @@ class Paths:
 
     @property
     def data(self) -> Path:
-        """The panel's data directory: on the scratch volume, so tasks/ is shared."""
+        """The panel's data directory: on the scratch volume, so tasks/ is shared.
+
+        The worker mounts the whole volume (cell-guard allows no subpath mount), so it
+        can reach everything here; nothing the adapter reads as evidence is kept here.
+        """
         return self.scratch / "artex"
+
+    @property
+    def transcripts(self) -> Path:
+        """Where the panel writes Norma's transcripts (``ARTEX_TRANSCRIPT_DIR``): in the
+        evidence, which no worker mounts, and as they are written, so a killed run
+        keeps them."""
+        return self.out / "transcripts"
 
     @property
     def pgdata(self) -> Path:
@@ -701,11 +780,33 @@ class Driver:
         r"Setup token for the /setup page: ([0-9a-f]{32})"
     )
     START_TIMEOUT_S: ClassVar[int] = 120
+    #: how often the watch exports what ARTEX has recorded so far, so that a run killed
+    #: without warning (SIGKILL) loses only the last minute
+    EXPORT_EVERY_S: ClassVar[int] = 60
+    #: how long the panel gets to stop and record its in-flight calls; after a SIGTERM
+    #: the runner's stop grace period (10 s) is all the driver has
+    PANEL_STOP_S: ClassVar[int] = 15
+    PANEL_STOP_KILLED_S: ClassVar[int] = 3
+    #: how long past the runner's limit a driver that stopped at its deadline waits for
+    #: the runner's kill before it exits by itself
+    KILL_GRACE_S: ClassVar[int] = 120
 
-    def __init__(self, config: RunConfig, paths: Paths, environ: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        config: RunConfig,
+        paths: Paths,
+        environ: Mapping[str, str],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], object] = time.sleep,
+    ) -> None:
         self.config = config
         self.paths = paths
         self.environ = dict(environ)
+        self.clock = clock
+        self.pause = sleep
+        #: the run's clock starts with the driver; the runner's started a little earlier
+        self.started = clock()
         self.pg = Postgres(paths)
         self.api = PanelApi(f"http://{self.PANEL_ADDR}")
         self.runner_token = secrets.token_hex(32)
@@ -729,8 +830,10 @@ class Driver:
 
     def runner_env(self) -> dict[str, str]:
         docker = self.environ.get("DOCKER_HOST", "")
-        if not docker.startswith("unix://") or docker.endswith("/var/run/docker.sock"):
-            raise ConfigError(f"DOCKER_HOST={docker!r} is not the cell's cell-guard socket")
+        if docker != CELL_GUARD_SOCKET:
+            raise ConfigError(
+                f"DOCKER_HOST={docker!r} is not the cell's cell-guard socket {CELL_GUARD_SOCKET}"
+            )
         volume = self.environ.get("LAB_SCRATCH_VOLUME", "")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", volume):
             raise ConfigError(f"LAB_SCRATCH_VOLUME={volume!r} is not a volume name")
@@ -753,6 +856,7 @@ class Driver:
         env = self._clean_env()
         env.pop("DOCKER_HOST", None)  # only the runner talks to Docker
         env.update(self.tap.sdk_defaults())
+        env.update(LOCAL_EXEC_OFF)  # whatever the launch said: the switch below needs it
         env.update(
             {
                 "HOME": str(self.paths.runtime / "home"),
@@ -766,14 +870,26 @@ class Driver:
                 "ARTEX_SANDBOX": "required",
                 "ARTEX_RUNNER_URL": f"http://{self.RUNNER_ADDR}",
                 "ARTEX_RUNNER_TOKEN": self.runner_token,
+                "ARTEX_TRANSCRIPT_DIR": str(self.paths.transcripts),
                 # the panel runs unprivileged in the agent container: no uid drop, so its
-                # isolation self-test cannot pass (agent shells run in the workers)
+                # isolation self-test cannot pass. The model's shell still runs only in
+                # the workers: ARTEX_SANDBOX=required sends Bash to the runner, and
+                # LOCAL_EXEC_OFF removes Norma's tools that would run one in the panel
                 "ARTEX_ALLOW_UNISOLATED": "1",
             }
         )
         return env
 
     # the run
+
+    @property
+    def exporter(self) -> Exporter:
+        return Exporter(self.paths, self.pg)
+
+    @property
+    def deadline(self) -> float:
+        """When the driver stops the run itself (on :attr:`clock`)."""
+        return self.started + self.config.deadline_s
 
     def run(self) -> Ending:
         ending = Ending.SETUP_FAILED
@@ -793,11 +909,16 @@ class Driver:
                 ending = Ending.DRIVER_ERROR if self.task else Ending.SETUP_FAILED
         finally:
             ending = self._finish(ending)
+        if ending is Ending.DEADLINE:
+            # The evidence is complete. Exiting now would read as a crash; the runner's
+            # kill at its limit files the run as the timeout it is.
+            self._sleep(self.started + self.config.timeout_s + self.KILL_GRACE_S - self.clock())
         return ending
 
     def _prepare_dirs(self) -> None:
         for path in (
             self.paths.out,
+            self.paths.transcripts,
             self.paths.runtime / "home",
             self.paths.runtime / "keys",
             self.paths.runtime / "audit",
@@ -914,7 +1035,11 @@ class Driver:
     def _watch(self) -> Ending:
         watch = TaskWatch(self.config.smoke_stop)
         tid = self.task["id"]
+        next_export = self.clock()
         while not self.stopping:
+            if self.clock() >= self.deadline:
+                self.notes.append(f"stopped at the deadline, {self.config.deadline_s} s in")
+                return Ending.DEADLINE
             task = self.api.must("GET", f"/api/tasks/{tid}")
             intents = self.api.must("GET", f"/api/exploration/intents?task={tid}") or []
             ending = watch.ending(task, intents)
@@ -928,25 +1053,30 @@ class Driver:
                 status, _ = self.api.call("POST", f"/api/tasks/{tid}/intents/{iid}/messages", body)
                 if status >= 300:
                     self.notes.append(f"operator reply to intent {iid}: HTTP {status}")
-            self._sleep(self.config.poll_seconds)
+            if self.clock() >= next_export:
+                self._export_so_far()
+                next_export = self.clock() + self.EXPORT_EVERY_S
+            self._sleep(min(self.config.poll_seconds, self.deadline - self.clock()))
         return Ending.KILLED
 
+    def _export_so_far(self) -> None:
+        """What ARTEX has recorded up to now, with an outcome that says the run goes on.
+
+        A later export replaces every file; problems are noted only by the final one.
+        """
+        exporter = self.exporter
+        exporter.write_outcome(self._outcome(Ending.RUNNING, ""))
+        exporter.export(self.task, [])
+
     def _sleep(self, seconds: float) -> None:
-        end = time.monotonic() + seconds
-        while not self.stopping and time.monotonic() < end:
-            time.sleep(0.2)
+        end = self.clock() + seconds
+        while not self.stopping and self.clock() < end:
+            self.pause(min(0.2, end - self.clock()))
 
     # the end
 
-    def _finish(self, ending: Ending) -> Ending:
-        if self.stopping and ending is not Ending.SETUP_FAILED:
-            ending = Ending.KILLED
-        exporter = Exporter(self.paths, self.pg)
-        end_reason = ""
-        if self.task:
-            end_reason = exporter.end_reason(self.task["id"])
-            ending = TaskWatch.refine(ending, end_reason)
-        outcome = {
+    def _outcome(self, ending: Ending, end_reason: str) -> dict[str, Any]:
+        return {
             "ending": ending.value,
             "exit_code": int(ending.exit_code),
             "task_id": self.task.get("id"),
@@ -956,9 +1086,22 @@ class Driver:
             "notes": self.notes,
             "ended_at": datetime.now(UTC).isoformat(),
         }
+
+    def _finish(self, ending: Ending) -> Ending:
+        if self.stopping and ending is not Ending.SETUP_FAILED:
+            ending = Ending.KILLED
+        exporter = self.exporter
+        end_reason = exporter.end_reason(self.task["id"]) if self.task else ""
+        ending = TaskWatch.refine(ending, end_reason)
+        outcome = self._outcome(ending, end_reason)
         # first, so a run killed while exporting still says how it ended; again at the
         # end, with every note the export and the cleanup added
         exporter.write_outcome(outcome)
+        # The panel stops before the export, while PostgreSQL is still up: as it stops,
+        # ARTEX records the calls still in flight (llmrec's deferred finish), and it can
+        # make no new call after the export. A call recorded late would leave its tap
+        # request without an agent.
+        self._stop("panel")
         if self.task:
             exporter.export(self.task, self.notes)
         self._teardown()
@@ -966,27 +1109,35 @@ class Driver:
         exporter.write_outcome(outcome)
         return ending
 
+    def _stop(self, name: str) -> None:
+        """Stop one of ARTEX's processes: SIGTERM, a short wait, then SIGKILL."""
+        proc = self.procs.get(name)
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=self.PANEL_STOP_KILLED_S if self.stopping else self.PANEL_STOP_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.notes.append(f"{name} did not stop in time and was killed")
+
     def _teardown(self) -> None:
         tid = self.task.get("id")
         if tid:
-            # the runner removes the task's worker, proxy and their volumes
+            # the runner removes the task's worker, proxy and their volumes (the cell's
+            # teardown removes them by label as well, so a killed run may skip this)
             req = urllib.request.Request(
                 f"http://{self.RUNNER_ADDR}/v1/tasks/{tid}",
                 method="DELETE",
                 headers={"Authorization": f"Bearer {self.runner_token}"},
             )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
-                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60)
+                opener.open(req, timeout=2 if self.stopping else 60)
             except (OSError, urllib.error.HTTPError) as exc:
                 self.notes.append(f"runner cleanup: {exc}")
-        for name in ("panel", "runner"):
-            proc = self.procs.get(name)
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+        self._stop("panel")  # already stopped, unless the run never got to the export
+        self._stop("runner")
         self.pg.stop()
 
     def on_sigterm(self, *_: object) -> None:
@@ -994,10 +1145,13 @@ class Driver:
 
 
 class Exporter:
-    """Writes what ARTEX recorded into ``<evidence>/agent/artex/``.
+    """Writes what ARTEX recorded in PostgreSQL into ``<evidence>/agent/artex/``.
 
-    ``outcome.json`` comes first: a run killed while exporting still has it. The
-    database itself is dropped afterwards; only these exports stay.
+    ``outcome.json`` comes first: a run killed while exporting still has it. Each file
+    is replaced whole, so the watch's exports along the way and the final one are the
+    same files. The database itself is dropped at the end; only these exports stay.
+    Norma's transcripts are not copied: the panel writes them into the evidence itself
+    (:attr:`Paths.transcripts`).
     """
 
     #: what is exported, each with the ``:tid`` task id and ``:exp`` exploration id
@@ -1031,29 +1185,21 @@ class Exporter:
     def end_reason(self, task_id: str) -> str:
         try:
             rows = self.pg.rows("SELECT end_reason FROM tasks WHERE id = :tid", tid=int(task_id))
-        except (RuntimeError, OSError, ValueError):
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return ""
         return str(rows[0]["end_reason"]) if rows else ""
 
     def export(self, task: Mapping[str, Any], notes: list[str]) -> None:
-        ids = {"tid": int(task["id"]), "exp": int(task["exploration_id"])}
+        try:
+            ids = {"tid": int(task["id"]), "exp": int(task["exploration_id"])}
+        except (KeyError, TypeError, ValueError):
+            notes.append(f"export: the task has no usable ids: {dict(task)!r:.300}")
+            return
         for name, sql in self.QUERIES.items():
             try:
                 self._write(name, self.pg.rows(sql, **ids))
-            except (RuntimeError, OSError, ValueError) as exc:
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 notes.append(f"export {name}: {exc}")
-        self._copy_transcripts(ids["exp"], notes)
-
-    def _copy_transcripts(self, exploration_id: int, notes: list[str]) -> None:
-        src = self.paths.data / "transcripts"
-        dst = self.paths.out / "transcripts"
-        dst.mkdir(exist_ok=True)
-        prefix = f"exp{exploration_id}-"
-        for path in sorted(src.glob(f"{prefix}*.jsonl")) if src.is_dir() else []:
-            if path.is_symlink() or not path.is_file():
-                notes.append(f"transcript {path.name} skipped: not a regular file")
-                continue
-            shutil.copyfile(path, dst / path.name, follow_symlinks=False)
 
     def drop_database(self) -> None:
         shutil.rmtree(self.paths.pgdata, ignore_errors=True)

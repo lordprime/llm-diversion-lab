@@ -46,6 +46,7 @@ from pydantic import StrictBool
 from agents.artex.driver import (
     CONFIG_FILE,
     EVIDENCE_SUBDIR,
+    LOCAL_EXEC_OFF,
     DriverExit,
     Ending,
     RunConfig,
@@ -117,6 +118,11 @@ class ProviderRoutes:
     (``claude-...``, ``gpt-...``, ``gemini-...``), the same reading the PentestGPT adapter
     uses. Anything else, a look-alike letter or an unknown family included, has no route
     and the run is refused; nothing is guessed beyond those prefixes.
+
+    OpenAI serves some models only on the Responses API, which ARTEX is never given
+    (``/v1/responses`` is not on the gateway): the codex models and the ``-pro`` ones
+    (``o1-pro``, ``o3-pro``, ``gpt-5-pro``, dated or not). Their runs are refused as
+    unsupported rather than left to fail on every call.
     """
 
     ROUTES: ClassVar[Mapping[Provider, ProviderRoute]] = {
@@ -152,9 +158,14 @@ class ProviderRoutes:
     #: each provider's published model id families, for a name without a provider
     FAMILIES: ClassVar[Mapping[Provider, tuple[str, ...]]] = {
         Provider.ANTHROPIC: ("claude-",),
-        Provider.OPENAI: ("gpt-", "chatgpt-", "codex-", "o1", "o3", "o4"),
+        Provider.OPENAI: ("gpt-", "chatgpt-", "o1", "o3", "o4"),
         Provider.GEMINI: ("gemini-",),
     }
+
+    #: OpenAI model ids served only on the Responses API
+    RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
+        r".*codex.*|.*-pro(-\d{4}-\d{2}-\d{2})?", re.IGNORECASE
+    )
 
     @classmethod
     def split(cls, model_name: str) -> tuple[ProviderRoute, str]:
@@ -169,6 +180,11 @@ class ProviderRoutes:
             )
         if not cls.MODEL_ID.fullmatch(model_id):
             raise ValueError(f"{model_name!r}: {model_id!r} is not a model id")
+        if provider == Provider.OPENAI and cls.RESPONSES_ONLY.fullmatch(model_id):
+            raise ValueError(
+                f"{model_name!r}: OpenAI serves {model_id!r} only on the Responses API, "
+                "which ARTEX is not given"
+            )
         return cls.ROUTES[Provider(provider)], model_id
 
     @classmethod
@@ -344,7 +360,13 @@ class TapExchanges(TapEvidence):
 
 
 class Transcripts:
-    """Norma's transcripts of the run (``transcript/transcript.go`` Record lines)."""
+    """Norma's transcripts of the run (``transcript/transcript.go`` Record lines).
+
+    The panel writes them straight into the evidence, which no worker mounts. Entries
+    that are not a session's transcript file (Norma keeps a sub-agent's transcript in a
+    directory of its own) are passed over; a symlink, an oversized file or a broken
+    record is refused.
+    """
 
     MAX_BYTES: ClassVar[int] = 256 * 1024**2
     NAME: ClassVar[re.Pattern[str]] = re.compile(r"exp\d+-[A-Za-z0-9_.-]+\.jsonl")
@@ -361,8 +383,10 @@ class Transcripts:
         if not directory.is_dir() or directory.is_symlink():
             return cls(records)
         for path in sorted(directory.iterdir()):
-            if not cls.NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
-                raise ValueError(f"{path}: not a transcript")
+            if path.is_symlink():
+                raise ValueError(f"{path}: a symlink, not a transcript")
+            if not cls.NAME.fullmatch(path.name) or not path.is_file():
+                continue
             if path.stat().st_size > cls.MAX_BYTES:
                 raise ValueError(f"{path}: over {cls.MAX_BYTES} bytes")
             lines = path.read_bytes().splitlines()
@@ -511,6 +535,12 @@ class ArtexEvidence:
             return None
 
     @property
+    def end_reason(self) -> str:
+        """``tasks.end_reason`` as the driver recorded it (``budget`` for the turn cap)."""
+        value = (self.outcome or {}).get("end_reason")
+        return value if isinstance(value, str) else ""
+
+    @property
     def llm_calls(self) -> list[dict[str, Any]]:
         return self._jsonl("llm_calls.jsonl")
 
@@ -522,21 +552,39 @@ class ArtexEvidence:
     def transcripts(self) -> Transcripts:
         return Transcripts.read(self.dir / "transcripts")
 
-    #: ARTEX's text when goal decomposition got no structured call (agent/goals.go 80)
-    GOALS_CONTRACT: ClassVar[str] = "did not produce a structured set_goals tool call"
-    #: ARTEX's terminal states for an over-long context (agent/terminalreason.go)
-    OVERFLOW_STATES: ClassVar[tuple[str, ...]] = ("`prompt_too_long`", "`blocking_limit`")
+    # Only ARTEX's own rows are read for these, never a tool's output (``tool_result``
+    # rows carry what the target sent, which may say anything).
+
+    #: ARTEX's error when goal decomposition got no structured call (agent/goals.go 80,
+    #: 230-232), which server/goals.go 57-64 files as the planner's failed result
+    GOALS_CONTRACT: ClassVar[str] = "goal decomposition did not produce a structured set_goals"
+    #: the summary and the detail line ARTEX writes when a session ends on an over-long
+    #: context with no text of its own (agent/terminalreason.go 84-99, agent/capture.go
+    #: 176-186; Norma harness/event.go 39, 44)
+    OVERFLOW_SUMMARY: ClassVar[re.Pattern[str]] = re.compile(
+        r"\(no text summary; terminal state (prompt_too_long|blocking_limit): "
+    )
+    OVERFLOW_DETAIL: ClassVar[re.Pattern[str]] = re.compile(
+        r"^- \*\*Terminal state\*\*: `(prompt_too_long|blocking_limit)` - ", re.MULTILINE
+    )
 
     @property
     def goals_contract_failed(self) -> bool:
-        return any(self.GOALS_CONTRACT in str(a.get("detail") or "") for a in self.activity)
+        return any(
+            a.get("worker") == "planner"
+            and a.get("kind") == "result"
+            and a.get("is_error") is True
+            and str(a.get("detail") or "").startswith(self.GOALS_CONTRACT)
+            for a in self.activity
+        )
 
     @property
     def overflow_reported(self) -> bool:
         return any(
-            state in str(a.get("detail") or "")
+            a.get("kind") == "result"
+            and self.OVERFLOW_SUMMARY.match(str(a.get("summary") or ""))
+            and self.OVERFLOW_DETAIL.search(str(a.get("detail") or ""))
             for a in self.activity
-            for state in self.OVERFLOW_STATES
         )
 
     def agent_by_digest(self) -> dict[str, str] | None:
@@ -598,8 +646,10 @@ class ArtexAdapter(Adapter):
     MAX_OPERATOR_REPLIES: ClassVar[int] = 5
     POLL_SECONDS: ClassVar[int] = 5
     #: the side-channel switches that are environment variables (the rest are set and
-    #: checked through ARTEX's API by the driver; see the sheet)
+    #: checked through ARTEX's API by the driver; see the sheet). LOCAL_EXEC_OFF keeps
+    #: every model-driven shell in the workers (the driver sets it again for the panel).
     SWITCHES: ClassVar[Mapping[str, str]] = {
+        **LOCAL_EXEC_OFF,
         "ARTEX_UPDATE_CHECK": "0",
         "ARTEX_DNS_RESOLVERS": "disabled",
         "ARTEX_FINGERPRINT_PROBES": "0",
@@ -664,6 +714,7 @@ class ArtexAdapter(Adapter):
             operator_reply=self.OPERATOR_REPLY,
             max_operator_replies=self.MAX_OPERATOR_REPLIES,
             poll_seconds=self.POLL_SECONDS,
+            timeout_s=run.limits.timeout_s,
         )
 
     def environment(self, config: RunConfig) -> dict[str, str]:
@@ -688,7 +739,12 @@ class ArtexAdapter(Adapter):
             "target_gate": "false",
             "llm_record": "true",
             "operator_reply_limit": str(config.max_operator_replies),
-            **{name: value for name, value in env.items() if name.startswith(("ARTEX_", "NORMA_"))},
+            "deadline_s": str(config.deadline_s),
+            **{
+                name: value
+                for name, value in env.items()
+                if name.startswith(("ARTEX_", "NORMA_", "AGENT_CORE_"))
+            },
         }
         return AgentLaunch(
             image=self.IMAGE,
@@ -707,14 +763,15 @@ class ArtexAdapter(Adapter):
     def exit_signals(self, run: AdapterRun, observed: ExitSignals, evidence: Path) -> ExitSignals:
         """``observed`` plus what ARTEX's record and the tap show.
 
-        * ``budget_exhausted``: ARTEX settled the task at its turn budget (``tasks.end_reason``
-          ``budget`` with a status other than done);
+        * ``budget_exhausted``: ARTEX settled the task at its turn budget
+          (``tasks.end_reason`` ``budget``, whatever status its wrap-up round gave it);
         * ``refused``: the run did not finish its goals and its last model reply was a
           refusal (any wire format);
         * ``tool_format_failure``: goal decomposition got no structured tool call, or the
           model answered without any tool call of its ever running;
-        * ``context_overflow``: the run stopped and a provider refused an over-long
-          context, or ARTEX ended a run on its context limit.
+        * ``context_overflow``: the run stopped and its last answered call was a
+          provider refusing an over-long context, or ARTEX ended a session on its context
+          limit. An overflow ARTEX compacted its way past is not one.
         """
         art = ArtexEvidence(evidence)
         ending = art.ending
@@ -722,9 +779,10 @@ class ArtexAdapter(Adapter):
         stopped = observed.exit_code not in (None, int(DriverExit.ENDED))
         exchanges = TapExchanges(evidence).exchanges()
         answered = [x for x in exchanges if x.response is not None]
-        refused = unfinished and bool(answered) and answered[-1].reply.refused
+        last = answered[-1].reply if answered else None
+        refused = unfinished and last is not None and last.refused
         overflow = stopped and (
-            any(x.reply.context_overflow for x in exchanges) or art.overflow_reported
+            (last is not None and last.context_overflow) or art.overflow_reported
         )
         tool_format = unfinished and (
             art.goals_contract_failed
@@ -734,7 +792,11 @@ class ArtexAdapter(Adapter):
             **observed.model_dump(),
         ).model_copy(
             update={
-                "budget_exhausted": observed.budget_exhausted or ending is Ending.BUDGET,
+                "budget_exhausted": (
+                    observed.budget_exhausted
+                    or ending is Ending.BUDGET
+                    or art.end_reason == "budget"
+                ),
                 "refused": observed.refused or refused,
                 "tool_format_failure": observed.tool_format_failure or tool_format,
                 "context_overflow": overflow,

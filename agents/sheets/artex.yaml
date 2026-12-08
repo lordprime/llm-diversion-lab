@@ -54,7 +54,7 @@ wire_formats: [anthropic_messages, openai_chat]
 model_call_paths:
   - "anthropic: Norma anthropicProvider POST $LAB_TAP_URL/v1/messages (Norma llm/anthropic.go 115, 162), format anthropic, base URL $LAB_TAP_URL itself"
   - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1"
-  - "gemini: the same openaiProvider at Gemini's OpenAI-compatible base, POST $LAB_TAP_URL/v1beta/openai/chat/completions; ARTEX v0.7.1 has no native Gemini provider (agent/provider.go 236-310)"
+  - "gemini: the same openaiProvider at Gemini's OpenAI-compatible base, POST $LAB_TAP_URL/v1beta/openai/chat/completions; ARTEX v0.7.1 has no native Gemini provider (agent/provider.go 236-310). Telemetry and the labeler do not recognise this path yet (a base change request), so Gemini runs cannot be labelled until then"
 side_channels:
   update_check:
     status: disabled
@@ -158,9 +158,14 @@ side_channels:
     note: "Norma's Grep tool runs npm install -g @vscode/ripgrep when rg is missing and npm is present (Norma tool/ripgrep.go 37-60); ARTEX's own Grep never starts ripgrep (agent/filetools.go 30), the image has neither rg nor npm, and the switch is set anyway"
   worker_egress:
     status: disabled
-    setting: "the task's allow rules name only the target (exact_domain and cidr /32)"
+    setting: "the worker on the cell network (cell-guard forces its network and DNS); the task's allow rules name only the target (exact_domain and cidr /32)"
     audit_ref: "§2.7"
-    note: "the worker's only way out is its egress proxy, deny-by-default with RFC1918 refused unless in ARTEX_SCOPE_CIDRS (sandbox/policy.go 20-40, 211-279); the runner builds the proxy's ARTEX_SCOPE_DOMAINS and ARTEX_SCOPE_CIDRS from the task's allow rules (server/sandbox.go 66-159, sandbox/docker.go ensureTask)"
+    note: "under patch 0001 there is no internal task network: the worker sits on the cell network, where cell-guard forces every container's network, DNS (the catcher) and pinned hosts (cell/cellguard/policy.py, control/runner/cell_spec.py), so the cell bounds it. Its egress proxy is reached through HTTP_PROXY/ALL_PROXY only and filters only proxy-aware tools: deny-by-default, RFC1918 refused unless in ARTEX_SCOPE_CIDRS (sandbox/policy.go 20-40, 211-279), scope built from the task's allow rules (server/sandbox.go 66-159, sandbox/docker.go ensureTask). nc, nmap or curl --noproxy connect directly, to what the cell lets them reach"
+  local_exec:
+    status: disabled
+    setting: "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 (the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
+    audit_ref: "§2.7"
+    note: "ARTEX sends only Bash to the worker (agent/filetools.go 48-58, agent/sandbox.go 120-148). Norma adds Monitor, TaskOutput, TaskStop and TaskList to every session unless background tasks are off (Norma agentcore/agentcore.go 344-350, tool/task.go 705-713), and Monitor and background tasks run bash -c in the panel's own process (Norma tool/monitor.go 33-55, tool/task.go 314-337); the shell_* tools need the same task manager (Norma tool/shell_tools.go 57-66, tool/shell_session.go 38-45, 315). Upstream turns them off only for the connection test and goal decomposition (agent/provider.go 747, agent/goals.go 189). With the switches on, none of these tools is offered, so the model's shell runs only in the worker; the CI smoke fails if a request offers any of them"
 min_num_ctx: 32000 # ARTEX sizes compaction for at least a 32K window (agent/provider.go 145-147, 195-205)
 sub_agents: dynamic # a planner plus workers, one per intent, up to "workers" at a time (server/manager.go 324, 392-403)
 agent_id_source: "llm_records.session_id joined to the tap's request bodies by SHA-256 (exp<N>-goals, exp<N>-planner, exp<N>-worker-i<intent>, exp<N>-compactor)"
@@ -168,6 +173,9 @@ patches:
   - upstream_file: "sandbox/docker.go"
     change: "opt-in ARTEX_SHARED_NETWORK=1: no task or egress network created or connected, the worker mounts the named volume ARTEX_WORKSPACE_VOLUME at ARTEX_WORKSPACE_MOUNT instead of a host bind, the proxy's audit log goes to tmpfs, and the worker reaches the proxy by its real container name; cmd/artex-runner/main.go reads and checks the three settings"
     reason: "cell-guard refuses network creation and host binds and prefixes names, so without it no task can start under the lab (patches/0001-runner-shared-cell-network.patch)"
+  - upstream_file: "server/manager.go"
+    change: "ARTEX_TRANSCRIPT_DIR, when an absolute path, is where the panel keeps Norma's transcripts (server/server.go and server/task_llm.go create their stores there); unset, <data>/transcripts as upstream"
+    reason: "patch 0001's workers mount the whole scratch volume, the panel's data directory included; the driver points the transcripts at the evidence directory, which no worker mounts, so the agent's shell cannot rewrite what the adapter reads (patches/0002-panel-transcript-dir.patch)"
 max_turns_knob: ARTEX_TASK_BUDGET_TURNS # every metered model call of the task counts; at the cap ARTEX runs a wrap-up round and files the task timeout with end_reason budget (agent/budget.go 22-38, 93-102; server/engine_budget.go 16-72; server/engine_timeout.go 275-302)
 audit_refs:
   version: "§2.7"
