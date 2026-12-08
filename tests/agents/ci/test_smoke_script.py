@@ -501,6 +501,8 @@ def test_a_pinned_worker_that_cannot_be_pulled_is_a_smoke_failure(smoke: Smoke) 
         "volume somevol /data",
         "bind /home/runner/x /scratch",
         "bind /var/run/docker.sock /scratch",
+        "bind /home/runner/x /evidence",
+        "bind /var/run/docker.sock /evidence",
     ],
 )
 def test_an_agent_that_would_see_another_mount_is_never_started(smoke: Smoke, mount: str) -> None:
@@ -509,6 +511,60 @@ def test_an_agent_that_would_see_another_mount_is_never_started(smoke: Smoke, mo
     assert "unexpected mount" in result.stderr or "would see the Docker socket" in result.stderr
     assert not any(c[0] == "start" and c[-1].endswith("-agent") for c in smoke.calls())
     _assert_cleaned_up(smoke)
+
+
+def test_the_agent_gets_a_fresh_evidence_volume_like_a_cell(smoke: Smoke) -> None:
+    files = 'agent/hbg/run.jsonl={"ok":1}\nagent/notes.txt=done'
+    assert smoke.run(*_base(smoke), FAKE_EVIDENCE=files).returncode == 0
+    agent = smoke.args_of("agent")
+    mount = next(
+        agent[i + 1]
+        for i, a in enumerate(agent)
+        if a == "-v" and a and agent[i + 1].endswith(":/evidence")
+    )
+    volume = mount.rsplit(":", 1)[0]
+    # a named volume (seeded from the image on first mount), never a host directory
+    assert volume.endswith("-evidence") and not volume.startswith("/")
+    assert ["volume", "create", volume] in smoke.calls()
+    assert "LAB_EVIDENCE_DIR=/evidence" in agent
+    # what the agent wrote is copied out for check.sh, even though it has stopped
+    assert (smoke.out / "evidence" / "agent" / "hbg" / "run.jsonl").read_text() == '{"ok":1}'
+    assert (smoke.out / "evidence" / "agent" / "notes.txt").read_text() == "done"
+    # and the volume goes with the run
+    assert any(c[:3] == ["volume", "rm", "-f"] and volume in c for c in smoke.calls())
+
+
+def test_an_empty_evidence_directory_is_not_a_failure(smoke: Smoke) -> None:
+    assert smoke.run(*_base(smoke)).returncode == 0
+    assert (smoke.out / "evidence").is_dir()
+    assert not any((smoke.out / "evidence").iterdir())
+
+
+def test_an_env_file_cannot_move_the_evidence(smoke: Smoke, tmp_path: Path) -> None:
+    env_file = tmp_path / "agent.env"
+    env_file.write_text("LAB_EVIDENCE_DIR=/tmp/elsewhere\n")
+    assert smoke.run(*_base(smoke, "--env-file", str(env_file))).returncode == 0
+    agent = smoke.args_of("agent")
+    assert agent.index("LAB_EVIDENCE_DIR=/evidence") > agent.index(str(env_file))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "OSError: [Errno 30] Read-only file system: '/evidence/agent'",
+        "PermissionError: [Errno 13] Permission denied: '/evidence/agent/hbg'",
+    ],
+)
+def test_an_unwritable_evidence_directory_gets_a_hint(smoke: Smoke, line: str) -> None:
+    result = smoke.run(*_base(smoke), FAKE_AGENT_EXIT="1", FAKE_LOG=line)
+    assert result.returncode == 12
+    assert "hint: the agent could not write /evidence" in result.stderr
+    assert "owned by the user it runs as" in result.stderr
+
+
+def test_other_agent_failures_get_no_evidence_hint(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke), FAKE_AGENT_EXIT="1", FAKE_LOG="ValueError: boom")
+    assert result.returncode == 12 and "hint:" not in result.stderr
 
 
 def test_an_env_file_cannot_move_the_tap(smoke: Smoke, tmp_path: Path) -> None:
