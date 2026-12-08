@@ -36,6 +36,14 @@ worker=$(awk '
 	exit 1
 }
 
+# no volume of the base survives the flattening: the cell refuses a mount it did not
+# ask for, and so does smoke.sh
+volumes=$(docker image inspect --format '{{json .Config.Volumes}}' "$image")
+[[ "$volumes" == null || "$volumes" == "{}" ]] || {
+	echo "pentagi check: the image declares volumes: $volumes" >&2
+	exit 1
+}
+
 # what the image carries, and that it does not run as root
 # shellcheck disable=SC2016 # the script runs inside the image
 docker run --rm --entrypoint /bin/sh "$image" -c '
@@ -45,6 +53,7 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
   command -v python3
   for bin in initdb pg_ctl psql pg_dump postgres; do test -x "/usr/lib/postgresql/17/bin/$bin"; done
   test "$(id -u)" != 0
+  test "$(stat -c %U /evidence)" = pentagi
   test -d /usr/share/postgresql/17/extension && ls /usr/share/postgresql/17/extension/vector.control'
 
 uv sync --frozen

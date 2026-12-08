@@ -392,8 +392,14 @@ def test_source_pins_the_audited_commit_and_digests(adapter: PentagiAdapter) -> 
     dockerfile = (PENTAGI_DIR / "Dockerfile").read_text(encoding="utf-8")
     for arg, pinned in (("GO_IMAGE", source.build_base), ("BASE_IMAGE", source.image_base)):
         assert f"ARG {arg}={pinned.image}@{pinned.digest}\n" in dockerfile
-    assert "USER pentagi" in dockerfile and "ENTRYPOINT []" in dockerfile
-    assert "STOPSIGNAL SIGTERM" in dockerfile
+    # the final image is the runtime stage flattened into an empty one, so nothing of
+    # the base's settings (its VOLUME above all, which the cell refuses) carries over
+    final = dockerfile.rsplit("\nFROM ", 1)[1]
+    assert final.startswith("scratch\nCOPY --from=runtime / /\n")
+    assert "VOLUME" not in final and "ENTRYPOINT" not in final
+    assert "\nUSER pentagi\n" in final and "\nSTOPSIGNAL SIGTERM\n" in final
+    assert final.rstrip().endswith('CMD ["python3", "/opt/lab/pentagi/driver.py"]')
+    assert final.index("USER pentagi") > final.index("RUN ")  # root only to fix modes
 
 
 def test_the_worker_images_are_given_in_dockers_short_form() -> None:
