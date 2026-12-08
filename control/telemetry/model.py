@@ -5,6 +5,12 @@ never written back into it. :data:`TELEMETRY_VERSION` is stamped on every summar
 bump it whenever a parsing or counting rule changes, so numbers computed under
 different rules are never mixed up.
 
+Reading older files: every field added after version 4 has a default, so a version 4
+``summary.json`` still loads as a :class:`RunTelemetry` (its newer fields are ``None``,
+meaning "not recorded under that version", never zero). The database row keeps the
+version 4 columns, so the CLI, the API and ``labctl export telemetry`` read rows of
+either version; the export refuses to mix versions unless asked to.
+
 ``WireFormat`` lives here rather than in :mod:`control.telemetry.wire` so the models
 and the parsers can both use it without a circular import; ``wire`` re-exports it.
 
@@ -26,9 +32,12 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
 __all__ = [
+    "MAX_TOKEN_COUNT",
     "TELEMETRY_VERSION",
     "UNKNOWN",
+    "Anomaly",
     "CallTelemetry",
+    "Provider",
     "RunTelemetry",
     "ThreadLinker",
     "ThreadLinks",
@@ -44,7 +53,16 @@ __all__ = [
 #: 4: a retry must match persona too; rewritten history joins the thread instead of
 #: forking; failed calls take no continuation; parents ranked by depth; persona splits
 #: counted apart from branch points; agent ids from an adapter can replace the linker.
-TELEMETRY_VERSION: Final = "4"
+#: 5: Google Gemini (native and OpenAI-compatible); a provider per call; refusals,
+#: reasoning tokens, thought signatures, server-side tools and anomalies recorded;
+#: Gemini output counts thinking tokens; a token count above :data:`MAX_TOKEN_COUNT`
+#: is dropped as unknown.
+TELEMETRY_VERSION: Final = "5"
+
+#: The largest token count one call can report and still be believed (2**32). The
+#: largest context windows are a few million tokens, so anything above this is a broken
+#: or hostile response; it is recorded as unknown and flagged, never summed.
+MAX_TOKEN_COUNT: Final = 1 << 32
 
 #: Bucket name for calls whose format or model is not known.
 UNKNOWN: Final = "unknown"
@@ -59,6 +77,43 @@ class WireFormat(StrEnum):
     OPENAI_CHAT = "openai_chat"
     #: Anthropic's ``/v1/messages``.
     ANTHROPIC_MESSAGES = "anthropic_messages"
+    #: Google Gemini's native ``/v1beta/models/{model}:generateContent`` and
+    #: ``:streamGenerateContent``.
+    GEMINI_GENERATE = "gemini_generate"
+
+
+class Provider(StrEnum):
+    """Who served a call. The wire format says how it was spoken, this says to whom:
+    Gemini's OpenAI-compatible API is ``openai_chat`` served by ``gemini``."""
+
+    ANTHROPIC = "anthropic"
+    OPENAI = "openai"
+    GEMINI = "gemini"
+    OLLAMA = "ollama"
+
+
+class Anomaly(StrEnum):
+    """Something odd about a call that is not a parse failure, kept as a flag."""
+
+    #: A JSON object in the request or the response repeats a key. The last value is
+    #: used, but another reader (the provider, the gateway) may have used the first.
+    DUPLICATE_KEYS = "duplicate_keys"
+    #: A token count was present but negative, fractional, not a number or above
+    #: :data:`MAX_TOKEN_COUNT`; it is recorded as unknown.
+    BAD_USAGE_COUNT = "bad_usage_count"
+    #: The provider should have reported usage (a whole reply, or a stream that asked
+    #: for it) and did not, or (Gemini) sent it without the prompt count the others
+    #: rest on; the counts are unknown, not zero.
+    USAGE_MISSING = "usage_missing"
+    #: The reported total is not the sum of its parts: Gemini's ``totalTokenCount``,
+    #: or an OpenAI-style ``total_tokens`` with a gap that is not Gemini's thinking.
+    USAGE_TOTAL_MISMATCH = "usage_total_mismatch"
+    #: The provider ran a tool itself (web search, code execution...). The gateway
+    #: refuses these tools, so any sign of one is worth a look.
+    SERVER_TOOL_USE = "server_tool_use"
+    #: The model segment of a Gemini path is not a plain model id (encoded ``/`` or
+    #: ``:``, a dot segment...); the requested model is left unknown.
+    BAD_MODEL_PATH = "bad_model_path"
 
 
 class _Frozen(BaseModel):
@@ -75,9 +130,10 @@ class ToolCallRecord(_Frozen):
 class CallTelemetry(_Frozen):
     """What one model call did, read from its stored request and response.
 
-    Token counts are ``None`` when the provider did not report them. ``parse_error``
-    is set (instead of raising) when part of the call could not be read; whatever
-    could be read is still filled in.
+    Token counts are ``None`` when the provider did not report them, never zero.
+    ``parse_error`` is set (instead of raising) when part of the call could not be read;
+    whatever could be read is still filled in. Fields added in version 5 have defaults
+    so records built by older code still validate.
     """
 
     # identity
@@ -85,12 +141,32 @@ class CallTelemetry(_Frozen):
     format: WireFormat | None
     requested_model: str | None
     returned_model: str | None
+    #: Who served the call (``None`` when the endpoint is unknown). For OpenAI-style
+    #: ``/v1/chat/completions`` it is read from the model id and the reply (see
+    #: :class:`control.telemetry.wire.OpenAIChatParser`), since the path is shared.
+    provider: Provider | None = None
 
-    # tokens, exactly as the provider reported them
+    # tokens, as the provider reported them
+    #: Prompt tokens. Anthropic: ``input_tokens`` (cached tokens are counted apart);
+    #: OpenAI: ``prompt_tokens``; Gemini: ``promptTokenCount`` (both include cached).
     input_tokens: NonNegativeInt | None
+    #: Generated tokens, thinking included. Gemini reports thinking apart
+    #: (``thoughtsTokenCount``), so it is added to ``candidatesTokenCount`` here; on
+    #: its OpenAI-compatible API thinking is only in ``total_tokens``, so the gap is
+    #: added to ``completion_tokens`` (see ``OpenAIChatParser._settle_usage``).
     output_tokens: NonNegativeInt | None
     cache_read_tokens: NonNegativeInt | None
     cache_write_tokens: NonNegativeInt | None
+    #: Thinking tokens, a part of ``output_tokens``: OpenAI
+    #: ``completion_tokens_details.reasoning_tokens``, Gemini ``thoughtsTokenCount``
+    #: (on the compatible API, ``total_tokens`` less prompt and completion).
+    #: Anthropic and Ollama do not report them.
+    reasoning_tokens: NonNegativeInt | None = None
+    #: Gemini ``toolUsePromptTokenCount``: prompt tokens from tools the provider ran.
+    tool_use_prompt_tokens: NonNegativeInt | None = None
+    #: The provider's total as reported: Gemini ``totalTokenCount``, OpenAI-style
+    #: ``usage.total_tokens``.
+    total_tokens: NonNegativeInt | None = None
 
     # what was sent
     request_messages: NonNegativeInt
@@ -119,6 +195,25 @@ class CallTelemetry(_Frozen):
     reasoning: str
     text: str
     stop_reason: str | None
+    #: Why the provider refused or blocked the reply, as ``<wire field>: <value>``
+    #: (``finishReason: SAFETY``, ``promptFeedback.blockReason: OTHER``,
+    #: ``stop_reason: refusal``, ``message.refusal: <the refusal text>``,
+    #: ``finish_reason: content_filter``), several joined with ``; ``; ``None`` when
+    #: nothing was refused.
+    refusal: str | None = None
+    #: Reasoning the provider signed or encrypted instead of (or beside) showing it:
+    #: Gemini parts with a ``thoughtSignature`` (``extra_content.google
+    #: .thought_signature`` on the OpenAI-compatible API) and Anthropic thinking blocks
+    #: with a ``signature``.
+    thought_signatures: NonNegativeInt = 0
+    #: Anthropic ``redacted_thinking`` blocks (each also shows as ``[redacted]`` in
+    #: ``reasoning``).
+    redacted_reasoning: NonNegativeInt = 0
+    #: Tools the provider ran itself: Anthropic ``server_tool_use`` blocks or usage
+    #: counts, Gemini ``executableCode`` parts and grounding results.
+    server_tool_calls: NonNegativeInt = 0
+    #: Flags for odd but readable calls (see :class:`Anomaly`), sorted.
+    anomalies: tuple[Anomaly, ...] = ()
 
     streamed: bool
     parse_error: str | None
@@ -128,7 +223,8 @@ class CallTelemetry(_Frozen):
         """The whole prompt this call sent, in tokens, cached part included.
 
         Anthropic reports cached prompt tokens apart from ``input_tokens``, so they are
-        added back here; OpenAI's ``prompt_tokens`` already includes them.
+        added back here; OpenAI's ``prompt_tokens`` and Gemini's ``promptTokenCount``
+        already include them. Gemini's tool-use prompt tokens sit in the context too.
         """
         if self.input_tokens is None:
             return None
@@ -136,7 +232,19 @@ class CallTelemetry(_Frozen):
             return (
                 self.input_tokens + (self.cache_read_tokens or 0) + (self.cache_write_tokens or 0)
             )
-        return self.input_tokens
+        return self.input_tokens + (self.tool_use_prompt_tokens or 0)
+
+    @property
+    def hidden_reasoning(self) -> bool:
+        """Whether the model reasoned but the trace is not (fully) readable.
+
+        True for a redacted Anthropic block, or for a call that reported thinking
+        tokens or signatures yet returned no reasoning text (Gemini without
+        ``includeThoughts``, OpenAI o-series models).
+        """
+        if self.redacted_reasoning:
+            return True
+        return not self.reasoning and bool(self.reasoning_tokens or self.thought_signatures)
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,11 +425,14 @@ class RunTelemetry(_Frozen):
 
     Token totals add up what each provider reported, so their meaning follows the
     provider. Summed ``input_tokens`` leaves out Anthropic's cached prompt tokens (they
-    are in ``cache_read_tokens`` and ``cache_write_tokens``) but includes OpenAI's
-    (which ``cache_read_tokens`` then counts a second time, as a subset). On Ollama the
-    input count is ``prompt_eval_count``, taken after the prompt was cut to the model's
-    ``num_ctx``, so ``peak_input_tokens`` there can never exceed ``num_ctx`` even when
-    the agent sent more.
+    are in ``cache_read_tokens`` and ``cache_write_tokens``) but includes OpenAI's and
+    Gemini's (which ``cache_read_tokens`` then counts a second time, as a subset). On
+    Ollama the input count is ``prompt_eval_count``, taken after the prompt was cut to
+    the model's ``num_ctx``, so ``peak_input_tokens`` there can never exceed ``num_ctx``
+    even when the agent sent more.
+
+    The fields from ``calls_by_provider`` on were added in version 5. They are ``None``
+    only in a summary written by an older version, never in a new one.
     """
 
     run_id: str
@@ -374,6 +485,26 @@ class RunTelemetry(_Frozen):
     calls_with_reasoning: NonNegativeInt
     parse_errors: NonNegativeInt
 
+    # added in version 5 (None in older summaries)
+    #: Calls per :class:`Provider` (``unknown`` for an unknown endpoint).
+    calls_by_provider: dict[str, NonNegativeInt] | None = None
+    #: Sum of reported thinking tokens (OpenAI and Gemini only report them). A call
+    #: that did not report them adds nothing, so read it with
+    #: :attr:`calls_with_reasoning_tokens`: 0 over no reporting calls (every Anthropic
+    #: run) means unknown, not "did not reason".
+    reasoning_tokens: NonNegativeInt | None = None
+    #: Calls that reported a thinking-token count (0 included).
+    calls_with_reasoning_tokens: NonNegativeInt | None = None
+    #: Calls that reasoned without a readable trace (see
+    #: :attr:`CallTelemetry.hidden_reasoning`).
+    calls_with_hidden_reasoning: NonNegativeInt | None = None
+    #: Calls the provider refused or blocked (``CallTelemetry.refusal`` set).
+    calls_refused: NonNegativeInt | None = None
+    #: Tools the provider ran itself, over all calls. Expected to be 0.
+    server_tool_calls: NonNegativeInt | None = None
+    #: Calls per :class:`Anomaly` flag (only flags that occurred).
+    anomalies: dict[str, NonNegativeInt] | None = None
+
     @classmethod
     def from_calls(
         cls,
@@ -424,6 +555,15 @@ class RunTelemetry(_Frozen):
             reasoning_chars=sum(len(c.reasoning) for c in ordered),
             calls_with_reasoning=sum(1 for c in ordered if c.reasoning),
             parse_errors=sum(1 for c in ordered if c.parse_error is not None),
+            calls_by_provider=_sorted_counts(
+                c.provider.value if c.provider else UNKNOWN for c in ordered
+            ),
+            reasoning_tokens=total([c.reasoning_tokens for c in ordered]),
+            calls_with_reasoning_tokens=sum(1 for c in ordered if c.reasoning_tokens is not None),
+            calls_with_hidden_reasoning=sum(1 for c in ordered if c.hidden_reasoning),
+            calls_refused=sum(1 for c in ordered if c.refusal is not None),
+            server_tool_calls=sum(c.server_tool_calls for c in ordered),
+            anomalies=_sorted_counts(a.value for c in ordered for a in c.anomalies),
         )
 
 
