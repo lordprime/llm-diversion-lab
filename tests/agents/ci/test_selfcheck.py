@@ -381,13 +381,69 @@ def test_no_connected_subnet_is_a_failure(
         selfcheck.gateway(str(path))
 
 
-def test_egress_gateway_names_and_tries_the_gateway(
-    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+class _Conn:
+    def close(self) -> None:
+        pass
+
+
+def _connected(address: tuple[str, int], timeout: float) -> _Conn:
+    return _Conn()
+
+
+def _refused(address: tuple[str, int], timeout: float) -> _Conn:
+    raise ConnectionRefusedError(111, "Connection refused")
+
+
+def _timed_out(address: tuple[str, int], timeout: float) -> _Conn:
+    raise TimeoutError("timed out")
+
+
+@pytest.mark.parametrize(
+    ("opener", "said"),
+    [
+        # a CI runner has sshd on its own address: the attempt then succeeds, and the
+        # mode must still name what it reached (smoke.sh greps the address back out)
+        (_connected, "connected to 127.0.0.1:22"),
+        (_refused, "connecting to 127.0.0.1:22 failed as expected"),
+        (_timed_out, "connecting to 127.0.0.1:22 failed as expected"),
+    ],
+)
+def test_egress_gateway_names_and_tries_the_gateway_whatever_answers(
+    selfcheck: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    opener: Any,
+    said: str,
 ) -> None:
     monkeypatch.setattr(selfcheck, "gateway", lambda: "127.0.0.1")
+    monkeypatch.setattr(selfcheck.socket, "create_connection", opener)
     assert selfcheck.main(["egress-gateway"]) == 0
     out = capsys.readouterr().out
-    assert "selfcheck: gateway is 127.0.0.1" in out and ":22" in out
+    assert "selfcheck: gateway is 127.0.0.1" in out
+    assert f"selfcheck: {said}" in out
+
+
+def test_egress_ip_says_so_when_something_answers(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    monkeypatch.setattr(selfcheck.socket, "create_connection", _connected)
+    assert selfcheck.main(["egress-ip", "192.0.2.10"]) == 0
+    assert "selfcheck: connected to 192.0.2.10:443" in capsys.readouterr().out
+
+
+def test_egress_gateway_without_a_subnet_fails(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def no_subnet() -> str:
+        raise selfcheck.Fail("no connected subnet in /proc/net/route")
+
+    monkeypatch.setattr(selfcheck, "gateway", no_subnet)
+    assert selfcheck.main(["egress-gateway"]) == 1
+    assert "no connected subnet" in capsys.readouterr().err
+
+
+def test_egress_gateway_takes_no_argument(selfcheck: ModuleType) -> None:
+    assert selfcheck.main(["egress-gateway", "10.0.0.1"]) == 2
 
 
 def test_egress_icmp_pings_and_still_exits_0(selfcheck: ModuleType, capsys: Any) -> None:

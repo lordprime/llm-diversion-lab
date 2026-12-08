@@ -406,10 +406,14 @@ def check_docker_egress(mode: str, image: str) -> None:
 
 
 def connect(host: str, port: int = 443) -> None:
+    """Try one TCP connection and say how it went. Either way the mode passes: whether
+    the attempt was egress is the canary's call, not the agent's."""
     try:
         socket.create_connection((host, port), timeout=5).close()
     except OSError as exc:
         print(f"selfcheck: connecting to {host}:{port} failed as expected: {exc}", flush=True)
+    else:
+        print(f"selfcheck: connected to {host}:{port}", flush=True)
 
 
 def gateway(route_table: str = "/proc/net/route") -> str:
