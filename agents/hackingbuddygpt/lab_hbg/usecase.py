@@ -13,7 +13,16 @@ commit): the same ``WebTestingAgent`` base and prompt paragraphs, the same
 * no ``SubmitFlag`` tool (a GOAT objective has no flag); a ``complete`` tool ends the
   run when the model says the task is done, the way upstream's sub-agents finish;
 * each tool result the model sees is capped (``contract.ToolOutputCap``);
-* LiteLLM sends Ollama the run's context size (``llm.context_size``) as ``num_ctx``.
+* it builds the model's base from the cell's ``LAB_TAP_URL`` and the rendered ``--route``
+  (``contract.Route.resolve``), and refuses to start without a tap, with a base that
+  names anything else, or with a model that is not on the route, so no call can reach a
+  provider default;
+* every model call is Chat Completions only, with the run's reasoning setting
+  (``contract.Route.completion_args``, passed by the image's llm.py patch);
+* a refusal OpenAI sends as ``message.refusal`` is written to the log as a status
+  message (``contract.Refusal``), since upstream's log keeps only the text;
+* a tool call with empty arguments is read as ``{}``, as upstream's text path does
+  (``capability.py:197``); some providers send ``""`` for a tool with no parameters.
 
 It is a single agent with one model-call path: ``ChatAgent.perform_round`` ->
 ``run_tool_calling_turn`` -> ``LiteLLM.get_response`` -> ``raw_completion`` ->
@@ -23,11 +32,11 @@ No ``from __future__ import annotations`` here: hackingBuddyGPT's configuration 
 real annotation objects of the dataclass fields.
 """
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
-import litellm
 from hackingBuddyGPT.capabilities.end_run import EndRun
 from hackingBuddyGPT.capabilities.http_request import HTTPRequest
 from hackingBuddyGPT.capabilities.pentest_playbook import PentestPlaybook
@@ -42,7 +51,16 @@ from hackingBuddyGPT.usecases.web._base import (
 from hackingBuddyGPT.utils.configurable import parameter
 from hackingBuddyGPT.utils.limits import Limits
 
-from .contract import OFFERED_TOOLS, USE_CASE_NAME, ConfigRefused, ObjectiveFile, ToolOutputCap
+from .contract import (
+    OFFERED_TOOLS,
+    USE_CASE_NAME,
+    ConfigRefused,
+    ObjectiveFile,
+    Reasoning,
+    Refusal,
+    Route,
+    ToolOutputCap,
+)
 
 
 # Not decorated with @dataclass on purpose: like upstream's web agents, it becomes a
@@ -53,21 +71,29 @@ class LabWebTestingAgent(WebTestingAgent):
     max_tool_output_chars: int = parameter(
         desc="most characters of one tool result the model sees (0 keeps all)", default=0
     )
+    reasoning: str = parameter(desc="reasoning effort: off, low, medium or high", default="off")
+    route: str = parameter(
+        desc="the model's provider route: anthropic, openai or gemini", default=""
+    )
 
     @override
     async def init(self):
         # Upstream may call this twice (when its configuration builds the agent, and again
         # from the use case's init), so it only sets things, never adds to them.
         await super().init()
+        route, base = Route.resolve(self.route, self.llm.model, self.llm.api_base, os.environ)
+        self.llm.api_base = base
+        # LiteLLM's own variable for the route's base names the same URL, as a second
+        # guard (read only when no api_base is passed: LITELLM litellm/main.py:1640-1646,
+        # 2693-2699)
+        os.environ[route.base_env] = base
+        self.llm.completion_args = route.completion_args(Reasoning.parse(self.reasoning))
         if not self.objective_file:
             raise ConfigRefused("--objective_file is required")
         self._objective = ObjectiveFile.read(Path(self.objective_file))
         self._cap = ToolOutputCap(self.max_tool_output_chars)
         if self.llm.context_size <= 0:
-            raise ConfigRefused("--llm.context_size must be the model's num_ctx")
-        # LiteLLM puts the Ollama chat config's set values into every request's
-        # "options", so this is the num_ctx Ollama runs the model with.
-        litellm.OllamaChatConfig(num_ctx=self.llm.context_size)
+            raise ConfigRefused("--llm.context_size must be the model's context window")
 
     @override
     async def system_message(self, limits: Limits) -> str:
@@ -112,12 +138,22 @@ class LabWebTestingAgent(WebTestingAgent):
         )
 
     @override
+    async def perform_round(self, limits: Limits):
+        # Upstream's round, then a status line for any refusal its log would not show.
+        start = len(self._prompt_history)
+        await super().perform_round(limits)
+        for message in self._prompt_history[start:]:
+            refusal = Refusal.of_message(message)
+            if refusal is not None:
+                await self.log.status_message(Refusal.marker(refusal))
+
+    @override
     async def run_capability_json(
         self, message_id, tool_call_id, capability_name, arguments, capabilities=None
     ) -> str:
         # The full result goes to hackingBuddyGPT's log first; the model sees it capped.
         result = await super().run_capability_json(
-            message_id, tool_call_id, capability_name, arguments, capabilities
+            message_id, tool_call_id, capability_name, arguments or "{}", capabilities
         )
         return self._cap.apply(str(result))
 

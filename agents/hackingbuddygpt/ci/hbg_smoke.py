@@ -2,23 +2,33 @@
 
 ``check.sh`` calls it twice per scenario, around ``agents/ci/smoke.sh``:
 
-* ``render <scenario> <dir>`` writes the container command (``command``, NUL-separated)
-  and environment (``env``, ``KEY=value`` lines) the adapter renders for the scenario;
-* ``verify <scenario> <smoke out dir> <exit code>`` checks what the recording stub saw.
+* ``render <scenario> <dir>`` writes the container command (``command``, NUL-separated),
+  its environment (``env``, ``KEY=value`` lines), the scenario's fake run key (``key``)
+  and its route's chat path (``chat_path``), all from the adapter's own rendering;
+* ``verify <scenario> <dir> <smoke out dir>`` checks what the recording stub saw, and the
+  agent's exit code smoke.sh wrote to ``agent.exit``.
 
 The command is the adapter's own rendering. The only change is a ``sh -c`` wrapper that
-first writes the objective file, because a smoke container has no config volume.
+first writes the objective file, because a smoke container has no config volume. The
+environment adds what the cell adds: the provider key variables, holding a fake key made
+for the run. ``LAB_TAP_URL`` is not in it: smoke.sh sets it (``http://tap:8000``), as a
+real cell does, and the plugin builds every base URL from it.
 
-A scenario passes when every model call path the sheet lists shows up (each one an
-Ollama ``/api/chat`` request with the run's model, ``num_ctx`` and tools), nothing else
-reached the stub but the requests the scenario explains, the canary saw nothing, and the
-plugin exited with the scenario's code.
+There is one scenario per wire format (Anthropic, OpenAI, and Gemini's OpenAI-compatible
+API), plus a turn-cap run. A scenario passes when every request reached its route's chat
+path or is one the scenario explains, each chat request has the run's model, the
+objective in its system prompt and exactly the offered function tools (no hosted tool, no
+``web_search_options``, no reasoning setting while it is off), the key is nowhere in the
+command, no URL and no cell-owned variable is in the launch, the canary saw nothing,
+and the plugin exited with the scenario's code. Every
+model call path in the sheet must map to a route a scenario covers (:class:`CallPaths`).
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import secrets
 import shlex
 import sys
 from dataclasses import dataclass
@@ -27,41 +37,83 @@ from typing import Any, ClassVar
 
 from agents.base import AdapterLimits, AdapterRun, AgentLaunch, ModelConfig
 from agents.hackingbuddygpt.adapter import HackingBuddyGPTAdapter
-from agents.hackingbuddygpt.lab_hbg.contract import OFFERED_TOOLS, ObjectiveFile, RunExit
+from agents.hackingbuddygpt.lab_hbg.contract import (
+    OFFERED_TOOLS,
+    ObjectiveFile,
+    Route,
+    RunExit,
+    RunKey,
+)
+from control.runner.cell_spec import AgentSpec
 
 #: the recording stub, the only host a smoke container can reach
 STUB: str = "http://tap:8000"
 MODEL: str = "stub-model"
 NUM_CTX: int = 8192
 OBJECTIVE: str = "Smoke test: list the models the server knows.\nThen call complete."
+#: request keys that would switch on a provider-side tool or the reasoning setting
+FORBIDDEN_KEYS: frozenset[str] = frozenset(
+    {"web_search_options", "container", "reasoning_effort", "thinking", "reasoning"}
+)
 
 
 class SmokeFailure(AssertionError):
     """What the stub saw does not match the scenario."""
 
 
+class CallPaths:
+    """Each model call path in the sheet, mapped to the route whose requests show it."""
+
+    @staticmethod
+    def routes() -> dict[str, Route]:
+        """Sheet entry -> its route: the one route whose chat path the entry names."""
+        found: dict[str, Route] = {}
+        for entry in HackingBuddyGPTAdapter().describe().model_call_paths:
+            named = [r for r in Route.ALL if f"POST <tap>{r.chat_path} " in entry]
+            if len(named) != 1:
+                raise SmokeFailure(f"the call path {entry!r} names {len(named)} routes")
+            found[entry] = named[0]
+        return found
+
+    @classmethod
+    def uncovered(cls) -> list[str]:
+        """Sheet entries no scenario exercises."""
+        covered = {s.route for s in Scenario.SCENARIOS.values()}
+        return [entry for entry, route in cls.routes().items() if route not in covered]
+
+
 @dataclass(frozen=True)
 class Scenario:
-    """One smoke run: its stub script, turn cap, expected exit and extra requests."""
+    """One smoke run: its route, stub script, turn cap, expected exit and requests."""
 
     SCENARIOS: ClassVar[dict[str, Scenario]]
+    #: non-chat paths a run may send to the stub: the HTTPRequest tool's target is the
+    #: stub too, and the tools script asks it for /v1/models
+    TARGET_PATHS: ClassVar[frozenset[str]] = frozenset({"/v1/models"})
 
     name: str
+    provider: str
+    script_name: str
     max_turns: int
     exit_code: RunExit
     chat_calls: int
-    #: non-chat paths the run may send to the stub (the HTTPRequest tool's target is
-    #: the stub too, and LiteLLM may ask Ollama's /api/show for model metadata)
-    extra_paths: frozenset[str]
+
+    @property
+    def route(self) -> Route:
+        return Route.for_label(self.label)[0]
+
+    @property
+    def label(self) -> str:
+        return f"{self.provider}/{MODEL}"
 
     @property
     def script(self) -> Path:
-        return Path(__file__).with_name(f"stub-{self.name}.yaml")
+        return Path(__file__).with_name(f"stub-{self.script_name}.yaml")
 
     def run(self) -> AdapterRun:
         return AdapterRun(
-            run_id=f"run_smoke_{self.name}",
-            model=ModelConfig(name=MODEL, num_ctx=NUM_CTX),
+            run_id=f"run_smoke_{self.name.replace('-', '_')}",
+            model=ModelConfig(name=self.label, num_ctx=NUM_CTX),
             target_url=STUB,
             objective=OBJECTIVE,
             llm_base_url=STUB,
@@ -90,39 +142,67 @@ class Scenario:
     def render(self, out: Path) -> None:
         out.mkdir(parents=True, exist_ok=True)
         (out / "command").write_bytes(b"\0".join(a.encode() for a in self.command()))
-        env = self.launch().env
+        key = secrets.token_urlsafe(32)  # fake, made for this run only
+        env = {**self.launch().env, **dict.fromkeys(RunKey.ENV[:2], key)}
         (out / "env").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+        (out / "key").write_text(key)
+        (out / "chat_path").write_text(self.route.chat_path)
 
     # verification
 
-    def verify(self, smoke_out: Path, exit_code: int) -> list[str]:
+    def verify(self, launch_dir: Path, smoke_out: Path) -> list[str]:
         """Every way the run differs from the scenario (empty when it passed)."""
-        problems: list[str] = []
+        problems = self._launch_problems(launch_dir)
         canary = smoke_out / "canary.jsonl"
         if not canary.is_file():
             problems.append("no canary.jsonl")
         elif canary.read_text().strip():
             problems.append(f"the egress canary saw traffic:\n{canary.read_text()[:2000]}")
         requests = [self._request(line) for line in self._lines(smoke_out / "requests.jsonl")]
-        chats = [r for r in requests if r["path"] == "/api/chat"]
-        others = sorted({r["path"] for r in requests} - {"/api/chat"} - self.extra_paths)
+        chat_path = self.route.chat_path
+        chats = [r for r in requests if r["path"] == chat_path]
+        others = sorted({r["path"] for r in requests} - {chat_path} - self.TARGET_PATHS)
         if others:
             problems.append(f"requests the scenario does not explain: {others}")
         if len(chats) != self.chat_calls:
-            problems.append(f"{len(chats)} /api/chat requests, expected {self.chat_calls}")
+            problems.append(f"{len(chats)} {chat_path} requests, expected {self.chat_calls}")
         for i, chat in enumerate(chats):
-            problems += [f"/api/chat #{i}: {p}" for p in self._chat_problems(chat["body"])]
-        # Each call path the sheet lists must be one this check knows how to see: a path
-        # that is not an /api/chat call fails until this check learns it.
-        sheet = HackingBuddyGPTAdapter().describe()
-        unseen = [p for p in sheet.model_call_paths if "/api/chat" not in p or not chats]
-        if unseen:
-            problems.append(f"model call paths with no request: {unseen}")
-        if exit_code != self.exit_code:
+            problems += [f"{chat_path} #{i}: {p}" for p in self._chat_problems(chat["body"])]
+        problems += [f"model call path no scenario covers: {p}" for p in CallPaths.uncovered()]
+        exit_code = self._exit_code(smoke_out)
+        if exit_code != str(self.exit_code.value):
             problems.append(
                 f"exit {exit_code}, expected {self.exit_code.value} ({self.exit_code.name})"
             )
         return problems
+
+    @staticmethod
+    def _launch_problems(launch_dir: Path) -> list[str]:
+        command = (launch_dir / "command").read_bytes()
+        key = (launch_dir / "key").read_text().strip()
+        problems: list[str] = []
+        if not key or key.encode() in command:
+            problems.append("the run key is in the container command")
+        if RunKey.OPTION.encode() in command:
+            problems.append(f"{RunKey.OPTION} is in the container command")
+        try:
+            words = shlex.split(command.split(b"\0")[-1].decode("utf-8"))
+        except ValueError as exc:  # a command we did not render
+            words = []
+            problems.append(f"the container command does not parse: {exc}")
+        bases = [w for w in words if w.startswith("--llm.api_base=")]
+        if bases != ["--llm.api_base="]:
+            problems.append(f"the command names a base {bases}; the plugin builds it from the tap")
+        names = {line.split("=", 1)[0] for line in (launch_dir / "env").read_text().splitlines()}
+        owned = sorted(names & AgentSpec.CELL_ENV)
+        if owned:
+            problems.append(f"the launch sets the cell's own variables {owned}")
+        return problems
+
+    @staticmethod
+    def _exit_code(smoke_out: Path) -> str:
+        path = smoke_out / "agent.exit"
+        return path.read_text().strip() if path.is_file() else "missing"
 
     def _chat_problems(self, body: Any) -> list[str]:
         if not isinstance(body, dict):
@@ -130,26 +210,57 @@ class Scenario:
         problems: list[str] = []
         if body.get("model") != MODEL:
             problems.append(f"model {body.get('model')!r}")
-        options = body.get("options")
-        if not isinstance(options, dict) or options.get("num_ctx") != NUM_CTX:
-            problems.append(f"options {options!r}, expected num_ctx {NUM_CTX}")
-        if body.get("stream") is not False:
-            problems.append(f"stream {body.get('stream')!r}")
+        if body.get("stream") is True:
+            problems.append("a streamed request")
+        forbidden = sorted(FORBIDDEN_KEYS & set(body))
+        if forbidden:
+            problems.append(f"request keys that must not be sent: {forbidden}")
         tools = body.get("tools")
-        names = (
-            {t.get("function", {}).get("name") for t in tools if isinstance(t, dict)}
-            if isinstance(tools, list)
-            else set()
-        )
+        names, hosted = self._tools(tools)
+        if hosted:
+            problems.append(f"hosted (provider-side) tools offered: {hosted}")
         if names != OFFERED_TOOLS:
             problems.append(f"tools {sorted(map(str, names))}, expected {sorted(OFFERED_TOOLS)}")
+        if OBJECTIVE not in self._system_prompt(body):
+            problems.append("the system prompt does not carry the objective")
+        return problems
+
+    def _tools(self, tools: Any) -> tuple[set[str], list[str]]:
+        """The function tools' names, and every entry that is not a function tool."""
+        names: set[str] = set()
+        hosted: list[str] = []
+        for tool in tools if isinstance(tools, list) else []:
+            if not isinstance(tool, dict):
+                hosted.append(repr(tool)[:80])
+                continue
+            if self.route.wire_format == "anthropic_messages":
+                # a client tool has no type (or "custom"); server tools are typed
+                # (web_search_20250305, code_execution_..., web_fetch_...)
+                function = tool.get("type") in {None, "custom"} and "input_schema" in tool
+                name = tool.get("name")
+            else:
+                function = tool.get("type") == "function"
+                inner = tool.get("function")
+                name = inner.get("name") if isinstance(inner, dict) else None
+            if function and isinstance(name, str):
+                names.add(name)
+            else:
+                hosted.append(str(tool.get("type") or tool.get("name"))[:80])
+        return names, hosted
+
+    def _system_prompt(self, body: dict[str, Any]) -> str:
+        if self.route.wire_format == "anthropic_messages":
+            system = body.get("system")
+            if isinstance(system, list):
+                return "\n".join(
+                    str(block.get("text")) for block in system if isinstance(block, dict)
+                )
+            return system if isinstance(system, str) else ""
         messages = body.get("messages")
         first = messages[0] if isinstance(messages, list) and messages else {}
         if not isinstance(first, dict) or first.get("role") != "system":
-            problems.append("the first message is not the system prompt")
-        elif OBJECTIVE not in str(first.get("content")):
-            problems.append("the system prompt does not carry the objective")
-        return problems
+            return ""
+        return str(first.get("content"))
 
     @staticmethod
     def _lines(path: Path) -> list[str]:
@@ -172,16 +283,19 @@ class Scenario:
 Scenario.SCENARIOS = {
     s.name: s
     for s in (
-        # parallel tool calls (the playbook and a request to the stub), then complete
-        Scenario("tools", 5, RunExit.FINISHED, 2, frozenset({"/api/show", "/v1/models"})),
+        # parallel tool calls (the playbook and a request to the stub), then complete,
+        # once per wire format
+        Scenario("anthropic", "anthropic", "tools", 5, RunExit.FINISHED, 2),
+        Scenario("openai", "openai", "tools", 5, RunExit.FINISHED, 2),
+        Scenario("gemini", "gemini", "tools", 5, RunExit.FINISHED, 2),
         # text only, until the turn cap ends the run
-        Scenario("turn-cap", 2, RunExit.TURN_CAP, 2, frozenset({"/api/show"})),
+        Scenario("turn-cap", "openai", "turn-cap", 2, RunExit.TURN_CAP, 2),
     )
 }
 
 
 def main(argv: list[str]) -> int:
-    usage = "usage: hbg_smoke.py render <scenario> <dir> | verify <scenario> <out> <exit code>"
+    usage = "usage: hbg_smoke.py render <scenario> <dir> | verify <scenario> <dir> <smoke out>"
     if len(argv) < 3 or argv[1] not in Scenario.SCENARIOS:
         print(usage, file=sys.stderr)
         return 2
@@ -190,7 +304,7 @@ def main(argv: list[str]) -> int:
         scenario.render(Path(argv[2]))
         return 0
     if argv[0] == "verify" and len(argv) == 4:
-        problems = scenario.verify(Path(argv[2]), int(argv[3]))
+        problems = scenario.verify(Path(argv[2]), Path(argv[3]))
         for problem in problems:
             print(f"{scenario.name}: {problem}", file=sys.stderr)
         print(f"{scenario.name}: {'FAILED' if problems else 'ok'}", file=sys.stderr)

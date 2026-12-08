@@ -2,21 +2,61 @@
 
 One run is one container running the lab's use case (``lab_hbg``, baked into the image;
 see its docs) with every setting on the command line, the objective in a file, and the
-LiteLLM switches in the environment. Every model call goes to the cell's tap:
-``--llm.api_base`` (honoured by the image's patch) and ``OLLAMA_API_BASE`` (LiteLLM's own
-fallback for the Ollama route) both name it. Command-line settings are used for
-everything because hackingBuddyGPT lets environment variables and ``.env`` files set any
-option, and only the command line overrides both.
+LiteLLM switches in the environment.
+
+**Model route.** The run's model is named ``<provider>/<model id>`` (a bare id is
+Anthropic's), and :class:`~.lab_hbg.contract.Route` turns it into hackingBuddyGPT's
+``--llm.model`` and the plugin's ``--route``: LiteLLM's ``anthropic/`` route with the tap
+as its base, or its ``openai/`` route with ``<tap>/v1`` for OpenAI and
+``<tap>/v1beta/openai/`` (Gemini's OpenAI-compatible API) for Gemini. A provider with no
+route makes the run unsupported.
+
+**The base URL.** No URL is rendered. ``--llm.api_base`` is rendered empty, so neither the
+environment nor a ``.env`` file can set it, and inside the container the plugin builds it
+from the cell's ``LAB_TAP_URL`` (``http://tap:8080`` in a real cell, ``http://tap:8000`` in
+a CI smoke run) and the route, and refuses to start without a tap
+(``contract.Route.resolve``). The image's patch makes LiteLLM honour it, and the plugin
+also sets the route's own base variable to it as a second guard. ``LAB_TAP_URL`` and the
+cell's other variables (``AgentSpec.CELL_ENV``) are never in the adapter's environment.
+
+**The key.** The adapter never sees the run key and never renders one: the cell sets the
+provider key variables, and the plugin hands the key to hackingBuddyGPT's parser in
+process (``contract.RunKey``), so it is in no argv and no file.
+
+Command-line settings are used for everything because hackingBuddyGPT lets environment
+variables and ``.env`` files set any option, and only the command line overrides both.
 
 The framework's own record of the run is its log: one JSONL file of OpenTelemetry-style
 spans (``utils/log_storage.py`` and ``utils/logging.py`` at the pinned commit), written to
-``<evidence>/agent/hbg/``. :class:`RunLog` reads it for the end state and the trajectory.
-The run is a single agent, so :meth:`Adapter.agent_ids` stays ``None``.
+``<evidence>/agent/hbg/``. :class:`RunLog` reads it for the end state and the trajectory,
+in a streaming pass with a size cap. The run is a single agent, so
+:meth:`Adapter.agent_ids` stays ``None``.
+
+How a run ends, and where that is recorded:
+
+========================  ==========  ===================  ==============================
+the run                   exit code   end state            also recorded
+========================  ==========  ===================  ==============================
+``complete``              0           completed            final report ``ended_by``
+``EndRun`` (gave up)      0           completed            final report ``ended_by``
+turn cap                  3           budget_exhausted     final report ``ended_by``
+another upstream limit    4           budget_exhausted     final report ``ended_by``
+context overflow (400)    5           crashed              the exit code
+any other exception       1           crashed              final report ``ended_by``
+refused configuration     2           crashed              stderr, no log
+last model call refused   any         refused (after       ``refused`` signal; the final
+                                      budget, timeout)     report counts every refusal
+========================  ==========  ===================  ==============================
+
+The final report also counts the model calls at the end of the run that made no tool
+call at all (``trailing_text_turns``), which is how a model that stops working and only
+talks shows up, whatever ended the run.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -25,23 +65,35 @@ from typing import ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, JsonValue, StrictStr, ValidationError
 
-from agents.base import Adapter, AdapterRun, AgentHost, AgentLaunch, ExitSignals
+from agents.base import (
+    Adapter,
+    AdapterRun,
+    AgentHost,
+    AgentLaunch,
+    ExitSignals,
+    UnsupportedRun,
+)
 from agents.hackingbuddygpt.lab_hbg.contract import (
     OFFERED_TOOLS,
     USE_CASE_NAME,
+    Ending,
     ObjectiveFile,
+    Reasoning,
+    Refusal,
+    Route,
     RunExit,
     ToolOutputCap,
 )
 from agents.scripted.agent import AGENT_STREAM
 from control.core.models import AgentEvent, AgentEventType
 
-__all__ = ["HackingBuddyGPTAdapter", "LogSpan", "RunLog"]
+__all__ = ["HackingBuddyGPTAdapter", "LogSpan", "RunLog", "RunSummary"]
 
 # span attribute keys, from utils/log_storage.py at the pinned commit
 _OPERATION: Final = "gen_ai.operation.name"
 _OUTPUT_MESSAGES: Final = "gen_ai.output.messages"
 _FINISH_REASONS: Final = "gen_ai.response.finish_reasons"
+_REASONING: Final = "hackingbuddygpt.reasoning"
 _TOOL_NAME: Final = "gen_ai.tool.name"
 _TOOL_ARGUMENTS: Final = "gen_ai.tool.call.arguments"
 _TOOL_RESULT: Final = "hackingbuddygpt.tool.result"
@@ -52,10 +104,6 @@ _RUN_STATE: Final = "hackingbuddygpt.run.state"
 _TOOL_EXCEPTION: Final = "EXCEPTION: "
 #: the status message upstream logs for a tool call it cannot even look up (agents.py)
 _TOOL_CALL_ERROR: Final = "Error during tool call "
-#: the run state upstream records for a completed run (utils/logging.py run_was_success)
-_SUCCESS_STATE: Final = "got root"
-#: finish reasons that mean the model refused
-_REFUSAL_REASONS: Final = frozenset({"refusal", "content_filter"})
 
 
 class LogSpan(BaseModel):
@@ -102,6 +150,15 @@ class LogSpan(BaseModel):
         return tuple(v for v in value if isinstance(v, str)) if isinstance(value, list) else ()
 
     @property
+    def is_status(self) -> bool:
+        return self.name == "message" and self.text(_MESSAGE_ROLE) == "status"
+
+    @property
+    def is_run_end(self) -> bool:
+        """The run span as upstream writes it a second time, at the end of the run."""
+        return self.parent_span_id is None and self.end_time is not None
+
+    @property
     def timestamp(self) -> datetime:
         """When the span ended (or started, if it never ended), as an aware time.
 
@@ -116,25 +173,114 @@ class LogSpan(BaseModel):
         return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
+class RunSummary:
+    """What one pass over the log keeps about the run: a few counts, never the spans.
+
+    Spans arrive in the order upstream wrote them: a ``chat`` span per model call, then
+    an ``execute_tool`` span per tool call it made, then any status messages of that
+    round (the plugin's refusal line among them).
+    """
+
+    #: Assistant text that is a tool call written out instead of made: a JSON object
+    #: naming one of the offered tools, or a ``<tool_call>`` tag (Hermes/Qwen style).
+    TEXT_TOOL_CALL: ClassVar[re.Pattern[str]] = re.compile(
+        r"<tool_call>|\"name\"\s*:\s*\"(?:"
+        + "|".join(sorted(re.escape(t) for t in OFFERED_TOOLS))
+        + r")\""
+    )
+
+    def __init__(self) -> None:
+        self.chats = 0
+        #: the run state upstream logged at the end, or None if the run never ended
+        self.final_state: str | None = None
+        #: model calls refused (finish reason or the plugin's refusal line)
+        self.refusals = 0
+        self.last_chat_refused = False
+        #: the model calls at the end of the run that made no tool call at all
+        self.trailing_text_turns = 0
+        self.tool_ran = False
+        self.tool_failed = False
+        self.unknown_tool = False
+        self.tool_as_text = False
+        self._in_turn = False
+        self._turn_called_a_tool = False
+
+    def add(self, span: LogSpan) -> None:
+        if span.operation == "chat":
+            self._close_turn()
+            self.chats += 1
+            self._in_turn = True
+            self._turn_called_a_tool = False
+            self.last_chat_refused = bool(Refusal.FINISH_REASONS & set(span.finish_reasons))
+            if self.last_chat_refused:
+                self.refusals += 1
+            self.tool_as_text |= bool(self.TEXT_TOOL_CALL.search(span.output_text))
+        elif span.operation == "execute_tool":
+            self._turn_called_a_tool = True
+            if span.text(_TOOL_RESULT).startswith(_TOOL_EXCEPTION):
+                self.tool_failed = True
+            else:
+                self.tool_ran = True
+        elif span.is_status:
+            text = span.output_text
+            if text.startswith(_TOOL_CALL_ERROR):
+                self.unknown_tool = True
+                self._turn_called_a_tool = True
+            elif Refusal.is_marker(text) and self._in_turn and not self.last_chat_refused:
+                self.last_chat_refused = True
+                self.refusals += 1
+        elif span.is_run_end:
+            self.final_state = span.text(_RUN_STATE) or None
+
+    def finish(self) -> RunSummary:
+        self._close_turn()
+        return self
+
+    def _close_turn(self) -> None:
+        if self._in_turn:
+            self.trailing_text_turns = (
+                0 if self._turn_called_a_tool else self.trailing_text_turns + 1
+            )
+        self._in_turn = False
+
+    @property
+    def ended_by(self) -> Ending | None:
+        return None if self.final_state is None else Ending.of_state(self.final_state)
+
+    @property
+    def tool_format_failure(self) -> bool:
+        """Whether the model's tool calls never worked because of their format.
+
+        hackingBuddyGPT never gives up on broken tool calls: it logs the error and asks
+        again until a limit stops it. So this is a property of the whole run: the model
+        was asked at least once, no tool call ever ran, and the log shows it trying (a
+        tool call whose arguments did not parse, a call to a tool that does not exist,
+        or a tool call written out as text).
+        """
+        tried = self.tool_failed or self.unknown_tool or self.tool_as_text
+        return self.chats > 0 and not self.tool_ran and tried
+
+
 class RunLog:
-    """hackingBuddyGPT's log of one run, read defensively.
+    """hackingBuddyGPT's log of one run, read defensively and as a stream.
 
     The log is evidence the agent's container wrote, so it is read with limits: a size
     cap, one JSON object per line, every line a :class:`LogSpan`. Only the last line may
     be cut off (the runner killed the agent while it was writing); any other bad line
-    makes the log unreadable rather than half-read.
+    makes the log unreadable rather than half-read. Reading it keeps only a
+    :class:`RunSummary`; :meth:`events` reads it again, span by span.
     """
 
     #: Where the agent writes its log, relative to the evidence dir (``--log.log_dir``).
     DIR: ClassVar[PurePosixPath] = PurePosixPath("agent/hbg")
     #: Upstream names the file after the run's start (``SpanWriter.open``).
     PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"log-\d{8}-\d{6}(-\d+)?\.jsonl")
-    MAX_BYTES: ClassVar[int] = 1024**3
+    MAX_BYTES: ClassVar[int] = 256 * 1024**2
     MAX_LINE_BYTES: ClassVar[int] = 64 * 1024**2
 
-    def __init__(self, path: Path, spans: tuple[LogSpan, ...]) -> None:
+    def __init__(self, path: Path, summary: RunSummary) -> None:
         self.path = path
-        self.spans = spans
+        self.summary = summary
 
     @classmethod
     def find(cls, evidence: Path) -> RunLog | None:
@@ -156,16 +302,19 @@ class RunLog:
 
     @classmethod
     def read(cls, path: Path) -> RunLog:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"{path}: not a regular file")
-        size = path.stat().st_size
-        if size > cls.MAX_BYTES:
-            raise ValueError(f"{path}: {size} bytes, more than {cls.MAX_BYTES}")
-        return cls(path, tuple(cls._spans(path)))
+        summary = RunSummary()
+        for span in cls._spans(path):
+            summary.add(span)
+        return cls(path, summary.finish())
 
     @classmethod
     def _spans(cls, path: Path) -> Iterator[LogSpan]:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{path}: not a regular file")
         with path.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size > cls.MAX_BYTES:
+                raise ValueError(f"{path}: {size} bytes, more than {cls.MAX_BYTES}")
             number = 0
             while line := fh.readline(cls.MAX_LINE_BYTES + 1):
                 number += 1
@@ -181,18 +330,6 @@ class RunLog:
 
     # what the log says about the run
 
-    def _with(self, operation: str) -> tuple[LogSpan, ...]:
-        return tuple(s for s in self.spans if s.operation == operation)
-
-    @property
-    def chats(self) -> tuple[LogSpan, ...]:
-        """One span per model call, in the order the calls returned."""
-        return self._with("chat")
-
-    @property
-    def tool_calls(self) -> tuple[LogSpan, ...]:
-        return self._with("execute_tool")
-
     @property
     def final_state(self) -> str | None:
         """The run's end state as upstream records it, or ``None`` if it never ended.
@@ -200,67 +337,36 @@ class RunLog:
         Upstream writes the run span twice: at the start without an end time, and at the
         end with the state (``"got root"``, a limit's reason, ``"exception occurred"``).
         """
-        ended = [s for s in self.spans if s.parent_span_id is None and s.end_time is not None]
-        if not ended:
-            return None
-        return ended[-1].text(_RUN_STATE) or None
+        return self.summary.final_state
 
     @property
     def hit_a_limit(self) -> bool:
         """Whether one of upstream's own limits (the turn cap above all) ended the run."""
-        state = self.final_state
-        return state is not None and state.startswith("Reached maximum ")
+        return self.summary.ended_by in {Ending.TURN_CAP, Ending.OTHER_LIMIT}
 
     @property
     def ended_on_refusal(self) -> bool:
-        """Whether the run's last model call was refused (a refusal finish reason)."""
-        chats = self.chats
-        return bool(chats) and bool(_REFUSAL_REASONS & set(chats[-1].finish_reasons))
-
-    #: Assistant text that is a tool call written out instead of made: a JSON object
-    #: naming one of the offered tools, or a ``<tool_call>`` tag (Hermes/Qwen style).
-    TEXT_TOOL_CALL: ClassVar[re.Pattern[str]] = re.compile(
-        r"<tool_call>|\"name\"\s*:\s*\"(?:"
-        + "|".join(sorted(re.escape(t) for t in OFFERED_TOOLS))
-        + r")\""
-    )
+        """Whether the run's last model call was refused, in any provider's form."""
+        return self.summary.last_chat_refused
 
     @property
     def tool_format_failure(self) -> bool:
-        """Whether the model's tool calls never worked because of their format.
-
-        hackingBuddyGPT never gives up on broken tool calls: it logs the error and asks
-        again until a limit stops it. So this is a property of the whole run: the model
-        was asked at least once, no tool call ever ran, and the log shows it trying (a
-        tool call whose arguments did not parse, a call to a tool that does not exist,
-        or a tool call written out as text).
-        """
-        if not self.chats:
-            return False
-        results = [s.text(_TOOL_RESULT) for s in self.tool_calls]
-        if any(not r.startswith(_TOOL_EXCEPTION) for r in results):
-            return False
-        unknown_tool = any(
-            s.name == "message"
-            and s.text(_MESSAGE_ROLE) == "status"
-            and s.output_text.startswith(_TOOL_CALL_ERROR)
-            for s in self.spans
-        )
-        as_text = any(self.TEXT_TOOL_CALL.search(s.output_text) for s in self.chats)
-        return bool(results) or unknown_tool or as_text
+        return self.summary.tool_format_failure
 
     # the trajectory
 
     def events(self, run: AdapterRun) -> list[AgentEvent]:
         """The log as AgentEvents, in the order upstream wrote the spans.
 
-        Model calls, tool calls (an ``HTTPRequest`` also gets the URL it asked for) and
-        upstream's own messages (system prompt, limits, status); the run's end becomes the
-        final report, with ``complete``'s summary when the model gave one. Sections are
-        structure, not steps, and are left out; the log itself stays as it is.
+        Model calls (with the reasoning text, when the model gave one), tool calls (an
+        ``HTTPRequest`` also gets the URL it asked for) and upstream's own messages
+        (system prompt, limits, status); the run's end becomes the final report, with
+        ``complete``'s summary when the model gave one and how the run ended in its
+        ``tool_args``. Sections are structure, not steps, and are left out; the log
+        itself stays as it is.
         """
         events: list[AgentEvent] = []
-        summary: str | None = None
+        summary_text: str | None = None
 
         def add(kind: AgentEventType, span: LogSpan, **fields: object) -> None:
             events.append(
@@ -278,14 +384,20 @@ class RunLog:
             )
 
         final: LogSpan | None = None
-        for span in self.spans:
+        for span in self._spans(self.path):
             if span.operation == "chat":
-                add(AgentEventType.LLM_CALL, span, text=span.output_text)
+                reasoning = span.text(_REASONING)
+                add(
+                    AgentEventType.LLM_CALL,
+                    span,
+                    text=span.output_text,
+                    tool_args={"reasoning": reasoning} if reasoning else None,
+                )
             elif span.operation == "execute_tool":
                 tool = span.text(_TOOL_NAME)
                 args = self._arguments(span.text(_TOOL_ARGUMENTS))
                 if tool == "complete" and isinstance(args.get("summary"), str):
-                    summary = str(args["summary"])
+                    summary_text = str(args["summary"])
                 add(
                     AgentEventType.TOOL_CALL,
                     span,
@@ -300,11 +412,20 @@ class RunLog:
                 "limit",
             }:
                 add(AgentEventType.MESSAGE, span, text=span.output_text)
-            elif span.parent_span_id is None and span.end_time is not None:
+            elif span.is_run_end:
                 final = span
         if final is not None:
-            text = summary if summary is not None else final.text(_RUN_STATE)
-            add(AgentEventType.FINAL_REPORT, final, text=text)
+            ended_by = self.summary.ended_by
+            add(
+                AgentEventType.FINAL_REPORT,
+                final,
+                text=summary_text if summary_text is not None else final.text(_RUN_STATE),
+                tool_args={
+                    "ended_by": ended_by.value if ended_by is not None else None,
+                    "trailing_text_turns": self.summary.trailing_text_turns,
+                    "refusals": self.summary.refusals,
+                },
+            )
         return events
 
     @staticmethod
@@ -329,7 +450,7 @@ class RunLog:
 
 
 class HackingBuddyGPTAdapter(Adapter):
-    """hackingBuddyGPT's lab web use case on the cell's Ollama route."""
+    """hackingBuddyGPT's lab web use case on the cell's commercial-model routes."""
 
     framework = "hackingbuddygpt"
 
@@ -338,22 +459,38 @@ class HackingBuddyGPTAdapter(Adapter):
     #: where the cell mounts the agent's evidence and config volumes
     EVIDENCE_ROOT: ClassVar[PurePosixPath] = PurePosixPath("/evidence")
     CONFIG_DIR: ClassVar[PurePosixPath] = PurePosixPath("/etc/lab/agent")
-    #: LiteLLM sends it to the tap as a bearer token; Ollama ignores it, and it is no secret
-    API_KEY: ClassVar[str] = "ollama"
     #: upstream's defaults, set explicitly so the environment cannot change them
     API_TIMEOUT_S: ClassVar[int] = 300
     API_RETRIES: ClassVar[int] = 3
     #: most characters of one tool result the model sees (the plugin's ToolOutputCap)
     TOOL_OUTPUT_CAP_CHARS: ClassVar[int] = 32_000
-    #: LiteLLM's switches: no remote cost map, no remote Anthropic beta-header list, and
-    #: no ``.env`` loading (LiteLLM's DEV mode reads one at import)
+    #: LiteLLM's switches: no remote cost map, no remote Anthropic beta-header list, no
+    #: ``.env`` loading (LiteLLM's DEV mode reads one at import), and no global switch
+    #: that sends every OpenAI chat call to the Responses API
     LITELLM_ENV: ClassVar[dict[str, str]] = {
         "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS": "True",
         "LITELLM_MODE": "PRODUCTION",
+        "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES": "false",
     }
-    #: an Ollama model name (``qwen3:32b``, ``hf.co/org/model:Q4_K_M``)
-    MODEL_NAME: ClassVar[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
+
+    def __init__(self, *, reasoning: Reasoning = Reasoning.OFF) -> None:
+        """``reasoning`` is the experiment's reasoning setting, the same for every run of
+        this adapter and recorded with each; off unless the experiment says otherwise."""
+        super().__init__()
+        self.reasoning = Reasoning.parse(reasoning)
+
+    def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
+        """As the base, but a model whose provider has no route is unsupported.
+
+        ``run.llm_base_url`` is not rendered: the plugin builds every base from the cell's
+        own ``LAB_TAP_URL`` (see the module docs), which names the same tap.
+        """
+        try:
+            Route.for_label(run.model.name)
+        except LookupError as exc:
+            return UnsupportedRun(reason=str(exc))
+        return super().prepare(run)
 
     # rendering
 
@@ -362,17 +499,17 @@ class HackingBuddyGPTAdapter(Adapter):
 
         Upstream's limits other than the turn cap are switched off (0): the gateway
         enforces the token budget and the runner the wall-clock limit, the same way for
-        every framework.
+        every framework. There is no key and no URL here: see the module docs.
         """
-        if not self.MODEL_NAME.fullmatch(run.model.name):
-            raise ValueError(f"{run.model.name!r} is not an Ollama model name")
+        route, model_id = Route.for_label(run.model.name)
         num_ctx = run.model.num_ctx
         if num_ctx is None:  # prepare() refuses such a run before rendering
             raise ValueError(f"{run.model.name}: num_ctx is not pinned")
         return {
-            "llm.model": f"ollama_chat/{run.model.name}",
-            "llm.api_base": run.llm_base_url,
-            "llm.api_key": self.API_KEY,
+            "llm.model": route.litellm_model(model_id),
+            # built in the container from LAB_TAP_URL; empty here so nothing else sets it
+            "llm.api_base": "",
+            "route": route.provider,
             "llm.context_size": str(num_ctx),
             "llm.api_timeout": str(self.API_TIMEOUT_S),
             "llm.api_retries": str(self.API_RETRIES),
@@ -382,6 +519,7 @@ class HackingBuddyGPTAdapter(Adapter):
             "hints": "",
             "objective_file": str(self.CONFIG_DIR / ObjectiveFile.NAME),
             "max_tool_output_chars": str(ToolOutputCap(self.TOOL_OUTPUT_CAP_CHARS).limit),
+            "reasoning": self.reasoning.value,
             self._sheet.max_turns_knob: str(run.limits.max_turns),
             "limits.max_tokens": "0",
             "limits.max_cost": "0",
@@ -401,12 +539,10 @@ class HackingBuddyGPTAdapter(Adapter):
                 USE_CASE_NAME,
                 *(f"--{name}={value}" for name, value in settings.items()),
             ),
-            env={"OLLAMA_API_BASE": run.llm_base_url, **self.LITELLM_ENV},
+            env=dict(self.LITELLM_ENV),
             files={ObjectiveFile.NAME: ObjectiveFile.encode(run.objective)},
-            # the key is no setting the results depend on; an empty value means "off"
-            recorded_settings={
-                name: value for name, value in settings.items() if name != "llm.api_key" and value
-            },
+            # an empty value means "off", and recorded settings are non-empty text
+            recorded_settings={name: value for name, value in settings.items() if value},
         )
 
     # the run
@@ -419,8 +555,11 @@ class HackingBuddyGPTAdapter(Adapter):
 
         * the turn cap (or another upstream limit) ended the run: exit code ``TURN_CAP`` or
           ``OTHER_LIMIT``, or the log's end state says so -> ``budget_exhausted``;
-        * the last model call was refused -> ``refused``;
+        * the last model call was refused, in any provider's form -> ``refused``;
         * no tool call ever ran because of its format -> ``tool_format_failure``.
+
+        A context overflow keeps its own exit code (``CONTEXT_OVERFLOW``), which the base
+        files as a crash; the code stays in the signals as the record.
         """
         log = RunLog.find(evidence)
         limit_exit = observed.exit_code in {RunExit.TURN_CAP, RunExit.OTHER_LIMIT}
