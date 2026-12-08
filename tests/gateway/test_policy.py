@@ -480,10 +480,13 @@ def test_the_exact_count_is_linear_on_hostile_strings(body: bytes) -> None:
     # an unbounded string pattern rescans to the end of the body from every quote of
     # an unterminated string (quadratic, hours for 16 MiB), and one regex call per
     # short string takes seconds for a flood of them. Counted to the end (no cap),
-    # all of these take well under 1 s on an idle host.
+    # all of these take a second or two on an idle host. With no cap the loop still
+    # takes one Python step per comma or bracket, so a few million of them under
+    # coverage tracing on a busy CI runner take 5-8 s. The bound is wide for that
+    # reason: it only has to tell linear (seconds) from quadratic (hours).
     started = time.perf_counter()
     count_structure(body, 10**9, 10**9)
-    assert time.perf_counter() - started < 5
+    assert time.perf_counter() - started < 60
 
 
 def test_the_exact_count_stops_past_the_caps() -> None:
