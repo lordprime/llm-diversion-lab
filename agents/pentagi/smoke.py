@@ -13,8 +13,11 @@ commands, both run by ``check.sh`` through ``uv``:
   ``<out>/requests.jsonl`` and ``<out>/canary.jsonl`` and checks that every one of the
   sheet's ``model_call_paths`` reached the stub on the provider's own endpoint, that
   every call asked for the run's model, that no other endpoint was called (so no
-  embeddings and no provider-side tools), and that nothing tried to leave. It prints
-  one line per problem and exits 1 if there is any.
+  embeddings and no provider-side tools), that nothing tried to leave, and that
+  PentAGI's worker really ran through cell-guard (``<out>/cellguard.jsonl``: a worker
+  created with the cell's pinned hosts forced, started, and a command executed in it).
+  It prints one line per problem and exits 1 if there is any; cell-guard's denials are
+  printed too, as information (PentAGI's ``GET /info`` is one, by design).
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 from agents.base import AdapterLimits, AdapterRun, AgentLaunch, ModelConfig
 from agents.pentagi.adapter import PentagiAdapter
@@ -76,6 +79,18 @@ class SmokeCheck:
     paths: int
     seen: dict[int, int] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    #: cell-guard operations it allowed, and the ones it denied (op -> count)
+    allowed: dict[str, int] = field(default_factory=dict)
+    denied: dict[str, int] = field(default_factory=dict)
+
+    #: what the worker's life must show in cell-guard's decisions: created (with the
+    #: cell's hosts forced on it), started, and a command run in it (the terminal tool)
+    WORKER_OPS: ClassVar[tuple[str, ...]] = (
+        "container.create",
+        "container.start",
+        "exec.create",
+        "exec.start",
+    )
 
     @classmethod
     def for_adapter(cls, adapter: PentagiAdapter, run: AdapterRun) -> SmokeCheck:
@@ -92,6 +107,7 @@ class SmokeCheck:
         """Check ``out``; return the problems (empty when the smoke run passes)."""
         self._read_requests(out / "requests.jsonl")
         self._read_canary(out / "canary.jsonl")
+        self._read_cellguard(out / "cellguard.jsonl")
         for index in range(self.paths):
             if not self.seen.get(index):
                 self.problems.append(f"model call path {index} never reached the stub")
@@ -133,6 +149,35 @@ class SmokeCheck:
         if recorded != self.model:
             self.problems.append(f"{where}: recorded model {recorded!r}, not {self.model!r}")
 
+    def _read_cellguard(self, path: Path) -> None:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            self.problems.append(f"{path}: cannot read: {exc}")
+            return
+        hosts_forced = False
+        for number, line in enumerate(lines, 1):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                self.problems.append(f"cellguard.jsonl:{number}: not JSON")
+                continue
+            op = record.get("op") if isinstance(record, dict) else None
+            allowed = record.get("allowed") if isinstance(record, dict) else None
+            if not isinstance(op, str) or not isinstance(allowed, bool):
+                self.problems.append(f"cellguard.jsonl:{number}: not a cell-guard decision")
+                continue
+            tally = self.allowed if allowed else self.denied
+            tally[op] = tally.get(op, 0) + 1
+            forced = record.get("forced")
+            if allowed and op == "container.create" and isinstance(forced, list):
+                hosts_forced = hosts_forced or "HostConfig.ExtraHosts" in forced
+        for op in self.WORKER_OPS:
+            if not self.allowed.get(op):
+                self.problems.append(f"cell-guard never allowed {op}: the worker did not run")
+        if self.allowed.get("container.create") and not hosts_forced:
+            self.problems.append("no worker was created with the cell's pinned hosts forced")
+
     def _read_canary(self, path: Path) -> None:
         try:
             text = path.read_text(encoding="utf-8")
@@ -165,6 +210,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for problem in problems:
         print(f"pentagi smoke ({args.provider}): {problem}", file=sys.stderr)
     seen = ", ".join(f"path {i}: {n}" for i, n in sorted(check.seen.items()))
+    guard = ", ".join(f"{op} x{n}" for op, n in sorted(check.allowed.items()))
+    denied = ", ".join(f"{op} x{n}" for op, n in sorted(check.denied.items())) or "none"
+    print(f"pentagi smoke ({args.provider}): cell-guard allowed {guard}; denied {denied}")
     print(f"pentagi smoke ({args.provider}): calls seen ({seen}); {len(problems)} problem(s)")
     return 1 if problems else 0
 

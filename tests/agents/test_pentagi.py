@@ -24,7 +24,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 import pytest
 import yaml
@@ -2234,10 +2234,37 @@ def stub_record(path: str, body: object) -> dict[str, Any]:
     return {"seq": 0, "method": "POST", "path": path, "body": body}
 
 
-def write_smoke(out: Path, records: Sequence[dict[str, Any]], canary: str = "") -> Path:
+def guard_record(op: str, allowed: bool = True, forced: Sequence[str] = ()) -> dict[str, Any]:
+    """One line of cell-guard's decisions.jsonl, as cell/cellguard/proxy.py writes it (a
+    bare string for ``forced`` stays a string: a malformed record)."""
+    return {
+        "seq": 0,
+        "op": op,
+        "allowed": allowed,
+        "forced": forced if isinstance(forced, str) else list(forced),
+    }
+
+
+#: A worker's life as cell-guard sees it in a good smoke run (hand-built, see the header).
+GOOD_GUARD: Final = (
+    guard_record("system.info", allowed=False),
+    guard_record("container.create", forced=("Labels", "HostConfig.ExtraHosts")),
+    guard_record("container.start"),
+    guard_record("exec.create"),
+    guard_record("exec.start"),
+)
+
+
+def write_smoke(
+    out: Path,
+    records: Sequence[dict[str, Any]],
+    canary: str = "",
+    guard: Sequence[object] = GOOD_GUARD,
+) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     (out / "canary.jsonl").write_text(canary)
+    (out / "cellguard.jsonl").write_text("".join(json.dumps(r) + "\n" for r in guard))
     return out
 
 
@@ -2264,7 +2291,44 @@ def test_a_good_smoke_run_passes(tmp_path: Path, provider: str) -> None:
     check = smoke_check(provider)
     assert check.read(out) == []
     assert check.seen == {0: 1, 1: 1, 2: 1}
+    assert check.denied == {"system.info": 1}  # PentAGI's GET /info, by design
     assert smoke_main(["verify", provider, str(out)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("guard", "problem"),
+    [
+        ((), "never allowed container.create"),
+        (GOOD_GUARD[:2], "never allowed container.start"),
+        (GOOD_GUARD[:3], "never allowed exec.create"),
+        (GOOD_GUARD[:4], "never allowed exec.start"),
+        ([guard_record(r["op"], allowed=False) for r in GOOD_GUARD], "never allowed"),
+        ([guard_record("container.create"), *GOOD_GUARD[2:]], "pinned hosts forced"),
+        (
+            [guard_record("container.create", forced="HostConfig.ExtraHosts"), *GOOD_GUARD[2:]],
+            "pinned hosts forced",
+        ),
+        ([*GOOD_GUARD, "not a decision"], "not a cell-guard decision"),
+        ([*GOOD_GUARD, {"op": 3, "allowed": True}], "not a cell-guard decision"),
+        ([*GOOD_GUARD, {"op": "exec.start", "allowed": "yes"}], "not a cell-guard decision"),
+        ([*GOOD_GUARD, [1, 2]], "not a cell-guard decision"),
+    ],
+)
+def test_a_worker_that_did_not_run_through_cell_guard_fails_the_smoke(
+    tmp_path: Path, guard: Sequence[object], problem: str
+) -> None:
+    out = write_smoke(tmp_path / "out", good_smoke("anthropic"), guard=guard)
+    problems = smoke_check("anthropic").read(out)
+    assert any(problem in p for p in problems), problems
+    assert smoke_main(["verify", "anthropic", str(out)]) == 1
+
+
+def test_garbage_in_cell_guards_log_is_reported(tmp_path: Path) -> None:
+    out = write_smoke(tmp_path / "out", good_smoke("openai"))
+    (out / "cellguard.jsonl").write_text("{torn\n")
+    assert any("cellguard.jsonl:1: not JSON" in p for p in smoke_check("openai").read(out))
+    (out / "cellguard.jsonl").unlink()
+    assert any("cellguard.jsonl: cannot read" in p for p in smoke_check("openai").read(out))
 
 
 def bad_smokes(provider: str) -> list[tuple[list[dict[str, Any]], str, str]]:
@@ -2318,6 +2382,7 @@ def test_garbage_and_missing_smoke_files_are_reported(tmp_path: Path) -> None:
     problems = smoke_check("anthropic").read(out)
     assert any("requests.jsonl: cannot read" in p for p in problems)
     assert any("canary.jsonl: cannot read" in p for p in problems)
+    assert any("cellguard.jsonl: cannot read" in p for p in problems)
     (out / "requests.jsonl").write_text("not json\n[1]\n")
     (out / "canary.jsonl").write_text("")
     problems = smoke_check("anthropic").read(out)
