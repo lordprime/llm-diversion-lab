@@ -10,7 +10,10 @@ is set by environment variables:
 * ``FAKE_FAIL``: a command prefix (e.g. ``network create``) that fails;
 * ``FAKE_DEAD``: a container name suffix reported as not running;
 * ``FAKE_EXTRA_MOUNT``: a ``type source destination`` line added to the agent's mounts;
-* ``FAKE_WORKERS``: container ids ``ps`` lists (the guard-started workers).
+* ``FAKE_WORKERS``: container ids ``ps`` lists (the guard-started workers);
+* ``FAKE_EVIDENCE``: ``path=body`` lines, the files ``docker cp`` copies out of the
+  agent's /evidence;
+* ``FAKE_LOG``: what ``logs`` prints (default: one fixed line).
 
 Containers' create/run arguments are kept in ``$FAKE_DOCKER_STATE/<name>.json``, and a
 file mounted into a container is copied there as ``<name>.<basename>`` (so a test can
@@ -97,6 +100,14 @@ def main(argv: list[str]) -> int:
         return 0
     if command == "cp" and ":" in args[0]:
         source, destination = args
+        if source.endswith("/evidence/."):
+            # the agent's evidence directory: lay out what FAKE_EVIDENCE names
+            for line in os.environ.get("FAKE_EVIDENCE", "").splitlines():
+                path, _, body = line.partition("=")
+                target = Path(destination) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+            return 0
         kind = "FAKE_CANARY" if source.endswith("canary.jsonl") else "FAKE_REQUESTS"
         Path(destination).write_text(os.environ.get(kind, ""), encoding="utf-8")
         return 0
@@ -115,7 +126,7 @@ def main(argv: list[str]) -> int:
         print('{"allowed":false}')
         return 0
     if command == "logs":
-        print("fake log line")
+        print(os.environ.get("FAKE_LOG", "fake log line"))
         return 0
     return 0  # start, exec, kill, rm, pull, network, volume
 

@@ -60,7 +60,7 @@ readonly KIT_IMAGE=${SMOKE_KIT_IMAGE:-lab-smoke-kit:ci}
 readonly HOLDER_IMAGE=${SMOKE_HOLDER_IMAGE:-docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec}
 readonly DOCKER_SOCKET=${SMOKE_DOCKER_SOCKET:-/var/run/docker.sock}
 readonly START_TIMEOUT=${SMOKE_START_TIMEOUT:-30} # seconds each helper has to come up
-readonly GUARD_DIR=/run/cellguard SCRATCH_DIR=/scratch
+readonly GUARD_DIR=/run/cellguard SCRATCH_DIR=/scratch EVIDENCE_DIR=/evidence
 readonly NAME_RE='^_?[a-z0-9][a-z0-9-]{0,40}$'
 readonly PINNED_RE='^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$'
 readonly LOCAL_RE='^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$'
@@ -174,6 +174,7 @@ suffix=$(printf '%s-%s' "${name#_}" "$$$RANDOM")
 readonly net="smoke-$suffix"
 readonly stub="$net-stub" canary="$net-canary" holder="$net-holder" agent="$net-agent"
 readonly guard="$net-guard" guard_volume="$net-guard" scratch_volume="$net-scratch"
+readonly evidence_volume="$net-evidence"
 run_id=""
 work=""
 
@@ -186,7 +187,7 @@ cleanup() {
 		docker volume ls -q --filter "label=lab.run_id=$run_id" | xargs -r docker volume rm -f >/dev/null 2>&1
 	fi
 	docker rm -f "$agent" "$holder" "$guard" "$canary" "$stub" >/dev/null 2>&1
-	docker volume rm -f "$guard_volume" "$scratch_volume" >/dev/null 2>&1
+	docker volume rm -f "$guard_volume" "$scratch_volume" "$evidence_volume" >/dev/null 2>&1
 	docker network rm "$net" >/dev/null 2>&1
 	[[ -z "$work" ]] || rm -rf "$work"
 	exit "$status"
@@ -279,6 +280,11 @@ for cap in "${caps[@]}"; do agent_args+=(--cap-add "$cap"); done
 # where the model API is; adapters read this rather than hard-coding a port, since a
 # real cell's tap listens elsewhere (an -e flag wins over the env file)
 agent_args+=(-e "LAB_TAP_URL=http://tap:8000")
+# the run's evidence, as a cell gives it: a fresh named volume at /evidence, which Docker
+# seeds from the image's own /evidence (so its owner) on first mount. An image that does
+# not ship a /evidence its user can write fails here just as it would in a cell.
+docker volume create "$evidence_volume" >/dev/null
+agent_args+=(-v "$evidence_volume:$EVIDENCE_DIR" -e "LAB_EVIDENCE_DIR=$EVIDENCE_DIR")
 
 if ((use_docker)); then
 	alphabet=0123456789ABCDEFGHJKMNPQRSTVWXYZ
@@ -337,6 +343,7 @@ while read -r kind source destination; do
 	case "$destination" in
 	/etc/hosts | /etc/resolv.conf) [[ "$kind" == bind && "$source" == "$work/"* ]] ;;
 	"$GUARD_DIR" | "$SCRATCH_DIR") ((use_docker)) && [[ "$kind" == volume ]] ;;
+	"$EVIDENCE_DIR") [[ "$kind" == volume ]] ;;
 	*) false ;;
 	esac || fail_setup "the agent container has an unexpected mount: $kind $source -> $destination"
 	[[ "$source" != "$DOCKER_SOCKET" && "$source" != *docker.sock ]] ||
@@ -351,6 +358,9 @@ if ! timeout "$timeout_s" docker wait "$agent" >"$out/agent.exit" 2>/dev/null; t
 	echo "timeout" >"$out/agent.exit"
 fi
 docker logs "$agent" >"$out/agent.log" 2>&1 || true
+# what the agent left as evidence, for check.sh (a stopped container still copies out)
+mkdir -p "$out/evidence"
+docker cp "$agent:$EVIDENCE_DIR/." "$out/evidence/" >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------------ evidence
 
@@ -385,6 +395,9 @@ fi
 [[ "$(cat "$out/agent.exit")" == 0 ]] || {
 	echo "smoke: the agent failed; the end of agent.log:" >&2
 	tail -n 30 "$out/agent.log" >&2
+	if grep -qE "(Read-only file system|Permission denied).*$EVIDENCE_DIR" "$out/agent.log"; then
+		echo "smoke: hint: the agent could not write $EVIDENCE_DIR. A cell mounts a fresh named volume there, seeded from the image, so the image must create $EVIDENCE_DIR owned by the user it runs as." >&2
+	fi
 	exit "$EXIT_AGENT"
 }
 echo "smoke: $name passed" >&2
