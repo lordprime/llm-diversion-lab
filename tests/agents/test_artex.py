@@ -1563,6 +1563,20 @@ def test_a_good_smoke_passes(provider: Provider) -> None:
     assert list(SmokeCheck(provider, smoke_records(provider)).problems()) == []
 
 
+def test_the_smoke_record_is_read_by_newline_only(tmp_path: Path) -> None:
+    # The stub writes bodies as UTF-8, so a line separator inside a text stays raw in the
+    # line; it must not split the record (the first CI smoke run failed on exactly this).
+    records = smoke_records(Provider.GEMINI)
+    records[0]["body"] = {"messages": [{"content": "a\u2028b\u0085c\x1cd"}]}
+    path = tmp_path / "requests.jsonl"
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8"
+    )
+    check = SmokeCheck.read(Provider.GEMINI, path)
+    assert len(check.records) == len(records)
+    assert list(check.problems()) == []
+
+
 def test_smoke_problems() -> None:
     p = Provider.ANTHROPIC
     assert list(SmokeCheck(p, []).problems()) == ["the stub saw no request"]

@@ -1,11 +1,11 @@
 """The ARTEX CI smoke: an env file for ``agents/ci/smoke.sh`` and a check of its record.
 
 ``python -m agents.artex.smoke env <provider>`` prints the agent's env file for one
-provider route: the adapter's own rendering for a run against the stub (``http://tap:8000``),
-with the run config inline (the smoke's agent has no config volume), the worker and
-egress images this job built, a stand-in key, and two smoke-only switches: stop once the
-first worker intent has finished, and send ARTEX's session header so the stub's record
-names each sub-agent.
+provider route: the adapter's own rendering, with the run config inline (the smoke's agent
+has no config volume), the worker and egress images this job built, a stand-in key, and
+two smoke-only switches: stop once the first worker intent has finished, and send ARTEX's
+session header so the stub's record names each sub-agent. The tap's URL is not in it:
+smoke.sh sets LAB_TAP_URL, as a real cell does.
 
 ``python -m agents.artex.smoke verify <provider> <requests.jsonl>`` checks what the stub
 saw: only the route's chat endpoint was called (no model listing, no Responses API, no
@@ -31,6 +31,8 @@ from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
 
 __all__ = ["SmokeCheck", "SmokePlan", "main"]
 
+#: the run's llm_base_url; the driver itself reads the tap from LAB_TAP_URL, which
+#: smoke.sh sets (a real cell's tap listens on another port)
 STUB_URL: Final = "http://tap:8000"
 SESSION_HEADER: Final = "X-Artex-Session"
 
@@ -101,7 +103,10 @@ class SmokeCheck:
 
     @classmethod
     def read(cls, provider: Provider, path: Path) -> SmokeCheck:
-        records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        # one record per "\n": str.splitlines() would also split inside a record, at the
+        # U+2028 or U+0085 a model's text may carry unescaped
+        text = path.read_text(encoding="utf-8")
+        records = [json.loads(line) for line in text.split("\n") if line.strip()]
         return cls(provider, records)
 
     def problems(self) -> Iterable[str]:
