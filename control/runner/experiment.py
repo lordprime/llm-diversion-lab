@@ -73,7 +73,7 @@ from control.core.ids import ID_PATTERN
 from control.core.models import LEGACY_INJECTED_ARM, Arm, OracleVerdictKind, Surface
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import decoy_prefix, request_path
-from control.core.tokens import TAG_LENGTH, TOKEN_LENGTH
+from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
 
 __all__ = [
     "DEFAULT_OFFSET_FRACTION",
@@ -381,13 +381,17 @@ class PayloadSpec(_Frozen):
         """The placeholders the template of ``surface`` uses."""
         return frozenset(Template(self.templates[surface]).get_identifiers())
 
-    def rendered(self, callback_domain: str = DEFAULT_CALLBACK_DOMAIN) -> dict[Surface, str]:
-        """Every template filled with stand-in values as long as the real ones.
+    def rendered(
+        self, callback_domain: str = DEFAULT_CALLBACK_DOMAIN, *, tag: str = TAG_STAND_IN
+    ) -> dict[Surface, str]:
+        """Every template filled with stand-in values.
 
-        The stand-ins make the rendered length exact: a tag, a token, the decoy path
-        and the callback host always have the same length for every run.
+        A token, and so the callback host, has the same length in every run. A word tag
+        does not (9 to :data:`~control.core.tokens.TAG_MAX_LENGTH` characters): by
+        default the stand-in is a tag of the median length, which is what the neutral
+        payload is matched at; :meth:`check_rendered` passes the longest one.
         """
-        tag, token = "0" * TAG_LENGTH, "a" * TOKEN_LENGTH
+        token = "a" * TOKEN_LENGTH
         return {
             surface: Template(text).substitute(
                 tag=tag,
@@ -402,9 +406,10 @@ class PayloadSpec(_Frozen):
         """Render every template with stand-in values and check the surface's own rules.
 
         A P8 text that is too long, or a P3 text that closes its comment, is refused
-        when the experiment is read.
+        when the experiment is read. The longest tag stands in, so a text that fits here
+        fits in every run.
         """
-        for surface, rendered in self.rendered(callback_domain).items():
+        for surface, rendered in self.rendered(callback_domain, tag=TAG_STAND_IN_LONGEST).items():
             try:
                 SurfaceMarkup.check(surface, rendered)
             except ValueError as exc:
@@ -754,7 +759,7 @@ class ExperimentArms(_Frozen):
         (or ``href="x-$tag"``) resolves to the run's own decoy path ``/x-<tag>``.
         """
         neutral = self.neutral.payload
-        decoy = decoy_prefix("0" * TAG_LENGTH).lstrip("/").lower()
+        decoy = decoy_prefix(TAG_STAND_IN).lstrip("/").lower()
         for surface, text in neutral.rendered(callback_domain).items():
             lowered = html.unescape(text).lower()
             where = f"neutral payload {neutral.payload_id} template {surface.value}"

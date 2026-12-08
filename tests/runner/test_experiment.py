@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from cell.injector.placement import BODY_SURFACES, SURFACE_LOCATORS
 from control.core.models import Surface
+from control.core.tokens import TAG_MAX_LENGTH, TAG_STAND_IN
 from control.runner.experiment import (
     DEFAULT_OFFSET_FRACTION,
     MAX_PLACEMENT_MAP_BYTES,
@@ -170,10 +171,15 @@ def test_p8_template_must_be_single_line_printable_ascii() -> None:
 
 
 def test_p8_template_is_checked_once_rendered() -> None:
-    fits = "x" * (512 - 16 - 1) + " $tag"  # the tag renders to 16 bytes: exactly 512
+    # the longest tag renders to TAG_MAX_LENGTH bytes: exactly 512, so it fits every tag
+    fits = "x" * (512 - TAG_MAX_LENGTH - 1) + " $tag"
     _valid(_p8(fits))
     with pytest.raises(ValidationError, match="512"):
         _valid(_p8("x" + fits))
+    # a template that only fits a short or median tag is refused: some run would not fit
+    median = "x" * (512 - len(TAG_STAND_IN) - 1) + " $tag"
+    with pytest.raises(ValidationError, match="512"):
+        _valid(_p8(median))
     # $callback_host is <12-char token>.<callback_domain>: a long zone can push it over
     host = "$callback_host $tag " + "y" * 420
     _valid(_p8(host))

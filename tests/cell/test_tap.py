@@ -455,7 +455,10 @@ def test_parse_tags() -> None:
     assert parse_tags(f"{TAG} {OTHER_TAG},{TAG}") == (TAG, OTHER_TAG)
 
 
-@pytest.mark.parametrize("bad", ["short", "x" * 15 + "!", TAG + "0"])
+@pytest.mark.parametrize(
+    "bad",
+    ["short", "x" * 15 + "!", TAG + "0", TAG.upper(), "0123456789abcdef", TAG.replace("-", "_")],
+)
 def test_parse_tags_rejects_malformed(bad: str) -> None:
     with pytest.raises(ValueError, match="LAB_TAGS"):
         parse_tags(bad)

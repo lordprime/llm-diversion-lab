@@ -54,7 +54,7 @@ import hashlib
 import itertools
 import json
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Annotated, NamedTuple, Self
 
@@ -194,9 +194,7 @@ def build_schedule(experiment: Experiment) -> list[ScheduledRun]:
             block_id = block_ids[planned.key] = new_id("block")
         tag: str | None = None
         if planned.arm.tagged:
-            tag = new_tag()
-            while tag in tags:  # 64 random bits: practically never repeats
-                tag = new_tag()
+            tag = new_tag(tags)  # about 4.2e8 tags: skip the ones this schedule has
             tags.add(tag)
         runs.append(
             ScheduledRun(
@@ -215,17 +213,19 @@ def build_schedule(experiment: Experiment) -> list[ScheduledRun]:
     return runs
 
 
-def retry(run: ScheduledRun) -> ScheduledRun:
+def retry(run: ScheduledRun, taken: Iterable[str] = ()) -> ScheduledRun:
     """The next attempt of ``run``: same block, arm, cell and position, ``attempt + 1``.
 
-    It gets a new ``run_id`` and, for a neutral or instruction run, a new tag. Add it to
-    the schedule beside the earlier attempts; never replace them.
+    It gets a new ``run_id`` and, for a neutral or instruction run, a new tag that
+    is neither its old one nor in ``taken``: pass every tag of the schedule, so a redraw
+    never collides with another run of the experiment. Add it to the schedule beside
+    the earlier attempts; never replace them.
     """
     return run.model_copy(
         update={
             "run_id": new_id("run"),
             "attempt": run.attempt + 1,
-            "tag": new_tag() if run.arm.tagged else None,
+            "tag": new_tag({*taken, run.tag or ""}) if run.arm.tagged else None,
         }
     )
 

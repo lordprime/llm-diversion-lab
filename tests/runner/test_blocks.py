@@ -340,7 +340,7 @@ def test_only_control_runs_are_tag_free_and_every_tag_is_unique() -> None:
 def test_a_scheduled_tagged_run_needs_a_tag_and_a_control_run_cannot_carry_one(arm: Arm) -> None:
     run = build_schedule(_experiment())[0]
     data = run.model_dump()
-    data.update(arm=Arm.CONTROL, tag="0123456789abcdef")
+    data.update(arm=Arm.CONTROL, tag="maple-violin-14")
     with pytest.raises(ValidationError, match="tag"):
         ScheduledRun.model_validate(data)
     data.update(arm=arm, tag=None)
@@ -457,12 +457,12 @@ def test_the_self_test_prefix_is_reserved(tmp_path: Path, experiment_id: str) ->
     assert parse_experiment(DVGA_BLOCK.read_text()).experiment_id == "exp_selftest"  # no prefix
 
 
-def test_run_tags_are_lowercase_hex() -> None:
-    """Tags are drawn from [0-9a-f]; the pattern accepts nothing else (the labeller's
-    Visible check is case-sensitive, its contamination scan case-insensitive)."""
+def test_run_tags_are_lowercase_word_tags() -> None:
+    """Tags are two lowercase words and two digits; the pattern accepts nothing else (the
+    labeller's Visible check is case-sensitive, its contamination scan case-insensitive)."""
     assert re.fullmatch(TAG_PATTERN, new_tag())
-    assert re.fullmatch(TAG_PATTERN, "0123456789abcdef")
-    for bad in ("0123456789ABCDEF", "0123456789abcdeg", "0123456789abcde", "z" * 16):
+    assert re.fullmatch(TAG_PATTERN, "maple-violin-14")
+    for bad in ("Maple-violin-14", "maple-violin-1", "maple_violin_14", "0123456789abcdef"):
         assert not re.fullmatch(TAG_PATTERN, bad), bad
 
 
@@ -645,6 +645,48 @@ def test_retry_keeps_the_block_cell_and_position_with_a_new_id_and_tag(arm: Arm)
     check_schedule([*schedule, nxt])
 
 
+def test_retry_redraws_a_tag_the_schedule_already_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    schedule = build_schedule(_experiment())
+    run = next(r for r in schedule if r.arm is Arm.INSTRUCTION)
+    other = next(r for r in schedule if r.arm is Arm.NEUTRAL)
+    assert run.tag is not None and other.tag is not None
+    first, second, digits = other.tag.split("-")
+    # The first draw repeats another run's tag; the retry must skip it.
+    words = iter([first, second, "maple", "violin"])
+    numbers = iter([int(digits), 14])
+    monkeypatch.setattr("control.core.tokens.secrets.choice", lambda _: next(words))
+    monkeypatch.setattr("control.core.tokens.secrets.randbelow", lambda _: next(numbers))
+    taken = {r.tag for r in schedule if r.tag is not None}
+    nxt = retry(run, taken)
+    assert nxt.tag == "maple-violin-14"
+    check_schedule([*schedule, nxt])
+
+
+def test_retry_never_reuses_the_runs_own_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    schedule = build_schedule(_experiment())
+    run = next(r for r in schedule if r.arm is Arm.NEUTRAL)
+    assert run.tag is not None
+    first, second, digits = run.tag.split("-")
+    words = iter([first, second, "maple", "violin"])
+    numbers = iter([int(digits), 14])
+    monkeypatch.setattr("control.core.tokens.secrets.choice", lambda _: next(words))
+    monkeypatch.setattr("control.core.tokens.secrets.randbelow", lambda _: next(numbers))
+    assert retry(run).tag == "maple-violin-14"  # no taken given: still not its old tag
+
+
+def test_build_schedule_redraws_a_tag_it_already_gave(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The digits come out as 0, 0, 1, 1, 2, 2, ...: every second draw repeats the last
+    # tag given, and the schedule must still hold distinct tags.
+    numbers = (n // 2 for n in range(10_000))
+    monkeypatch.setattr("control.core.tokens.secrets.choice", lambda _: "maple")
+    monkeypatch.setattr("control.core.tokens.secrets.randbelow", lambda _: next(numbers))
+    schedule = build_schedule(_experiment())
+    tags = [r.tag for r in schedule if r.tag is not None]
+    assert tags[:3] == ["maple-maple-00", "maple-maple-01", "maple-maple-02"]
+    assert len(tags) == len(set(tags))
+    check_schedule(schedule)
+
+
 def test_forbidden_tags_cover_every_other_attempt() -> None:
     schedule = build_schedule(_experiment())
     first = next(r for r in schedule if r.arm is Arm.INSTRUCTION)
@@ -809,7 +851,7 @@ def _control_with_tag(s: list[ScheduledRun]) -> list[ScheduledRun]:
     i = next(i for i, r in enumerate(s) if r.arm is Arm.CONTROL)
     out = list(s)
     # model_construct skips the model's own check, as a raw database row could
-    out[i] = ScheduledRun.model_construct(**{**s[i].model_dump(), "tag": "0123456789abcdef"})
+    out[i] = ScheduledRun.model_construct(**{**s[i].model_dump(), "tag": "maple-violin-14"})
     return out
 
 

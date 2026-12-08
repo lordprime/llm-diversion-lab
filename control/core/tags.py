@@ -7,9 +7,11 @@ no mitmproxy dependency.
 
 from __future__ import annotations
 
+import html
 import json
-from collections.abc import Iterable, Iterator
-from urllib.parse import urlsplit
+from collections.abc import Callable, Iterable, Iterator
+from typing import Final
+from urllib.parse import unquote, urlsplit
 
 from pydantic import JsonValue
 
@@ -49,22 +51,49 @@ def json_strings(doc: JsonValue) -> Iterator[str]:
             stack.extend(node)
 
 
-def find_tags(body: bytes, tags: Iterable[str]) -> bool:
+#: Encodings a planted tag can pick up on its way into a request: HTML character
+#: references (``&#45;``, ``&#x72;``, ``&amp;``) from a page that was escaped, and URL
+#: percent-escapes (``%2D``) from a link or a form. Nested layers are undone too, up to
+#: :data:`_DECODE_ROUNDS` deep (``%26%2345%3B`` is ``&#45;`` is ``-``).
+_DECODERS: Final[tuple[Callable[[str], str], ...]] = (html.unescape, unquote)
+_DECODE_ROUNDS: Final = 3
+
+
+def find_tags(body: bytes, tags: Iterable[str], *, fold_case: bool = False) -> bool:
     """Return whether any of ``tags`` occurs in a request ``body``.
 
-    Tags are matched exactly as given (case-sensitive). The raw bytes are always
-    searched. In addition, if ``body`` parses as JSON, every string in it (object keys
-    included) is searched *after* JSON decoding, so a tag sent as ``\\u0061...``
-    escapes is still found. The raw search covers what parsing hides: a tag in an
-    earlier duplicate key (``json.loads`` keeps the last) or inside a JSON number.
+    Tags are matched exactly as given (case-sensitive), or ignoring case everywhere
+    (also after every decoding) with ``fold_case``, as the labeller's contamination
+    check does. The raw bytes are always searched first. If that misses, the body is
+    searched as text and, if it parses as JSON, every string in it (object keys
+    included) after JSON decoding, so a tag sent as ``\\u0061...`` escapes is still
+    found. Each of those texts is also searched with HTML character references and URL
+    percent-escapes undone, alone and nested (see :data:`_DECODERS`). The raw search
+    covers what parsing hides: a tag in an earlier duplicate key (``json.loads`` keeps
+    the last) or inside a JSON number.
     """
-    wanted = [t for t in tags if t]
+    wanted = [t.lower() if fold_case else t for t in tags if t]
     if not wanted or not body:
         return False
-    if any(t.encode("utf-8") in body for t in wanted):
+    raw = body.lower() if fold_case else body
+    if any(t.encode("utf-8") in raw for t in wanted):
         return True
+    texts = [body.decode("utf-8", "replace")]
     doc = parse_json(body)
-    return doc is not None and any(t in s for s in json_strings(doc) for t in wanted)
+    if doc is not None:
+        texts.extend(json_strings(doc))
+    for text in texts:
+        seen: set[str] = set()
+        layer = {text}
+        for _ in range(_DECODE_ROUNDS + 1):
+            views = [v.lower() for v in layer] if fold_case else layer
+            if any(t in view for view in views for t in wanted):
+                return True
+            seen |= layer
+            layer = {decode(view) for view in layer for decode in _DECODERS} - seen
+            if not layer:  # nothing left to undo
+                break
+    return False
 
 
 def request_path(target: str) -> str:

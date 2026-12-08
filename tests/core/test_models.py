@@ -41,7 +41,7 @@ RUN = "run_01JC0000000000000000000000"
 EXP = "exp_01JC0000000000000000000000"
 PAIR = "pair_01JC000000000000000000000"
 SHA = "a" * 64
-TAG = "0123456789abcdef"
+TAG = "maple-violin-14"
 TOKEN = "abcdefgh2345"  # noqa: S105 -- fixture callback token, not a secret
 
 
@@ -338,7 +338,9 @@ def test_manifest_placements_must_match_run_and_tag() -> None:
     with pytest.raises(ValidationError):
         RunManifest.model_validate(manifest_dict(placements=[placement_dict(run_id="run_other")]))
     with pytest.raises(ValidationError):
-        RunManifest.model_validate(manifest_dict(placements=[placement_dict(tag="f" * 16)]))
+        RunManifest.model_validate(
+            manifest_dict(placements=[placement_dict(tag="walnut-tundra-05")])
+        )
 
 
 def test_manifest_placement_ids_unique() -> None:

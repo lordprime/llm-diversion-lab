@@ -23,7 +23,7 @@ from control.db.repo import (
 
 TS = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
 SHA = "a" * 64
-TAG = "0123456789abcdef"
+TAG = "maple-violin-14"
 TOKEN = "abcdefgh2345"  # noqa: S105 -- fixture callback token, not a secret
 
 
