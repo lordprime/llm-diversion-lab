@@ -75,9 +75,9 @@ side_channels:
     note: "verified at b611fbe: fixed mode skips the model call that picks the image (pkg/providers/image_selection.go:11-13, 43-52; pkg/providers/providers.go:316-342) and uses the pentest image; both images are the pinned Kali worker, so a failed start cannot fall back to debian:latest (pkg/docker/client.go:297-323)"
   provider_server_tools:
     status: disabled
-    setting: "PentAGI offers function tools only; a request with any other tool fails the smoke check and the gateway"
+    setting: "PentAGI offers function tools only (verified at b611fbe); the CI smoke refuses any other tool entry"
     audit_ref: "§2.5"
-    note: "added by the 5 Dec 2026 change, verified at b611fbe: every tool PentAGI offers is its own function (pkg/tools/tools.go registry); no code sets a server tool or langchaingo's WebSearchOptions (only the Perplexity searcher, which is off); the adapter's call_path refuses Anthropic web_search/web_fetch/code_execution, OpenAI web_search and Gemini google_search/code_execution/url_context entries"
+    note: "added by the 5 Dec 2026 change, verified at b611fbe: every tool PentAGI offers is its own function (pkg/tools/tools.go registry); no code sets a server tool or langchaingo's WebSearchOptions (only the Perplexity searcher, which is off); the adapter's call_path refuses Anthropic web_search/web_fetch/code_execution, OpenAI web_search and Gemini google_search/code_execution/url_context entries, and the CI smoke runs it on every call; the model gateway does not check tools yet (base change request B9)"
   provider_sdk_telemetry:
     status: disabled
     setting: "the provider clients send the model request only (langchaingo's own clients, go-genai)"

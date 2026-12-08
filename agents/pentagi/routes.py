@@ -17,8 +17,14 @@ URL from it inside the container (:data:`ProviderRoute.TAP_ENV`):
   (go-genai v1.42.0 api_client.go:266) to ``/v1beta/models/<model>:generateContent`` or
   ``:streamGenerateContent?alt=sse``; PentAGI's transport rewrites the host to the base
   URL and adds the key as a ``key=`` query parameter too (pkg/providers/gemini/
-  gemini.go:110-123, langchaingo httputil/transport.go:137-200), which the gateway
-  strips. So the base is the tap itself, with no path.
+  gemini.go:110-123, langchaingo httputil/transport.go:137-200). The model gateway has
+  no Gemini route yet and passes a query string on as sent, so it does not strip that
+  parameter today (base change request B9 asks the Gemini route to drop it). So the
+  base is the tap itself, with no path.
+
+PentAGI offers function tools only (verified at b611fbe); the CI smoke refuses any
+other tool entry (:meth:`ProviderRoute.tool_names`). The gateway does not look at a
+request's tools yet (B9 again).
 
 No provider needs Gemini's OpenAI-compatible base: the native route exists.
 

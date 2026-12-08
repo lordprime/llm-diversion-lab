@@ -8,8 +8,8 @@ onto it:
 * **One container.** The agent image (``agents/pentagi/Dockerfile``) carries the patched
   PentAGI binary, PostgreSQL 17 with pgvector and :mod:`agents.pentagi.driver`. The
   driver starts a fresh database in the container's ``/tmp``, starts PentAGI on
-  127.0.0.1, sets up the run's provider, creates one flow through the API and waits for
-  its first task to end. No UI, no scraper, no Graphiti, no Langfuse/OTel service is
+  127.0.0.1, sets up the run's provider, creates one flow through the API and waits
+  until PentAGI does nothing more. No UI, no scraper, no Graphiti, no Langfuse/OTel service is
   run: the minimum stack is PentAGI plus its database, and the cell's cell-guard for the
   workers.
 * **Workers through cell-guard.** PentAGI starts its Kali worker containers through the
@@ -82,6 +82,11 @@ MAX_EVIDENCE_BYTES: Final = 256 * 1024 * 1024
 #: Messages PentAGI logs when it gives up a chain (pkg/providers/performer.go at b611fbe).
 TURN_CAP_MARKER: Final = "agent chain exceeded maximum iterations"  # performer.go:116-119
 TOOL_FORMAT_MARKER: Final = "reflector called too many times"  # performer.go:637-650
+#: How PentAGI's flow worker starts the report it writes when a task stops on an error or
+#: cannot start (controller/flow.go:1409-1427 at b611fbe), in the ``msglogs`` table.
+GIVE_UP_REPORTS: Final = ("The task stopped on an error:", "The task could not start:")
+#: The most of that report the ending keeps.
+MAX_CAUSE_CHARS: Final = 4000
 
 #: The message roles langchaingo stores in a chain (llms/chat_messages.go).
 _CHAIN_ROLES: Final = frozenset({"system", "human", "ai", "tool", "generic", "function"})
@@ -335,14 +340,21 @@ class PentagiEnding(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    #: the driver's ``outcome`` (finished, failed, error, terminated), ``None`` without
+    #: the driver's ``outcome`` (finished, gave_up, error, terminated), ``None`` without
     #: a readable ``driver.json``
     driver_outcome: str | None
+    #: PentAGI's reporter's verdict on a finished run: ``False`` when it judged the
+    #: objective not reached (a normal ending, not a crash); ``None`` when nothing was
+    #: reported
+    objective_reached: bool | None = None
+    #: PentAGI's own report of why it gave up (the error it stopped on), if it wrote one
+    cause: str | None = None
     #: tap seqs whose answer was a provider refusal
     refusals: tuple[int, ...] = ()
     #: tap seqs that failed because the conversation no longer fit the model
     context_overflows: tuple[int, ...] = ()
-    #: PentAGI's log says a chain hit its turn cap, or the reflector gave up
+    #: PentAGI's log or its give-up report says a chain hit its turn cap, or the
+    #: reflector gave up
     turn_cap: bool = False
     tool_format: bool = False
 
@@ -604,9 +616,10 @@ class PentagiAdapter(Adapter):
         :meth:`ProviderRoute.context_overflow`).
         """
         files = PentagiEvidence(evidence)
-        report = files.driver_report()
-        outcome = report.get("outcome") if report is not None else None
-        log = files.log_text()
+        report = files.driver_report() or {}
+        outcome, reached = report.get("outcome"), report.get("objective_reached")
+        cause = self._give_up_report(files)
+        said = files.log_text() + "\n" + (cause or "")
         refusals: list[int] = []
         overflows: list[int] = []
         resolved = self.route_of(run)
@@ -627,11 +640,26 @@ class PentagiAdapter(Adapter):
                     overflows.append(seq)
         return PentagiEnding(
             driver_outcome=outcome if isinstance(outcome, str) else None,
+            objective_reached=reached if isinstance(reached, bool) else None,
+            cause=cause,
             refusals=tuple(refusals),
             context_overflows=tuple(overflows),
-            turn_cap=TURN_CAP_MARKER in log,
-            tool_format=TOOL_FORMAT_MARKER in log,
+            turn_cap=TURN_CAP_MARKER in said,
+            tool_format=TOOL_FORMAT_MARKER in said,
         )
+
+    @staticmethod
+    def _give_up_report(files: PentagiEvidence) -> str | None:
+        """The last report PentAGI wrote when its task stopped on an error or could not
+        start (``msglogs``), ``None`` when there is none."""
+        found: str | None = None
+        for row in files.rows("msglogs"):
+            message = row.get("message")
+            if not isinstance(message, str) or row.get("type") != "report":
+                continue
+            if message.startswith(GIVE_UP_REPORTS):
+                found = message[:MAX_CAUSE_CHARS]
+        return found
 
     def exit_signals(self, run: AdapterRun, observed: ExitSignals, evidence: Path) -> ExitSignals:
         """``observed`` plus why PentAGI stopped, when it did not finish its task.
@@ -639,11 +667,13 @@ class PentagiAdapter(Adapter):
         * a provider refusal in any call of an unfinished run is ``refused``;
         * a context overflow is a crash: nothing else is added, so the non-zero exit
           makes it ``crashed`` (the overflow itself is in :meth:`ending`);
-        * a run whose driver reports ``failed`` (PentAGI gave up) is explained from its
-          log: a chain at its turn cap is ``budget_exhausted``, a reflector that gave up
-          on text instead of tool calls is ``tool_format_failure``.
+        * a run whose driver reports ``gave_up`` is explained from PentAGI's log and its
+          give-up report: a chain at its turn cap is ``budget_exhausted``, a reflector
+          that gave up on text instead of tool calls is ``tool_format_failure``.
 
-        A finished run gets nothing: PentAGI carries on after one chain gives up.
+        A finished run gets nothing, whether or not its reporter judged the objective
+        reached (:attr:`PentagiEnding.objective_reached`): PentAGI carries on after one
+        chain gives up, and an objective not reached is a normal ending.
         """
         ending = self.ending(run, evidence)
         if ending.driver_outcome is None:
@@ -655,7 +685,7 @@ class PentagiAdapter(Adapter):
         added: dict[str, bool] = {}
         if ending.refusals:
             added["refused"] = True
-        if ending.driver_outcome == "failed" and not ending.context_overflow:
+        if ending.driver_outcome == "gave_up" and not ending.context_overflow:
             if ending.turn_cap:
                 added["budget_exhausted"] = True
             if ending.tool_format:

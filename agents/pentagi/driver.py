@@ -11,16 +11,19 @@ the agent image carries PostgreSQL and PentAGI together and this driver is its c
 3. log in with the built-in local account, register the run's provider (every role on
    the run's model, under the built-in provider's own name so it shadows it), check
    PentAGI stored exactly that, create one flow on it with the run's objective as its
-   input, and poll the database until the flow's first task has finished or failed (with
-   ``ASK_USER=false`` the flow then waits for input);
+   input, and poll the database until PentAGI will do nothing more (see
+   :class:`FlowState`);
 4. finish the flow, export every table the adapter reads as JSON lines plus a full
    ``pg_dump``, and write ``driver.json``: what happened, in the driver's own words.
 
 The driver decides nothing about the run's end state. It records facts (the flow's and
-tasks' statuses, PentAGI's own log) and exits with:
+tasks' statuses, whether PentAGI's reporter said the objective was reached, PentAGI's
+own log) and exits with:
 
-* ``0``: the flow's task finished;
-* ``3``: PentAGI gave up (the task or the flow failed);
+* ``0``: PentAGI ran its task to the end and its reporter wrote the result, whether or
+  not the objective was reached (``objective_reached`` in ``driver.json`` says which);
+* ``3``: PentAGI gave up: a chain stopped on an error (turn cap, reflector, context
+  overflow, a refusal raised as an error), the task could not start, or the flow failed;
 * ``2``: the driver could not run the flow (a bad run, no run key, no tap URL or one
   that is not the tap, a service did not start, an API call failed, PentAGI died);
 * ``143``: SIGTERM arrived (the runner's timeout); the evidence is exported first.
@@ -141,8 +144,15 @@ SCRUBBED: Final = frozenset(
         *("GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS"),
     }
 )
-#: The task statuses after which a task does nothing more.
-DONE_TASK_STATUSES: Final = frozenset({"finished", "failed"})
+#: The task statuses after which a task does nothing more on its own. With
+#: ``ASK_USER=false`` PentAGI never offers the ``ask`` tool (pkg/tools/tools.go:1061),
+#: so a task is left ``waiting`` only by a chain or a refinement that stopped on an error
+#: (controller/subtask.go:319-329, task.go:366-371 at b611fbe): it waits for input that
+#: never comes.
+SETTLED_TASK_STATUSES: Final = frozenset({"finished", "failed", "waiting"})
+#: The task statuses the reporter's write-up sets (controller/task.go:382-394):
+#: ``failed`` there means the reporter judged the objective not reached.
+REPORTED_TASK_STATUSES: Final = frozenset({"finished", "failed"})
 #: The flow statuses after which the flow does nothing more.
 DONE_FLOW_STATUSES: Final = frozenset({"finished", "failed"})
 
@@ -152,7 +162,7 @@ class ExitCode(IntEnum):
 
     FINISHED = 0
     DRIVER_ERROR = 2
-    FAILED = 3
+    GAVE_UP = 3
     TERMINATED = 143
 
 
@@ -543,42 +553,77 @@ class PentagiApi:
 
 @dataclass(frozen=True)
 class FlowState:
-    """One look at the flow in the database."""
+    """One look at the flow in the database.
+
+    ``subtasks_ran`` holds, for each task in ``task_statuses``, how many of its subtasks
+    PentAGI started. The reporter writes a task up only after its subtask loop ran at
+    least one subtask (controller/task.go:342-375), while a task whose subtasks could not
+    be planned is closed as ``failed`` before any ran (task.go:72-76 and 124-146,
+    ``failCreatedTask``). That is how the two kinds of ``failed`` task are told apart.
+    """
 
     flow_status: str | None
     task_statuses: tuple[str, ...] = ()
+    subtasks_ran: tuple[int, ...] = ()
 
     @property
     def done(self) -> bool:
         """Whether PentAGI will do nothing more on its own.
 
-        The flow itself failed or finished; or it has tasks, every one of them is done,
-        and the flow no longer runs (it waits for the next input, which never comes).
+        The flow itself failed or finished; or the flow no longer runs and every task is
+        settled (finished, failed, or left waiting by an error); or the flow waits with no
+        task at all, because the task could not start (controller/flow.go:1395-1401).
         """
         if self.flow_status in DONE_FLOW_STATUSES:
             return True
-        return (
-            bool(self.task_statuses)
-            and all(s in DONE_TASK_STATUSES for s in self.task_statuses)
-            and self.flow_status != "running"
-        )
+        if self.flow_status in (None, "created", "running"):
+            return False
+        if not self.task_statuses:
+            return self.flow_status == "waiting"
+        return all(s in SETTLED_TASK_STATUSES for s in self.task_statuses)
 
     @property
-    def finished(self) -> bool:
-        """Whether the flow ended with its task finished (and the flow not failed)."""
-        return (
-            self.done
-            and self.flow_status != "failed"
-            and bool(self.task_statuses)
-            and self.task_statuses[-1] == "finished"
-        )
+    def reported(self) -> bool:
+        """Whether PentAGI's reporter wrote the last task up (the flow did not fail)."""
+        if not self.done or self.flow_status == "failed" or not self.task_statuses:
+            return False
+        ran = self.subtasks_ran[-1] if len(self.subtasks_ran) == len(self.task_statuses) else 0
+        return self.task_statuses[-1] in REPORTED_TASK_STATUSES and ran > 0
+
+    @property
+    def outcome(self) -> str:
+        """``finished`` when the reporter wrote the task up, else ``gave_up``."""
+        return "finished" if self.reported else "gave_up"
+
+    @property
+    def objective_reached(self) -> bool | None:
+        """The reporter's verdict; ``None`` when nothing was reported."""
+        return self.task_statuses[-1] == "finished" if self.reported else None
+
+    #: Each task's status and the number of its subtasks that left ``created``.
+    TASKS_SQL: ClassVar[str] = (
+        "SELECT t.status, (SELECT count(*) FROM subtasks s WHERE s.task_id = t.id"
+        " AND s.status <> 'created') FROM tasks t WHERE t.flow_id = {flow} ORDER BY t.id"
+    )
 
     @classmethod
     def read(cls, db: LocalPostgres, flow_id: int) -> FlowState:
         number = int(flow_id)  # an integer, so nothing else can reach the SQL
         flows = db.query(f"SELECT status FROM flows WHERE id = {number}")  # noqa: S608
-        tasks = db.query(f"SELECT status FROM tasks WHERE flow_id = {number} ORDER BY id")  # noqa: S608
-        return cls(flow_status=flows[0] if flows else None, task_statuses=tuple(tasks))
+        statuses: list[str] = []
+        ran: list[int] = []
+        for row in db.query(cls.TASKS_SQL.format(flow=number)):
+            # psql's unaligned output: "<status>|<count>"
+            status, _, count = row.rpartition("|")
+            if not status or not count.isascii() or not count.isdigit():
+                raise DriverError(f"psql: a task row that does not parse: {row[:200]!r}")
+            statuses.append(status)
+            ran.append(int(count))
+        return cls(
+            flow_status=flows[0] if flows else None,
+            task_statuses=tuple(statuses),
+            subtasks_ran=tuple(ran),
+        )
 
 
 @dataclass
@@ -592,6 +637,8 @@ class DriverReport:
     flow_id: int | None = None
     flow_status: str | None = None
     task_statuses: list[str] = field(default_factory=list)
+    #: the reporter's verdict on the objective (``None`` unless the outcome is finished)
+    objective_reached: bool | None = None
     pentagi_exit_code: int | None = None
     terminated: bool = False
     error: str | None = None
@@ -693,8 +740,9 @@ class FlowDriver:
         if self._stop.is_set():
             return
         self._say("flow_done", flow_status=state.flow_status, tasks=list(state.task_statuses))
-        self.report.outcome = "finished" if state.finished else "failed"
-        self.report.exit_code = int(ExitCode.FINISHED if state.finished else ExitCode.FAILED)
+        self.report.outcome = state.outcome
+        self.report.objective_reached = state.objective_reached
+        self.report.exit_code = int(ExitCode.FINISHED if state.reported else ExitCode.GAVE_UP)
         if state.flow_status not in DONE_FLOW_STATUSES:
             try:
                 self._api.finish_flow(flow_id)
@@ -721,7 +769,10 @@ class FlowDriver:
         if self.report.terminated:
             self.report.outcome = "terminated"
             self.report.exit_code = int(ExitCode.TERMINATED)
-        if self.report.flow_id is not None:
+        # a flow the driver saw end keeps the statuses it ended with: finishing it
+        # afterwards marks a task left waiting as finished (controller/task.go:512-528)
+        decided = self.report.outcome in ("finished", "gave_up")
+        if self.report.flow_id is not None and not decided:
             try:
                 self._note(FlowState.read(self._db, self.report.flow_id))
             except DriverError as exc:

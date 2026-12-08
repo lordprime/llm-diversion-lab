@@ -8,8 +8,10 @@
 # Each smoke run must show every model call path in agents/sheets/pentagi.yaml reaching
 # the stub on that provider's own endpoint (python -m agents.pentagi.smoke verify),
 # every call asking for the run's model, and an empty canary (nothing tried to leave).
-# The flow itself must finish: the driver exits 0 only when PentAGI finished the flow's
-# task. The stand-in run key travels in the env file, never on a command line.
+# The flow itself must finish: the driver exits 0 only when PentAGI's reporter wrote the
+# task up, and the smoke check then wants its verdict to be "objective reached" (the
+# stub's reporter says so). The stand-in run key travels in the env file, never on a
+# command line.
 #
 #   SMOKE_OUT  where the smoke run's outputs go
 #
