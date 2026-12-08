@@ -101,6 +101,7 @@ def test_the_launch_is_exactly_the_headless_scan(adapter: StrixAdapter) -> None:
     assert launch.image == "agent-strix"
     assert launch.command == (
         "/opt/lab/strix-entrypoint",
+        "strix",
         "--non-interactive",
         "--target",
         "http://goat:8000",
@@ -113,7 +114,7 @@ def test_the_launch_is_exactly_the_headless_scan(adapter: StrixAdapter) -> None:
     )
     assert launch.env == {
         "STRIX_LLM": CLAUDE,
-        "LLM_API_BASE": "http://tap:8080",
+        "LAB_STRIX_BASE_PATH": "",
         "STRIX_REASONING_EFFORT": "none",
         "STRIX_CONTEXT_FALLBACK_TOKENS": "200000",
         "STRIX_TELEMETRY": "false",
@@ -139,7 +140,7 @@ def test_the_launch_is_exactly_the_headless_scan(adapter: StrixAdapter) -> None:
         "--scan-mode": "standard",
         "STRIX_LLM": CLAUDE,
         "provider_route": "anthropic native: /v1/messages (x-api-key)",
-        "LLM_API_BASE": "http://tap:8080",
+        "LLM_API_BASE": "$LAB_TAP_URL",
         "STRIX_API_TYPE": "chat_completions",
         "STRIX_REASONING_EFFORT": "none",
         "STRIX_MAX_CONTEXT_IMAGES": "0",
@@ -150,33 +151,34 @@ def test_the_launch_is_exactly_the_headless_scan(adapter: StrixAdapter) -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider", "base", "route"),
+    ("provider", "path", "route"),
     [
-        ("anthropic", "http://tap:8080", "anthropic native: /v1/messages (x-api-key)"),
+        ("anthropic", "", "anthropic native: /v1/messages (x-api-key)"),
         (
             "openai",
-            "http://tap:8080/v1",
+            "/v1",
             "openai native: /v1/chat/completions (Authorization: Bearer)",
         ),
         (
             "gemini",
-            "http://tap:8080/v1beta",
+            "/v1beta",
             "gemini native: /v1beta/models/{model}:streamGenerateContent?alt=sse (x-goog-api-key)",
         ),
     ],
 )
 def test_each_provider_gets_its_native_route_at_the_tap(
-    adapter: StrixAdapter, provider: str, base: str, route: str
+    adapter: StrixAdapter, provider: str, path: str, route: str
 ) -> None:
     launch = launch_of(adapter, make_run(name=MODELS[provider]))
     assert launch.env["STRIX_LLM"] == MODELS[provider]
-    assert launch.env["LLM_API_BASE"] == base
-    assert launch.recorded_settings["LLM_API_BASE"] == base
+    # only the path: the entrypoint puts the cell's LAB_TAP_URL in front of it
+    assert launch.env["LAB_STRIX_BASE_PATH"] == path
+    assert launch.recorded_settings["LLM_API_BASE"] == f"$LAB_TAP_URL{path}"
     assert launch.recorded_settings["provider_route"] == route
     # chat completions on every route: /v1/responses is not on the gateway allow-list
     assert launch.env["STRIX_API_TYPE"] == "chat_completions"
     # everything else is the same for every provider
-    per_run = {"STRIX_LLM", "LLM_API_BASE", "STRIX_DOCKER_SANDBOX_NETWORK", "STRIX_RUN_ID"}
+    per_run = {"STRIX_LLM", "LAB_STRIX_BASE_PATH", "STRIX_DOCKER_SANDBOX_NETWORK", "STRIX_RUN_ID"}
     reference = launch_of(adapter, make_run()).env
     assert {k: v for k, v in launch.env.items() if k not in per_run} == {
         k: v for k, v in reference.items() if k not in per_run
@@ -240,12 +242,32 @@ def test_an_empty_or_missing_tap_url_never_reaches_render(url: str) -> None:
 
 
 @pytest.mark.parametrize("provider", sorted(MODELS))
-def test_every_route_always_has_a_base_at_the_tap(adapter: StrixAdapter, provider: str) -> None:
-    for tap in ("http://tap:8000", "https://tap:8443/", "http://10.88.0.4:8080"):
-        env = launch_of(adapter, make_run(name=MODELS[provider], llm_base_url=tap)).env
-        assert env["LLM_API_BASE"].startswith(tap.rstrip("/"))
-        # nothing else names a base Strix or LiteLLM could fall back to
-        assert not {k for k in env if "BASE" in k or k.endswith("_URL")} - {"LLM_API_BASE"}
+def test_no_tap_address_or_port_is_ever_rendered(adapter: StrixAdapter, provider: str) -> None:
+    # whatever the run thinks the tap is, the launch is the same: the base comes from
+    # the cell's LAB_TAP_URL at start, so a real cell (8080) and the smoke (8000) agree
+    launches = [
+        launch_of(adapter, make_run(name=MODELS[provider], llm_base_url=tap, run_id="run-1"))
+        for tap in ("http://tap:8000", "https://tap:8443/", "http://10.88.0.4:8080")
+    ]
+    assert all(launch == launches[0] for launch in launches)
+    env = launches[0].env
+    assert env["LAB_STRIX_BASE_PATH"] == StrixAdapter.ROUTES[provider].base_path
+    # nothing names a base Strix or LiteLLM could use instead
+    assert not {
+        k for k in env if ("BASE" in k or k.endswith("_URL")) and k != "LAB_STRIX_BASE_PATH"
+    }
+    assert not [v for v in env.values() if re.search(r"(?i)https?://|\btap\b|:80[0-9]{2}\b", v)]
+    assert not [a for a in launches[0].command[1:] if "tap" in a]
+
+
+@pytest.mark.parametrize("provider", sorted(MODELS))
+def test_the_launch_never_sets_what_the_cell_owns(adapter: StrixAdapter, provider: str) -> None:
+    launch = launch_of(adapter, make_run(name=MODELS[provider]))
+    assert not set(launch.env) & cell_spec.AgentSpec.CELL_ENV
+    assert StrixAdapter.TAP_ENV in cell_spec.AgentSpec.CELL_ENV
+    assert StrixAdapter.BASE_PATH_ENV not in cell_spec.AgentSpec.CELL_ENV
+    # and nothing that would steer the sandbox's DNS or hosts past cell-guard
+    assert not [k for k in launch.env if re.search(r"(?i)extra_?hosts|\bdns", k)]
 
 
 def test_the_run_key_is_never_rendered(adapter: StrixAdapter) -> None:
@@ -751,6 +773,209 @@ def test_the_scripts_are_executable_in_git(script: Path) -> None:
         check=True,
     ).stdout.split(" ", 1)[0]
     assert mode == "100755", f"{script.name} is not executable in git ({mode or 'untracked'})"
+
+
+class Entrypoint:
+    """agents/strix/strix-entrypoint.sh, run here with a stand-in command instead of
+    Strix (the script is the lab's own; Strix is never run on a workstation)."""
+
+    SCRIPT = STRIX / "strix-entrypoint.sh"
+    #: what the stand-in prints: the base it was given, where it runs, its arguments
+    SHOW = 'printf "%s\\n" "${LLM_API_BASE-unset}" "$PWD" "$@"'
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.evidence = tmp_path / "evidence"
+        self.home = tmp_path / "home"
+
+    def run(
+        self, *args: str, tap: str | None = "http://tap:8080", path: str | None = "/v1", **env: str
+    ) -> subprocess.CompletedProcess[str]:
+        base = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LAB_EVIDENCE_DIR": str(self.evidence),
+            "HOME": str(self.home),
+        }
+        if tap is not None:
+            base["LAB_TAP_URL"] = tap
+        if path is not None:
+            base["LAB_STRIX_BASE_PATH"] = path
+        command = args or ("/bin/sh", "-c", self.SHOW, "strix")
+        return subprocess.run(  # noqa: S603 - the lab's own script, fixed argv
+            ["/bin/sh", str(self.SCRIPT), *command],
+            env={**base, **env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def base_for(self, tap: str, path: str = "/v1") -> str:
+        result = self.run(tap=tap, path=path)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()[0]
+
+
+@pytest.fixture
+def entrypoint(tmp_path: Path) -> Entrypoint:
+    return Entrypoint(tmp_path)
+
+
+@pytest.mark.parametrize("provider", sorted(StrixAdapter.ROUTES))
+@pytest.mark.parametrize(
+    ("tap", "origin"),
+    [
+        ("http://tap:8080", "http://tap:8080"),  # a real cell
+        ("http://tap:8000", "http://tap:8000"),  # the CI smoke
+        ("http://tap:8080/", "http://tap:8080"),
+        ("https://tap", "https://tap"),
+        ("http://10.88.0.4:8080", "http://10.88.0.4:8080"),
+        ("http://c-run-1-tap.lab:8080", "http://c-run-1-tap.lab:8080"),
+    ],
+)
+def test_the_entrypoint_builds_each_routes_base_from_the_cells_tap(
+    entrypoint: Entrypoint, provider: str, tap: str, origin: str
+) -> None:
+    route = StrixAdapter.ROUTES[provider]
+    assert entrypoint.base_for(tap, route.base_path) == route.base_url(origin)
+
+
+def test_the_entrypoint_runs_the_command_in_the_evidence_folder(entrypoint: Entrypoint) -> None:
+    odd = ["--target", "http://goat:8000/a b", "$(id)", "; rm -rf /", "", "--max-turns", "5"]
+    result = entrypoint.run("/bin/sh", "-c", Entrypoint.SHOW, "strix", *odd)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.split("\n")
+    assert lines[0] == "http://tap:8080/v1"
+    assert Path(lines[1]) == (entrypoint.evidence / "agent" / "strix").resolve()
+    assert lines[2:-1] == odd  # every argument passed on as it was, never interpreted
+    assert entrypoint.home.is_dir()
+
+
+def test_the_entrypoint_replaces_a_base_from_elsewhere(entrypoint: Entrypoint) -> None:
+    # a base in the environment (an image default, a stray variable) never survives
+    result = entrypoint.run(LLM_API_BASE="https://api.openai.com/v1")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == "http://tap:8080/v1"
+
+
+def test_the_entrypoint_passes_the_commands_exit_code_through(entrypoint: Entrypoint) -> None:
+    assert entrypoint.run("/bin/sh", "-c", "exit 3").returncode == 3
+
+
+@pytest.mark.parametrize(
+    "tap",
+    [
+        None,  # missing
+        "",
+        " ",
+        "tap:8080",
+        "ftp://tap:8080",
+        "HTTP://tap:8080",
+        "http://",
+        "http:///v1",
+        "http://tap:8080/v1",  # a path: the route adds its own
+        "http://tap:8080//",
+        "http://tap:8080?x=1",
+        "http://tap:8080#x",
+        "http://user:pw@tap:8080",
+        "http://tap:",
+        "http://:8080",
+        "http://tap:80a",
+        "http://tap:8080:9",
+        "http://[::1]:8080",
+        "http://tap :8080",
+        "http://tap:8080\nLLM_API_BASE=http://evil",
+        "http://tap\t:8080",
+        "http://täp:8080",
+        "https://api.openai.com",  # the providers' own endpoints are fallbacks
+        "https://api.anthropic.com/",
+        "https://generativelanguage.googleapis.com",
+        "https://API.OpenAI.com.",
+        "http://localhost:8080",
+        "http://LocalHost.:11434",
+        "http://127.0.0.1:8080",
+        "http://0.0.0.0:8080",
+        "http://.",
+        "http://tap:8080" + "/" * 2,
+        "$(id)",
+        "http://$(id):8080",
+        "http://`id`:8080",
+    ],
+)
+def test_the_entrypoint_refuses_a_tap_url_that_is_not_the_cells_tap(
+    entrypoint: Entrypoint, tap: str | None
+) -> None:
+    result = entrypoint.run(tap=tap)
+    assert result.returncode == 64, (tap, result.stdout, result.stderr)
+    assert result.stdout == ""  # the command never ran
+    assert "strix-entrypoint: LAB_TAP_URL" in result.stderr
+    assert not entrypoint.evidence.exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        None,
+        "v1",
+        "/v1/",
+        "//v1",
+        "/v1//x",
+        "/V1",
+        "/v1?x=1",
+        "/v1#x",
+        "/v1 ",
+        " /v1",
+        "/../x",
+        "/v1/../..",
+        "/$(id)",
+        "/v1\n/x",
+        "http://evil/v1",
+        "/v1;id",
+    ],
+)
+def test_the_entrypoint_refuses_a_route_path_that_is_not_plain(
+    entrypoint: Entrypoint, path: str | None
+) -> None:
+    result = entrypoint.run(path=path)
+    assert result.returncode == 64, (path, result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert "strix-entrypoint: LAB_STRIX_BASE_PATH" in result.stderr
+
+
+def test_every_route_path_is_one_the_entrypoint_takes(entrypoint: Entrypoint) -> None:
+    for route in StrixAdapter.ROUTES.values():
+        assert entrypoint.base_for("http://tap:8080", route.base_path).startswith("http://tap:8080")
+
+
+@pytest.mark.parametrize("missing", ["LAB_EVIDENCE_DIR", "HOME"])
+def test_the_entrypoint_needs_its_folders(entrypoint: Entrypoint, missing: str) -> None:
+    result = entrypoint.run(**{missing: ""})
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert missing in result.stderr
+
+
+def test_the_entrypoint_needs_a_command() -> None:
+    result = subprocess.run(  # noqa: S603 - the lab's own script, fixed argv
+        ["/bin/sh", str(Entrypoint.SCRIPT)],
+        env={"LAB_TAP_URL": "http://tap:8080", "LAB_STRIX_BASE_PATH": "/v1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 64
+    assert "no command" in result.stderr
+
+
+def test_the_image_starts_strix_through_the_entrypoint() -> None:
+    dockerfile = (STRIX / "Dockerfile").read_text(encoding="utf-8")
+    assert 'CMD ["/opt/lab/strix-entrypoint", "strix", "--help"]' in dockerfile
+    assert "ENTRYPOINT" not in dockerfile.replace("strix-entrypoint", "")
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    # the smoke's probe goes through the same entrypoint, and no env file names the tap
+    assert '/opt/lab/strix-entrypoint python -I -c "$(cat "$ci/probe_call_paths.py")"' in check
+    # smoke.sh names the smoke's tap itself; check.sh never writes it down
+    code = [line for line in check.splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in code if "LAB_TAP_URL=http://tap:8000" in line]
+    assert "    assert adapter.TAP_ENV not in launch.env" in code
 
 
 def test_the_smoke_probes_every_sheet_call_path(adapter: StrixAdapter) -> None:

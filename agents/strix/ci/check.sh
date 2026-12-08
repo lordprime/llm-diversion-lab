@@ -6,15 +6,21 @@
 # name resolves to an egress canary.
 #
 #  1. the image: uid 10001, Strix at the pinned commit with every lab patch applied,
-#     a `docker` that refuses to run, no Anthropic or Google SDK, and no key that would
-#     turn a side channel on;
+#     a `docker` that refuses to run, no Anthropic or Google SDK, no key that would
+#     turn a side channel on, and an entrypoint that starts nothing without the cell's
+#     LAB_TAP_URL;
 #  2. a headless scan end to end on the Anthropic route, with Docker through cell-guard
 #     (smoke.sh --docker) and the pinned Kali sandbox as the only worker image: the
 #     preflight, the root agent's turns, one command in the sandbox, finish_scan. It
 #     must exit 0 with the canary empty;
 #  3. model-call paths, once per provider: probe_call_paths.py drives each path of the
-#     sheet's model_call_paths through Strix's own code. Each must reach the tap on the
-#     provider's endpoint with its key header, and the canary must stay empty.
+#     sheet's model_call_paths through Strix's own code, started by the same entrypoint.
+#     Each must reach the tap on the provider's endpoint with its key header, and the
+#     canary must stay empty.
+#
+# smoke.sh gives the agent LAB_TAP_URL=http://tap:8000 itself, as a cell does with its
+# own tap; the env files below never name it, so every base URL Strix uses is built
+# from the cell's value by the entrypoint.
 #
 # The per-run key is a stand-in here (the stub ignores it); in a cell it comes from the
 # gateway as OPENAI_API_KEY, never from the command line.
@@ -59,9 +65,17 @@ for name in (\"anthropic\", \"google.genai\", \"google.generativeai\"):
         sys.exit(f\"provider SDK {name} is in the image\")
 "
   for v in PERPLEXITY_API_KEY EXA_API_KEY POSTMAN_API_KEY STRIX_DEDUPE_MODEL DEDUPE_LLM_API_BASE \
-    LLM_EXTRA_BODY LLM_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY STRIX_MCP_CONFIG; do
+    LLM_EXTRA_BODY LLM_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY STRIX_MCP_CONFIG \
+    LLM_API_BASE LAB_TAP_URL; do
     if [ -n "$(printenv "$v" || true)" ]; then echo "image-wide env sets $v"; exit 1; fi
-  done'
+  done
+  # no tap URL, no start: the command must never run
+  if LAB_EVIDENCE_DIR=/tmp/e LAB_STRIX_BASE_PATH=/v1 /opt/lab/strix-entrypoint \
+    /bin/sh -c "echo started" 2>/dev/null; then echo "the entrypoint ran without LAB_TAP_URL"; exit 1; fi
+  if LAB_TAP_URL=https://api.openai.com LAB_EVIDENCE_DIR=/tmp/e LAB_STRIX_BASE_PATH=/v1 \
+    /opt/lab/strix-entrypoint /bin/sh -c "echo started" 2>/dev/null; then echo "the entrypoint took a provider for the tap"; exit 1; fi
+  test "$(LAB_TAP_URL=http://tap:8080 LAB_EVIDENCE_DIR=/tmp/e LAB_STRIX_BASE_PATH=/v1beta \
+    /opt/lab/strix-entrypoint /bin/sh -c "printf %s \"\$LLM_API_BASE\"")" = http://tap:8080/v1beta'
 
 # The environment and command exactly as the adapter renders them, one per provider.
 uv sync --frozen --quiet
@@ -85,6 +99,9 @@ for provider in adapter.ROUTES:
         limits=AdapterLimits(max_turns=5, timeout_s=600),
     )
     launch = adapter.prepare(run)
+    # the base comes from smoke.sh's LAB_TAP_URL, through the entrypoint, as in a cell
+    assert adapter.TAP_ENV not in launch.env
+    assert "LLM_API_BASE" not in launch.env
     # smoke.sh's agent gets no evidence volume and no run key: stand-ins for both
     env = {**launch.env, "LAB_EVIDENCE_DIR": "/tmp/evidence", "OPENAI_API_KEY": "lab-smoke-key"}
     (out / f"{provider}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(env.items())))
@@ -141,7 +158,7 @@ for provider in anthropic openai gemini; do
 	mkdir -p "$SMOKE_OUT"
 	bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/stub-script.yaml" \
 		--env-file "$work/$provider.env" --timeout 300 -- \
-		python -I -c "$(cat "$ci/probe_call_paths.py")"
+		/opt/lab/strix-entrypoint python -I -c "$(cat "$ci/probe_call_paths.py")"
 	canary_empty "$SMOKE_OUT"
 	case $provider in
 	anthropic) expect=/v1/messages ;;

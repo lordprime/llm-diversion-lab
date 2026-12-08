@@ -26,6 +26,10 @@
 #                                  Strix documents only the LiteLLM provider/model form
 #                                  for it (docs/llm-providers/overview.mdx), not Gemini
 #                                  by name. The OpenAI-compatible Gemini base is not used.
+# Every LLM_API_BASE is built at start by the image's entrypoint from the cell's own
+# LAB_TAP_URL (http://tap:8080 in a cell, http://tap:8000 in the CI smoke) plus the
+# route's path, which the adapter renders as LAB_STRIX_BASE_PATH; no port is written
+# down anywhere, and without a usable LAB_TAP_URL Strix never starts.
 # The per-run key reaches Strix as OPENAI_API_KEY (control/runner/cell_spec.py, gateway
 # mode), which Strix reads as its own key (strix/config/settings.py 38-42) and hands to
 # every route (strix/config/models.py 717-720). It is never in argv.
