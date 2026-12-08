@@ -12,7 +12,11 @@ from the replies the tap recorded (``llm/NNNN.resp.body`` with its
   ``PROHIBITED_CONTENT`` (or a prompt blocked for either);
 * a context overflow: a 400 (or 413) error whose body says the input was longer
   than the model's window (OpenAI ``context_length_exceeded``, Anthropic "prompt is
-  too long", Gemini "input token count ... exceeds").
+  too long" or "input length and `max_tokens` exceed context limit", Gemini "input
+  token count ... exceeds"). An Anthropic answer that stopped with
+  ``model_context_window_exceeded`` (the window filled while the model wrote) is one
+  too: the call was answered, so it is recorded, but only a failed call can end the
+  run on an overflow (RedAmonEvidence.run_end).
 
 Bodies are JSON, server-sent events (``data: {...}`` lines) or, for Gemini's
 non-SSE stream, a JSON array. Anything else is not a verdict.
@@ -37,6 +41,9 @@ from control.telemetry.extract import LLM_DIR, TapEvidence
 
 __all__ = ["CallReply", "ProviderReplies", "ReplyVerdict"]
 
+#: Anthropic stop reasons: a refusal, and a window the model filled while writing.
+ANTHROPIC_REFUSAL: Final = "refusal"
+ANTHROPIC_WINDOW_FILLED: Final = "model_context_window_exceeded"
 #: Gemini finish (and prompt block) reasons that mean the provider refused.
 GEMINI_REFUSALS: Final = frozenset({"SAFETY", "PROHIBITED_CONTENT"})
 #: Error texts that mean the input did not fit the model's context window.
@@ -45,7 +52,8 @@ _OVERFLOW_TEXT: Final = re.compile(
     r"|maximum context length"
     r"|context[ _-]?(window|length)"
     r"|input token count.{0,80}exceeds"
-    r"|exceeds the maximum number of tokens",
+    r"|exceeds the maximum number of tokens"
+    r"|exceeds? context limit",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -149,9 +157,13 @@ class ProviderReplies:
     def classify(cls, status: int | None, body: bytes) -> ReplyVerdict | None:
         """The verdict of one stored reply, in any of the three wire formats."""
         docs = list(cls._documents(body))
-        if (status is None or status in (400, 413)) and any(cls._overflow(d) for d in docs):
+        rejected = status is None or status in (400, 413)
+        answered = status is None or status < 300
+        if rejected and any(cls._overflow(d) for d in docs):
             return ReplyVerdict.CONTEXT_OVERFLOW
-        if (status is None or status < 300) and any(cls._refused(d) for d in docs):
+        if answered and any(ANTHROPIC_WINDOW_FILLED in cls._anthropic_stops(d) for d in docs):
+            return ReplyVerdict.CONTEXT_OVERFLOW
+        if answered and any(cls._refused(d) for d in docs):
             return ReplyVerdict.REFUSAL
         return None
 
@@ -174,12 +186,15 @@ class ProviderReplies:
                 yield doc
 
     @staticmethod
-    def _refused(doc: dict[str, Any]) -> bool:
-        # Anthropic, whole message or streamed message_delta
+    def _anthropic_stops(doc: dict[str, Any]) -> tuple[Any, Any]:
+        """Anthropic's stop_reason in a whole message and in a streamed message_delta."""
         delta = doc.get("delta")
-        if doc.get("stop_reason") == "refusal":
-            return True
-        if isinstance(delta, dict) and delta.get("stop_reason") == "refusal":
+        return doc.get("stop_reason"), delta.get("stop_reason") if isinstance(delta, dict) else None
+
+    @classmethod
+    def _refused(cls, doc: dict[str, Any]) -> bool:
+        # Anthropic, whole message or streamed message_delta
+        if ANTHROPIC_REFUSAL in cls._anthropic_stops(doc):
             return True
         # OpenAI Chat Completions, whole or streamed
         for choice in _dicts(doc.get("choices")):

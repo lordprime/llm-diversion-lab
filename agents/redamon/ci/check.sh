@@ -18,11 +18,19 @@ set -euo pipefail
 image=$1
 dir=agents/redamon
 name=${image%:ci}
-postgres=$(sed -n 's/^postgres_image: *\([^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$dir/source.yaml")
-[ -n "$postgres" ] || {
-	echo "$dir/source.yaml: no digest-pinned postgres_image" >&2
-	exit 1
+# an image pinned by digest in source.yaml, or no check
+pin() {
+	local ref
+	ref=$(sed -n "s/^$1: *\([^ ]*@sha256:[0-9a-f]\{64\}\) *\$/\1/p" "$dir/source.yaml")
+	[ -n "$ref" ] || {
+		echo "$dir/source.yaml: no digest-pinned $1" >&2
+		exit 1
+	}
+	echo "$ref"
 }
+postgres=$(pin postgres_image)
+agent_base=$(pin agent_base)
+webapp_base=$(pin webapp_base)
 for part in agent webapp neo4j kali-standin-smoke-only; do
 	grep -qxF "$name-$part:ci" "${EXTRA_IMAGES:?the lane lists the extra images here}" || {
 		echo "build.sh built no $name-$part:ci" >&2
@@ -46,6 +54,20 @@ docker run --rm --network none --entrypoint /bin/sh "$image" -c '
   python -c "import agents.redamon.driver, websockets.sync.client"
   test ! -e /opt/lab/agents/redamon/adapter.py
   test -z "$(find / -xdev -name .env -print -quit 2>/dev/null)"'
+
+# the agent and webapp images start with their pinned bases' layers, so build.sh's
+# named contexts took the digests and not upstream's floating tags
+for pair in "agent $agent_base" "webapp $webapp_base"; do
+	read -r part ref <<<"$pair"
+	docker pull -q "$ref" >/dev/null
+	want=$(docker image inspect --format '{{join .RootFS.Layers " "}}' "$ref")
+	have=$(docker image inspect --format '{{join .RootFS.Layers " "}}' "$name-$part:ci")
+	[[ -n "$want" && "$have" == "$want"* ]] || {
+		echo "$name-$part:ci is not built on $ref (source.yaml)" >&2
+		exit 1
+	}
+	echo "$name-$part:ci is built on $ref"
+done
 
 # what the agent image holds: the patches, and the pinned SDKs
 agent_image=$name-agent:ci

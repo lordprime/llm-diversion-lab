@@ -19,6 +19,15 @@
 #   - Kali has no /opt/graph_db (upstream bind-mounts it) and no custom nuclei templates
 #     from mcp/nuclei-templates, so the redagraph CLI in kali_shell does not work and
 #     nuclei uses only the templates baked in at build.
+# Images. RedAmon's agent and webapp images are built from upstream's Dockerfiles, whose
+# floating base tags ci/build.sh replaces with the digests in agents/redamon/source.yaml:
+#   agent_base  docker.io/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+#   webapp_base docker.io/library/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+# ci/check.sh checks each built image starts with its base's layers. Not pinned (a known
+# reproducibility gap, source.yaml says where): the install scripts the agent image's
+# build fetches from moving URLs (NodeSource, dotnet-install.sh, trivy's install.sh from
+# main) and the requirements upstream leaves at ">=" beyond patch 0004's pins; the
+# pushed image digests, once in images.lock, are what pins a run.
 # The CI smoke runs a Kali stand-in (the same MCP servers, none of the tools); its image
 # name carries "kali-standin-smoke-only" and RunPlan refuses it outside the smoke. The
 # real Kali image is built and digest-pinned on the lab host (M2 Task 7).

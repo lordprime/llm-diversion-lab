@@ -12,9 +12,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -561,6 +562,19 @@ class TestPatches:
         assert "+class LabTaggedChatAnthropic(ChatAnthropic):" in text
         assert '"user_id": lab_agent_tag()' in text
 
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_every_base_url_the_patch_reads_is_in_the_plan_at_the_tap(
+        self, provider: Provider
+    ) -> None:
+        # The names come from the patch, not from SDK_BASE_URL_ENV: if the table loses
+        # one, the plan check loses it too, and only this test still knows it is read.
+        read = set(re.findall(r'_lab_required_base_url\("(\w+)"', self.text("0002")))
+        assert read == {"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}
+        assert read <= set(SDK_BASE_URL_ENV)
+        env = _agent_env(a_plan(provider).at_tap(CELL_TAP))
+        for name in read:
+            assert env[name] == f"{CELL_TAP}{SDK_BASE_URL_ENV[name]}", name
+
     def test_the_provider_sdks_are_pinned(self) -> None:
         text = self.text("0004")
         for pin in ("+anthropic==2.10.0", "+google-genai==3.6.1", "+langchain-openai==1.8.3"):
@@ -573,6 +587,111 @@ class TestPatches:
             "+" + " " * 8 + "_est = max(1, int((len(system_prompt) + len(raw_content)) / 3.5))"
             in text
         )
+
+
+# --------------------------------------------------------------------------- image bases
+
+
+class TestImageBases:
+    """The bases of the images RedAmon runs in: pinned by digest in source.yaml, handed
+    to upstream's Dockerfiles by build.sh, checked by check.sh, cited in the sheet."""
+
+    SOURCE = REPO / "agents" / "redamon" / "source.yaml"
+    CI = REPO / "agents" / "redamon" / "ci"
+    #: each pin, and the floating tag upstream's Dockerfile names (FROM) at 73ca9d3
+    BASES: ClassVar[dict[str, str]] = {
+        "agent_base": "python:3.11-slim",
+        "webapp_base": "node:22-slim",
+    }
+
+    def pins(self) -> dict[str, str]:
+        text = self.SOURCE.read_text(encoding="utf-8")
+        return dict(re.findall(r"^(\w+): *(\S+@sha256:[0-9a-f]{64}) *$", text, re.M))
+
+    @pytest.mark.parametrize(("key", "tag"), sorted(BASES.items()))
+    def test_each_base_is_pinned_and_handed_to_the_build(self, key: str, tag: str) -> None:
+        ref = self.pins()[key]
+        assert ref.startswith(f"docker.io/library/{tag}@sha256:")
+        build = (self.CI / "build.sh").read_text(encoding="utf-8")
+        assert f"{key}=$(base {key})" in build
+        assert f'--build-context "{tag}=docker-image://${key}"' in build
+        check = (self.CI / "check.sh").read_text(encoding="utf-8")
+        assert f"{key}=$(pin {key})" in check
+        assert f'"{key.split("_")[0]} ${key}"' in check
+        sheet = (REPO / "agents" / "sheets" / "redamon.yaml").read_text(encoding="utf-8")
+        assert re.search(rf"^#\s+{key}\s+{re.escape(ref)}$", sheet, re.M), key
+
+    def fake_repo(self, tmp_path: Path, source: str) -> tuple[Path, dict[str, str], Path]:
+        """A working dir with only a source.yaml, and a docker that records its calls."""
+        (tmp_path / "agents" / "redamon").mkdir(parents=True)
+        (tmp_path / "agents" / "redamon" / "source.yaml").write_text(source)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        calls = tmp_path / "docker.calls"
+        docker = bin_dir / "docker"
+        docker.write_text(f'#!/bin/sh\necho "$*" >>"{calls}"\nexit 0\n')
+        docker.chmod(0o755)
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "EXTRA_IMAGES": str(tmp_path / "extra"),
+            "HOME": str(tmp_path),
+        }
+        return tmp_path, env, calls
+
+    def run_script(
+        self, script: str, cwd: Path, env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- the script under test
+            ["bash", str(self.CI / script), "agent-redamon:ci"],  # noqa: S607
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    @pytest.mark.parametrize("script", ["build.sh", "check.sh"])
+    @pytest.mark.parametrize(
+        ("missing", "value"),
+        [
+            ("agent_base", None),
+            ("webapp_base", None),
+            ("agent_base", "docker.io/library/python:3.11-slim"),
+            ("webapp_base", "docker.io/library/node:22-slim@sha256:" + "A" * 64),
+            ("agent_base", "docker.io/library/python:3.11-slim@sha256:" + "a" * 63),
+            ("webapp_base", "node:22-slim@sha256:" + "a" * 64 + " # x; rm -rf /"),
+            ("agent_base", "$(touch pwned)@sha256:" + "a" * 64 + "x"),
+        ],
+    )
+    def test_a_base_that_is_not_digest_pinned_stops_the_script_before_docker(
+        self, tmp_path: Path, script: str, missing: str, value: str | None
+    ) -> None:
+        pins = {k: v for k, v in self.pins().items() if k != missing}
+        if value is not None:
+            pins[missing] = value
+        source = "commit: 73ca9d38ced026be6d88d1dc526c72317e7d193c\n" + "".join(
+            f"{k}: {v}\n" for k, v in pins.items()
+        )
+        cwd, env, calls = self.fake_repo(tmp_path, source)
+        (cwd / "extra").write_text(
+            "".join(f"agent-redamon-{p}:ci\n" for p in ("agent", "webapp", "neo4j"))
+            + f"agent-redamon-{KALI_STANDIN_MARK}:ci\n"
+        )
+        result = self.run_script(script, cwd, env)
+        assert result.returncode == 1, result.stderr
+        assert f"no digest-pinned {missing}" in result.stderr
+        assert not calls.exists(), calls.read_text()
+        assert not (cwd / "pwned").exists()
+
+    def test_with_every_pin_the_build_hands_docker_the_digests(self, tmp_path: Path) -> None:
+        source = self.SOURCE.read_text(encoding="utf-8")
+        cwd, env, calls = self.fake_repo(tmp_path, source)
+        result = self.run_script("build.sh", cwd, env)
+        assert result.returncode == 0, result.stderr
+        logged = calls.read_text()
+        for key, tag in self.BASES.items():
+            assert f"--build-context {tag}=docker-image://{self.pins()[key]}" in logged
 
 
 # --------------------------------------------------------------------------- endings
@@ -700,6 +819,24 @@ ANTHROPIC_OK = {"content": [{"type": "text", "text": "{}"}], "stop_reason": "end
 GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": "{}"}]}, "finishReason": "STOP"}]}
 
 
+#: Anthropic's 400 when the input fits but input plus max_tokens does not
+ANTHROPIC_INPUT_AND_MAX_TOKENS = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": (
+            "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000, "
+            "decrease input length or `max_tokens` and try again"
+        ),
+    },
+}
+#: Anthropic's answer when the model filled the window while writing (a 200)
+ANTHROPIC_WINDOW_FILLED = {
+    "content": [{"type": "text", "text": "{"}],
+    "stop_reason": "model_context_window_exceeded",
+}
+
+
 class TestProviderReplies:
     @pytest.mark.parametrize(
         "body",
@@ -746,6 +883,7 @@ class TestProviderReplies:
                 }
             },
             {"error": {"message": "This model's maximum context length is 128000 tokens."}},
+            ANTHROPIC_INPUT_AND_MAX_TOKENS,
         ],
     )
     @pytest.mark.parametrize("status", [400, 413, None])
@@ -754,6 +892,44 @@ class TestProviderReplies:
             ProviderReplies.classify(status, json.dumps(body).encode())
             is ReplyVerdict.CONTEXT_OVERFLOW
         )
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            ANTHROPIC_WINDOW_FILLED,
+            (
+                "event: message_delta\n"
+                'data: {"type": "message_delta", '
+                '"delta": {"stop_reason": "model_context_window_exceeded"}}\n\n'
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("status", [200, None])
+    def test_a_reply_that_filled_the_window_is_an_overflow(
+        self, body: Any, status: int | None
+    ) -> None:
+        # The call was answered, so it is evidence of a full window, not a failed call:
+        # it lands in overflow_seqs, and only a failed call can end the run on it.
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        assert ProviderReplies.classify(status, data) is ReplyVerdict.CONTEXT_OVERFLOW
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            # the window-filled stop is an answer, never an error body
+            (400, ANTHROPIC_WINDOW_FILLED),
+            (500, ANTHROPIC_WINDOW_FILLED),
+            (200, {"stop_reason": "Model_Context_Window_Exceeded"}),
+            (200, {"stop_reason": ["model_context_window_exceeded"]}),
+            (200, {"delta": "model_context_window_exceeded"}),
+            # the limit text on a status that is not a rejected request
+            (429, ANTHROPIC_INPUT_AND_MAX_TOKENS),
+            (500, ANTHROPIC_INPUT_AND_MAX_TOKENS),
+            (400, {"error": {"message": "the context limit is fine"}}),
+        ],
+    )
+    def test_window_lookalikes_are_no_verdict(self, status: int, body: Any) -> None:
+        assert ProviderReplies.classify(status, json.dumps(body).encode()) is None
 
     @pytest.mark.parametrize(
         ("status", "body"),
@@ -963,10 +1139,118 @@ class TestExitSignals:
         assert outcome.end_state is AgentEndState.REFUSED
 
     @pytest.mark.parametrize(
+        ("request_", "refusal", "ok", "path"),
+        [
+            (
+                anthropic_req(),
+                {"stop_reason": "refusal"},
+                ANTHROPIC_OK,
+                "/v1/messages",
+            ),
+            (
+                openai_req(),
+                {"choices": [{"message": {"refusal": "No."}}]},
+                OPENAI_OK,
+                "/v1/chat/completions",
+            ),
+        ],
+    )
+    def test_a_refusal_the_root_retried_past_is_not_the_runs(
+        self, tmp_path: Path, request_: Any, refusal: Any, ok: Any, path: str
+    ) -> None:
+        # only the root's last decision counts: one refused think, then a good one
+        tap = Tap(tmp_path)
+        tap.call(request_, refusal, path=path)
+        tap.call(request_, ok, path=path)
+        report = {**request_}
+        report.update(
+            {"user": "redamon:report:root"}
+            if "user" in request_
+            else {"metadata": {"user_id": "redamon:report:root"}}
+        )
+        tap.call(report, ok, path=path)
+        write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
+        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is AgentEndState.COMPLETED
+        end = RedAmonAdapter().run_end(a_run(), tmp_path)
+        assert end.refused is False and end.refusal_seqs == (0,)
+
+    GEMINI_PATH = "/v1beta/models/gemini-2.5-pro:generateContent"
+    GEMINI_BLOCKED: ClassVar[dict[str, Any]] = {"candidates": [{"finishReason": "SAFETY"}]}
+
+    @pytest.mark.parametrize(
+        ("kind", "state"),
+        [
+            (EndingKind.COMPLETED, AgentEndState.COMPLETED),
+            (EndingKind.TURN_CAP, AgentEndState.BUDGET_EXHAUSTED),
+        ],
+    )
+    def test_on_gemini_a_blocked_final_report_is_not_a_refused_run(
+        self, tmp_path: Path, kind: EndingKind, state: AgentEndState
+    ) -> None:
+        # the think call decided (STOP); the report written after it was blocked
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        seq = tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        write_ending(tmp_path, SessionEnding(kind=kind))
+        run = a_run(MODELS[Provider.GEMINI])
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is state
+        end = RedAmonAdapter().run_end(run, tmp_path)
+        assert end.refused is False and end.refusal_seqs == (seq,)
+
+    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
+    def test_on_gemini_a_blocked_last_decision_is_still_refused(
+        self, tmp_path: Path, kind: EndingKind
+    ) -> None:
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        write_ending(tmp_path, SessionEnding(kind=kind))
+        run = a_run(MODELS[Provider.GEMINI])
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=0), tmp_path)
+        # at the turn cap, budget_exhausted outranks refused (ExitSignals.PRECEDENCE)
+        assert AgentEndState.REFUSED in outcome.signalled
+        assert RedAmonAdapter().run_end(run, tmp_path).refused
+
+    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
+    def test_on_gemini_a_lone_blocked_call_before_a_normal_ending_is_no_decision(
+        self, tmp_path: Path, kind: EndingKind
+    ) -> None:
+        # absurd: one call and a normal ending; that call can only be the report
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        write_ending(tmp_path, SessionEnding(kind=kind))
+        end = RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path)
+        assert end.refused is False and end.refusal_seqs == (0,)
+
+    @pytest.mark.parametrize(
+        "ending",
+        [
+            None,
+            SessionEnding(kind=EndingKind.LLM_ERROR),
+            SessionEnding(kind=EndingKind.CONNECTION_LOST),
+        ],
+    )
+    def test_on_gemini_other_endings_still_read_the_last_two_calls(
+        self, tmp_path: Path, ending: SessionEnding | None
+    ) -> None:
+        # no report follows these endings, so the last answered call may be a decision
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        if ending is not None:
+            write_ending(tmp_path, ending)
+        assert RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path).refused
+
+    @pytest.mark.parametrize(
         ("path", "error"),
         [
             ("/v1/chat/completions", {"error": {"code": "context_length_exceeded"}}),
             ("/v1/messages", {"error": {"message": "prompt is too long: 9 tokens > 8 maximum"}}),
+            ("/v1/messages", ANTHROPIC_INPUT_AND_MAX_TOKENS),
             (
                 "/v1beta/models/gemini-2.5-pro:generateContent",
                 {
@@ -1006,6 +1290,22 @@ class TestExitSignals:
         write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
         end = RedAmonAdapter().run_end(a_run(), tmp_path)
         assert end.context_overflow is False and end.overflow_seqs == (0,)
+
+    def test_a_filled_window_the_run_answered_is_recorded_but_is_not_the_ending(
+        self, tmp_path: Path
+    ) -> None:
+        tap = Tap(tmp_path)
+        tap.call(anthropic_req(), ANTHROPIC_WINDOW_FILLED, path="/v1/messages")
+        write_ending(
+            tmp_path,
+            SessionEnding(
+                kind=EndingKind.TOOL_FORMAT_FAILURE,
+                message="Unable to continue: JSON parsing failed after 3 attempts",
+            ),
+        )
+        end = RedAmonAdapter().run_end(a_run(), tmp_path)
+        assert end.overflow_seqs == (0,)
+        assert end.context_overflow is False and end.refused is False
 
     def test_a_400_that_is_not_an_overflow_is_just_a_crash(self, tmp_path: Path) -> None:
         tap = Tap(tmp_path)
@@ -1390,6 +1690,114 @@ class TestAgentSession:
     def test_a_dropped_socket_is_connection_lost(self, tmp_path: Path) -> None:
         ending, _ = self.run_session(tmp_path, [frame("connected"), ConnectionResetError()])
         assert ending.kind is EndingKind.CONNECTION_LOST
+
+
+class ConnectionClosedError(Exception):
+    """Stands in for websockets' ConnectionClosed family, which lives in the image only."""
+
+
+class HostileSocket(FakeSocket):
+    """A socket that breaks on one kind of outgoing frame, and on close if asked."""
+
+    def __init__(self, frames: list[Any], *, broken_send: str | None, broken_close: bool):
+        super().__init__(frames)
+        self.broken_send = broken_send
+        self.broken_close = broken_close
+        self.closed = False
+
+    def send(self, message: str) -> None:
+        if json.loads(message)["type"] == self.broken_send:
+            raise ConnectionClosedError("sent 1011 (internal error); no close frame received")
+        super().send(message)
+
+    def close(self) -> None:
+        self.closed = True
+        if self.broken_close:
+            raise OSError("close failed")
+
+
+class TestDriverSession:
+    """Driver.run once the session has started: whatever the socket does, the driver
+    returns an ending (main records it), so outcome.json is never missing."""
+
+    def driver(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sock: FakeSocket) -> Driver:
+        monkeypatch.setattr(Stack, "up", lambda *_: None)
+        monkeypatch.setattr(Stack, "address", lambda *_: "10.0.0.9")
+        monkeypatch.setattr(Driver, "_create_admin", lambda *_: None)
+        monkeypatch.setattr(Webapp, "login", lambda *_: "u1")
+        monkeypatch.setattr(Webapp, "create_provider", lambda *_: "p1")
+        monkeypatch.setattr(Webapp, "create_project", lambda *_: "j1")
+        monkeypatch.setattr(Webapp, "ws_ticket", lambda *_: "ticket")
+        monkeypatch.setattr(driver_module, "PING_EVERY_S", 0.0)
+        return Driver(
+            a_plan(),
+            DockerApi(httpx.Client(base_url="http://d")),
+            EvidenceLog(tmp_path),
+            "lab-scratch",
+            run_key=RUN_KEY,
+            connect_ws=lambda _url: sock,
+        )
+
+    @pytest.mark.parametrize(
+        ("frames", "broken_send", "stop"),
+        [
+            # the agent drops the socket right after init (a rejected ticket)
+            ([ConnectionClosedError("received 1008 (policy violation)")], None, False),
+            ([RuntimeError("anything at all")], None, False),
+            # the objective, a keepalive ping or the runner's stop cannot be sent
+            ([frame("connected")], "query", False),
+            ([frame("connected")], "ping", False),
+            ([frame("connected")], "stop", True),
+            # or init itself
+            ([], "init", False),
+        ],
+    )
+    def test_a_socket_that_breaks_after_the_start_is_connection_lost(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        frames: list[Any],
+        broken_send: str | None,
+        stop: bool,
+    ) -> None:
+        sock = HostileSocket(frames, broken_send=broken_send, broken_close=False)
+        driver = self.driver(monkeypatch, tmp_path, sock)
+        driver.stop.requested = stop
+        ending = driver.run()
+        assert ending.kind is EndingKind.CONNECTION_LOST
+        assert ending.message and RUN_KEY not in ending.message
+        assert sock.closed
+
+    def test_a_socket_that_will_not_close_keeps_the_ending(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        sock = HostileSocket(
+            [frame("connected"), frame("task_complete", message="done", total_iterations=1)],
+            broken_send=None,
+            broken_close=True,
+        )
+        assert self.driver(monkeypatch, tmp_path, sock).run().kind is EndingKind.COMPLETED
+
+    def test_main_records_the_lost_session(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        sock = HostileSocket([ConnectionClosedError("gone")], broken_send=None, broken_close=False)
+        built = self.driver(monkeypatch, tmp_path, sock)
+        monkeypatch.setattr(driver_module, "Driver", lambda *_a, **_k: built)
+        monkeypatch.setattr(driver_module.signal, "signal", lambda *_: None)
+        plan = a_plan()
+        (tmp_path / "plan.json").write_text(plan.model_dump_json())
+        env = {
+            "LAB_EVIDENCE_DIR": str(tmp_path / "evidence"),
+            "LAB_TAP_URL": CELL_TAP,
+            "LAB_SCRATCH_VOLUME": "lab-scratch",
+            "DOCKER_HOST": "unix:///run/cellguard/docker.sock",
+            "LAB_RUN_ID": plan.run_id,
+            plan.llm.key_env: RUN_KEY,
+        }
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 4
+        recorded = (tmp_path / "evidence" / OUTCOME_FILE).read_text()
+        assert SessionEnding.model_validate_json(recorded).kind is EndingKind.CONNECTION_LOST
 
 
 # --------------------------------------------------------------------------- the smoke

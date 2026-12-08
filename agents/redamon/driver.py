@@ -36,6 +36,7 @@ Run::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
@@ -675,8 +676,15 @@ class Driver:
                 ending = AgentSession(sock, self.log, self.plan, self.stop).run(
                     user_id, project_id, ticket
                 )
+            except Exception as exc:
+                # The socket failed where the session's loop does not guard it: init,
+                # the wait for "connected", the objective, a ping or the stop. The
+                # session is lost, and the run still ends with an outcome on record.
+                ending = SessionEnding(kind=EndingKind.CONNECTION_LOST, message=type(exc).__name__)
             finally:
-                sock.close()
+                # a socket that cannot even close changes nothing about the ending
+                with contextlib.suppress(Exception):
+                    sock.close()
         self._copy_native_logs(stack)
         return ending
 

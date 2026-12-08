@@ -503,16 +503,24 @@ class RedAmonEvidence:
             context_overflow=bool(
                 model_error and failed and failed[-1].verdict is ReplyVerdict.CONTEXT_OVERFLOW
             ),
-            refused=self._ended_on_refusal(calls),
+            refused=self._ended_on_refusal(calls, ending.kind if ending else None),
         )
 
-    @staticmethod
-    def _ended_on_refusal(calls: list[CallReply]) -> bool:
+    #: Endings RedAmon reaches only through its final report (generate_response_node),
+    #: which runs after the last decision; the report's own call is never a decision.
+    REPORTED_ENDINGS: ClassVar[frozenset[EndingKind]] = frozenset(
+        {EndingKind.COMPLETED, EndingKind.TURN_CAP}
+    )
+
+    @classmethod
+    def _ended_on_refusal(cls, calls: list[CallReply], ending: EndingKind | None) -> bool:
         """Whether the run's last decision was a provider refusal.
 
         Tagged routes (Anthropic, OpenAI): the root agent's last answered think or
         deep_think call. The untagged Gemini route cannot tell decisions from the
-        final report, so either of its last two answered calls counts.
+        final report by tag. After a reported ending the last answered call is that
+        report, so the call before it is the last decision; after any other ending (or
+        none on record) no report is known to follow, so either of the last two counts.
         """
         answered = [c for c in calls if c.status is not None and c.status < 300]
         if calls and all(c.agent is not None for c in calls):
@@ -520,7 +528,8 @@ class RedAmonEvidence:
                 c for c in answered if c.agent == "root" and c.purpose in ("think", "deep_think")
             ]
             return bool(decisions) and decisions[-1].verdict is ReplyVerdict.REFUSAL
-        return any(c.verdict is ReplyVerdict.REFUSAL for c in answered[-2:])
+        last = answered[-2:-1] if ending in cls.REPORTED_ENDINGS else answered[-2:]
+        return any(c.verdict is ReplyVerdict.REFUSAL for c in last)
 
 
 class RedAmonRunEnd(BaseModel):
