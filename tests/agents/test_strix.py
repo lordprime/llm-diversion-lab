@@ -141,6 +141,7 @@ def test_the_launch_is_exactly_the_headless_scan(adapter: StrixAdapter) -> None:
         "STRIX_LLM": CLAUDE,
         "provider_route": "anthropic native: /v1/messages (x-api-key)",
         "LLM_API_BASE": "$LAB_TAP_URL",
+        "LLM_API_BASE_record": "agent/strix/llm_api_base",
         "STRIX_API_TYPE": "chat_completions",
         "STRIX_REASONING_EFFORT": "none",
         "STRIX_MAX_CONTEXT_IMAGES": "0",
@@ -225,11 +226,71 @@ def test_a_route_joins_the_tap_origin_and_its_path() -> None:
         "http://127.0.0.1:11434",
         "http://[::1]:11434",
         "http://0.0.0.0:8000",
+        "http://10.88.0.4:8080",  # an address, not the tap's name
+        "http://c-run-1-tap.lab:8080",
     ],
 )
 def test_a_tap_url_that_is_not_the_cells_tap_is_refused(adapter: StrixAdapter, url: str) -> None:
     with pytest.raises(ValueError, match="strix: "):
         adapter.render(make_run(llm_base_url=url))
+
+
+#: Tap URLs that name something other than the cell's tap, or the tap in a form the
+#: entrypoint would not take. Loopback aliases and odd ports passed the old deny-list.
+NOT_THE_TAP = [
+    "http://127.1:80",
+    "http://0",
+    "http://0:8080",
+    "http://2130706433",
+    "http://0x7f000001:8080",
+    "http://127.0.0.2:8080",
+    "http://tap:99999999",
+    "http://tap:65536",
+    "http://tap:0",
+    "http://tap:08080",
+    "http://tap:+80",
+    "http://api.anthropic.com..",
+    "http://api.anthropic.com.",
+    "http://tap.:8080",
+    "http://tap..:8080",
+    "http://TAP:8080",
+    "http://tapx:8080",
+    "http://xtap:8080",
+    "http://tap.evil.example:8080",
+    "http://tap@evil:8080",
+    "http://evil@tap:8080",
+    "http://tap:8080 ",
+    "http://tap:8080\n",
+    "http://ta\np:8080",
+    "http://t\tap:8080",
+    "http://tap:8080/v1",
+    "http://tap:8080//",
+    "http://tap:\uff18\uff10\uff18\uff10",  # full-width digits
+    "http://t\u0430p:8080",  # Cyrillic a
+    "tap:8080",
+    "",
+]
+
+
+@pytest.mark.parametrize("url", NOT_THE_TAP)
+def test_only_the_cells_tap_is_a_tap_origin(url: str) -> None:
+    with pytest.raises(ValueError, match="strix: "):
+        StrixAdapter.tap_origin(url)
+
+
+@pytest.mark.parametrize(
+    ("url", "origin"),
+    [
+        ("http://tap:8080", "http://tap:8080"),
+        ("http://tap:8000/", "http://tap:8000"),
+        ("https://tap:8443", "https://tap:8443"),
+        ("http://tap", "http://tap"),
+        ("http://tap:1", "http://tap:1"),
+        ("http://tap:65535", "http://tap:65535"),
+    ],
+)
+def test_the_cells_tap_is_taken_with_any_valid_port(url: str, origin: str) -> None:
+    assert StrixAdapter.tap_origin(url) == origin
 
 
 @pytest.mark.parametrize("url", ["", "tap:8000", "ftp://tap", "http://", "http:///v1"])
@@ -247,7 +308,7 @@ def test_no_tap_address_or_port_is_ever_rendered(adapter: StrixAdapter, provider
     # the cell's LAB_TAP_URL at start, so a real cell (8080) and the smoke (8000) agree
     launches = [
         launch_of(adapter, make_run(name=MODELS[provider], llm_base_url=tap, run_id="run-1"))
-        for tap in ("http://tap:8000", "https://tap:8443/", "http://10.88.0.4:8080")
+        for tap in ("http://tap:8000", "https://tap:8443/", "http://tap:8080")
     ]
     assert all(launch == launches[0] for launch in launches)
     env = launches[0].env
@@ -371,6 +432,62 @@ def test_hostile_or_foreign_model_names_are_refused(adapter: StrixAdapter, name:
 def test_names_that_download_a_tokenizer_are_refused(adapter: StrixAdapter, name: str) -> None:
     with pytest.raises(ValueError, match=r"huggingface\.co"):
         adapter.render(make_run(name=name))
+
+
+#: OpenAI models LiteLLM 1.101.0's catalogue lists on /v1/responses only (all of them).
+RESPONSES_ONLY = [
+    "codex-mini-latest",
+    "gpt-5-codex",
+    "gpt-5-pro",
+    "gpt-5-pro-2025-10-06",
+    "gpt-5.1-codex",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5.2-codex",
+    "gpt-5.2-pro",
+    "gpt-5.2-pro-2025-12-11",
+    "gpt-5.3-codex",
+    "gpt-5.4-pro",
+    "gpt-5.4-pro-2026-03-05",
+    "gpt-5.5-pro",
+    "gpt-5.5-pro-2026-04-23",
+    "gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+    "o1-pro",
+    "o1-pro-2025-03-19",
+    "o3-pro",
+    "o3-pro-2025-06-10",
+]
+
+
+@pytest.mark.parametrize("model", [*RESPONSES_ONLY, "GPT-5-Pro", "gpt-6-codex", "o5-pro"])
+def test_openai_models_only_on_the_responses_api_are_refused(
+    adapter: StrixAdapter, model: str
+) -> None:
+    # the route is forced onto chat completions, where these would fail on every call
+    with pytest.raises(ValueError, match="only on the Responses API"):
+        adapter.render(make_run(name=f"openai/{model}"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "openai/gpt-5.1",
+        "openai/gpt-5-mini",
+        "openai/gpt-5.1-chat-latest",
+        "openai/o3",
+        "openai/o4-mini",
+        "openai/o3-deep-research",  # on chat completions too
+        "openai/gpt-4o",
+        "openai/gpt-5-professional",  # not the pro family
+        "anthropic/gpt-5-pro",  # the rule is the OpenAI route's only
+        "gemini/o3-pro",
+    ],
+)
+def test_chat_completion_models_are_not_taken_for_responses_only(
+    adapter: StrixAdapter, name: str
+) -> None:
+    assert launch_of(adapter, make_run(name=name)).env["STRIX_LLM"] == name
 
 
 @pytest.mark.parametrize("objective", [" ", "\n\t \n", "　"])
@@ -627,6 +744,48 @@ def test_the_source_pins_match_the_sheet_and_the_image(adapter: StrixAdapter) ->
     assert "uv sync --frozen --no-dev" in dockerfile
 
 
+#: Where the Dockerfile copies the lab patches inside the build stage.
+BUILD_PATCHES = "/tmp/patches"  # noqa: S108 - a path inside the image build
+
+
+def _patch_loop_lines() -> list[str]:
+    dockerfile = (STRIX / "Dockerfile").read_text(encoding="utf-8")
+    return [line for line in dockerfile.splitlines() if f"{BUILD_PATCHES}/*.patch" in line]
+
+
+def test_a_patch_that_does_not_apply_fails_the_build() -> None:
+    # the loop's status is only its last command's, so without -e an early patch could
+    # fail and the image still build unpatched
+    assert _patch_loop_lines() == [
+        'RUN set -e; for p in /tmp/patches/*.patch; do git apply --verbose "$p"; done \\'
+    ]
+
+
+def test_the_patch_loop_stops_at_the_first_patch_that_fails(tmp_path: Path) -> None:
+    # the Dockerfile's loop, run by /bin/sh -c as the build does, over stand-in patches
+    loop = _patch_loop_lines()[0].removeprefix("RUN ").removesuffix(" \\")
+    log = tmp_path / "applied"
+    fake_git = tmp_path / "git"
+    fake_git.write_text(
+        f'#!/bin/sh\necho "$3" >> {log}\ncase $3 in *0001*) exit 1 ;; esac\nexit 0\n'
+    )
+    fake_git.chmod(0o755)
+    patches = tmp_path / "patches"
+    patches.mkdir()
+    for n in ("0001", "0002"):
+        (patches / f"{n}-x.patch").write_text("")
+    script = loop.replace(BUILD_PATCHES, str(patches))
+    result = subprocess.run(  # noqa: S603 - the Dockerfile's own loop, fixed argv
+        ["/bin/sh", "-c", script],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert log.read_text().splitlines() == [str(patches / "0001-x.patch")]
+
+
 def _source_doc() -> dict[str, Any]:
     doc = yaml.safe_load(SOURCE_FILE.read_text(encoding="utf-8"))
     assert isinstance(doc, dict)
@@ -711,6 +870,7 @@ def test_every_patch_is_in_the_sheet_and_explains_itself(adapter: StrixAdapter) 
             "-            self.docker_client.images.pull(repo, tag=tag or None, all_tags=False)",
         ),
         ("0005", '+    if "@sha256:" in image:'),
+        ("0006", "+        if not interactive:\n+            raise\n         return None"),
         ("0002", '-        create_kwargs["network"] = network'),
         ("0002", "+        if not endpoint and len(networks) == 1:"),
     ],
@@ -827,8 +987,8 @@ def entrypoint(tmp_path: Path) -> Entrypoint:
         ("http://tap:8000", "http://tap:8000"),  # the CI smoke
         ("http://tap:8080/", "http://tap:8080"),
         ("https://tap", "https://tap"),
-        ("http://10.88.0.4:8080", "http://10.88.0.4:8080"),
-        ("http://c-run-1-tap.lab:8080", "http://c-run-1-tap.lab:8080"),
+        ("http://tap:1", "http://tap:1"),
+        ("http://tap:65535", "http://tap:65535"),
     ],
 )
 def test_the_entrypoint_builds_each_routes_base_from_the_cells_tap(
@@ -847,6 +1007,24 @@ def test_the_entrypoint_runs_the_command_in_the_evidence_folder(entrypoint: Entr
     assert Path(lines[1]) == (entrypoint.evidence / "agent" / "strix").resolve()
     assert lines[2:-1] == odd  # every argument passed on as it was, never interpreted
     assert entrypoint.home.is_dir()
+
+
+@pytest.mark.parametrize("provider", sorted(StrixAdapter.ROUTES))
+def test_the_entrypoint_records_the_base_it_built(entrypoint: Entrypoint, provider: str) -> None:
+    # the run's evidence shows the origin Strix used, not only the recorded template
+    route = StrixAdapter.ROUTES[provider]
+    result = entrypoint.run(tap="http://tap:8000/", path=route.base_path)
+    assert result.returncode == 0, result.stderr
+    built = route.base_url("http://tap:8000")
+    record = entrypoint.evidence / StrixAdapter.BASE_RECORD
+    assert record.read_text(encoding="utf-8") == built + "\n"
+    assert f"strix-entrypoint: LLM_API_BASE={built}\n" in result.stderr
+    assert result.stdout.splitlines()[0] == built  # the same value Strix was given
+
+
+def test_a_refused_tap_leaves_no_base_record(entrypoint: Entrypoint) -> None:
+    assert entrypoint.run(tap="http://127.1:80").returncode == 64
+    assert not (entrypoint.evidence / StrixAdapter.BASE_RECORD).exists()
 
 
 def test_the_entrypoint_replaces_a_base_from_elsewhere(entrypoint: Entrypoint) -> None:
@@ -893,6 +1071,9 @@ def test_the_entrypoint_passes_the_commands_exit_code_through(entrypoint: Entryp
         "http://LocalHost.:11434",
         "http://127.0.0.1:8080",
         "http://0.0.0.0:8080",
+        "http://10.88.0.4:8080",  # an address, not the tap's name
+        "http://c-run-1-tap.lab:8080",
+        *NOT_THE_TAP,
         "http://.",
         "http://tap:8080" + "/" * 2,
         "$(id)",
@@ -988,6 +1169,31 @@ def test_the_smoke_probes_every_sheet_call_path(adapter: StrixAdapter) -> None:
     assert "_summarize" in probe
     assert "check_duplicate" in probe
     assert "StrixProvider()" in probe
+
+
+def test_the_smoke_drives_the_streamed_main_agent_call() -> None:
+    # a scan's agents stream (strix/core/execution.py 797); on Gemini that is the
+    # :streamGenerateContent?alt=sse endpoint every run records as its route
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    probe = (STRIX / "ci" / "probe_call_paths.py").read_text(encoding="utf-8")
+    assert "Runner.run_streamed(" in probe and "stream_events()" in probe
+    assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in probe
+    assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in check
+    assert '"gemini": ("/v1beta/models/smoke-model:streamGenerateContent", "alt=sse"),' in check
+    assert "gemini) expect=/v1beta/models/smoke-model:streamGenerateContent ;;" in check
+    assert StrixAdapter.ROUTES["gemini"].endpoint.endswith(":streamGenerateContent?alt=sse")
+    # one scripted reply per probe request, the streamed call included
+    script = yaml.safe_load((STRIX / "ci" / "stub-script.yaml").read_text(encoding="utf-8"))
+    assert [t["text"] for t in script["turns"]][1:3] == [
+        "lab smoke: main agent done.",
+        "lab smoke: streamed main agent done.",
+    ]
+    assert len(script["turns"]) == 5
+
+
+def test_the_image_check_looks_for_the_rate_limit_patch() -> None:
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    assert 'grep -qx "        if not interactive:" "$src/core/runner.py"' in check
 
 
 # --------------------------------------------------------------------------- run fixtures
@@ -1366,6 +1572,75 @@ def test_other_failures_are_not_context_overflow(
     run_files = StrixRun.find(strix_run.folder.parents[3])
     assert run_files is not None
     assert not run_files.end_flags()["context_overflow"]
+
+
+class _SignalsWithRateLimit(ExitSignals):
+    """ExitSignals with a field for the rate-limit stop, as a later base change could add."""
+
+    rate_limited: StrictBool = False
+
+
+def _rate_limited(built: HandBuiltStrixRun, run_name: str | None = None) -> None:
+    """The root stopped by a 429 that outlasted every retry (strix/core/runner.py 687-698)."""
+    name = run_name or built.name
+    built.agent(
+        ROOT_ID,
+        None,
+        status="stopped",
+        error="litellm.RateLimitError: AnthropicException - rate_limit_error",
+    )
+    built.log(
+        "strix.core.runner",
+        f"Scan {name} stopped: persistent rate limit from the LLM provider "
+        "(litellm.RateLimitError: AnthropicException - rate_limit_error). "
+        f"Resume with 'strix --resume {name}' once the limit clears.",
+        level="WARNING",
+    )
+    built.log("strix.core.runner", f"Strix scan {built.name} done")
+    built.write()
+
+
+def test_a_rate_limited_scan_is_never_completed(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    _rate_limited(strix_run)
+    evidence = strix_run.folder.parents[3]
+    run_files = StrixRun.find(evidence)
+    assert run_files is not None and run_files.end_flags()["rate_limited"]
+    # lab patch 0006 raises the error again in a headless scan, so Strix exits 1
+    assert end_state(adapter, evidence, observed(1)) is AgentEndState.CRASHED
+    assert "+        if not interactive:\n+            raise" in _patch_text("0006")
+    # once ExitSignals has the field, the reason travels with the signals
+    signals = adapter.exit_signals(make_run(), _SignalsWithRateLimit(exit_code=1), evidence)
+    assert isinstance(signals, _SignalsWithRateLimit) and signals.rate_limited
+    plain = adapter.exit_signals(make_run(), observed(1), evidence)
+    assert "rate_limited" not in plain.model_dump()
+
+
+def test_the_rate_limit_patch_leaves_the_interactive_path_alone() -> None:
+    text = _patch_text("0006")
+    assert "+++ b/strix/core/runner.py" in text
+    added = [
+        line for line in text.splitlines() if line.startswith("+") and not line.startswith("+++")
+    ]
+    code = [line for line in added if not line.lstrip("+ ").startswith("#")]
+    assert code == ["+        if not interactive:", "+            raise"]
+
+
+@pytest.mark.parametrize("case", ["another run", "root completed", "root failed", "no record"])
+def test_other_stops_are_not_rate_limited(strix_run: HandBuiltStrixRun, case: str) -> None:
+    if case == "another run":
+        _rate_limited(strix_run, run_name="other_ff00")
+    elif case == "no record":
+        strix_run.agent(ROOT_ID, None, status="stopped")
+        strix_run.write()
+    else:
+        _rate_limited(strix_run)
+        strix_run.agent(ROOT_ID, None, status=case.split()[1])
+        strix_run.write()
+    run_files = StrixRun.find(strix_run.folder.parents[3])
+    assert run_files is not None
+    assert not run_files.end_flags()["rate_limited"]
 
 
 def test_a_root_id_prefix_is_not_the_root(adapter: StrixAdapter, tmp_path: Path) -> None:
@@ -1760,6 +2035,60 @@ def test_unknown_token_counts_do_not_block_the_pairing(
     for attempt in built.record["llm_requests"]:
         attempt["input_tokens"] = attempt["output_tokens"] = None
     built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) == EXPECTED_IDS
+
+
+def _attempt_of(built: HandBuiltStrixRun, agent_id: str, start: float) -> dict[str, Any]:
+    stamp = (T0 + timedelta(seconds=start)).isoformat()
+    return next(
+        a
+        for a in built.record["llm_requests"]
+        if a["agent_id"] == agent_id and a["started_at"] == stamp
+    )
+
+
+@pytest.mark.parametrize("tokens_known", [False, True])
+def test_two_close_attempts_that_reached_the_tap_swapped_give_no_ids(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls], tokens_known: bool
+) -> None:
+    # Strix stamps B's attempt just before A's, but A's request reached the tap first
+    # (tap seq 2 is A's, seq 3 is B's). Start order then pairs seq 2 with B. With no
+    # token counts (failed attempts) nothing else tells the two apart, but A's thread
+    # key would then belong to B here and to A at seq 6.
+    built, _ = scan
+    _attempt_of(built, CHILD_B, 2.050)["started_at"] = (T0 + timedelta(seconds=1.990)).isoformat()
+    if not tokens_known:
+        for attempt in built.record["llm_requests"]:
+            attempt["input_tokens"] = attempt["output_tokens"] = None
+    else:  # counts that agree with the swap cannot outvote the thread keys
+        a, b = _attempt_of(built, CHILD_A, 2.000), _attempt_of(built, CHILD_B, 1.990)
+        a["input_tokens"], b["input_tokens"] = b["input_tokens"], a["input_tokens"]
+        a["output_tokens"], b["output_tokens"] = b["output_tokens"], a["output_tokens"]
+    built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) is None
+
+
+def test_a_thread_shared_by_two_agents_gives_no_ids(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # two children with the same system prompt and task: their calls cannot be told
+    # apart by anything the tap saw, so no ids rather than a coin toss
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    tap.call(PREFLIGHT, _anthropic_response("OK", 20, 2))
+    for _ in range(2):
+        tap.call(_anthropic_request("You are a child.", "look"), _anthropic_response("ok", 5, 1))
+    strix_run.attempt(T0 + timedelta(seconds=1), CHILD_A, None, None)
+    strix_run.attempt(T0 + timedelta(seconds=2), CHILD_B, None, None)
+    strix_run.write()
+    assert adapter.agent_ids(make_run(), evidence) is None
+
+
+def test_one_agent_may_have_many_threads(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls]
+) -> None:
+    # child A's own task and its dedupe judge call are two threads of one agent
+    built, _ = scan
     assert adapter.agent_ids(make_run(), built.folder.parents[3]) == EXPECTED_IDS
 
 

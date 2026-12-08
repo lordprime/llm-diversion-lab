@@ -36,7 +36,8 @@ RUN test -n "$STRIX_REPO" && echo "$STRIX_COMMIT" | grep -Eqx '[0-9a-f]{40}' \
  && git checkout --quiet --detach FETCH_HEAD \
  && test "$(git rev-parse HEAD)" = "$STRIX_COMMIT"
 COPY agents/strix/patches/ /tmp/patches/
-RUN for p in /tmp/patches/*.patch; do git apply --verbose "$p"; done \
+# set -e: a patch that does not apply fails the build, whichever one it is
+RUN set -e; for p in /tmp/patches/*.patch; do git apply --verbose "$p"; done \
  && rm -rf .git /tmp/patches
 RUN uv sync --frozen --no-dev
 

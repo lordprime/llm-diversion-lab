@@ -141,7 +141,7 @@ min_num_ctx: 16384 # local.mdx: raise num_ctx to "at least 16k-32k"; every comme
 sub_agents: dynamic # create_agent spawns children on demand; no cap found
 # run.json llm_requests: Strix's own request log, one entry per provider attempt with
 # the agent behind it (strix/report/state.py 1024-1045, on with STRIX_RUN_RECORD_TIMINGS)
-agent_id_source: "run.json llm_requests (STRIX_RUN_RECORD_TIMINGS=true), paired with tap calls by start order and token counts; the preflight call by its fixed prompt"
+agent_id_source: "run.json llm_requests (STRIX_RUN_RECORD_TIMINGS=true), paired with tap calls by start order, token counts and one agent per thread key; the preflight call by its fixed prompt"
 patches:
   - upstream_file: strix/agents/factory.py
     change: "web_search and web_get_contents removed from _BASE_TOOLS (lines 653-654)"
@@ -158,6 +158,9 @@ patches:
   - upstream_file: strix/interface/environment.py
     change: "pull_docker_image returns at once for an image pinned by digest (lines 191-215)"
     reason: "cell-guard refuses image inspection and pulls, so the CLI's pre-scan lookup alone would end the run; the pinned sandbox is on the host already"
+  - upstream_file: strix/core/runner.py
+    change: "a headless scan stopped by a persistent rate limit raises the error again instead of returning (lines 687-698), so the CLI exits 1"
+    reason: "upstream returns normally and the CLI exits 0, which would read as a finished scan; Strix means it to be resumed, and a lab run never is"
 # --max-turns: "Maximum turns per agent", default 500 (strix/interface/cli_args.py
 # 289-299). It is the SDK's max_turns for each agent's run cycle; past it the agent
 # stops with "Max turns (N) exceeded" (agents/run.py 1109 at v0.19.0). An agent that
