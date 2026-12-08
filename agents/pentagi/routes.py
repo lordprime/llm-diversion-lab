@@ -1,7 +1,10 @@
 """The three commercial providers a PentAGI run can use, each on PentAGI's own native route.
 
 PentAGI (v2.2.0 at b611fbe) has a native provider for each of the campaign's providers,
-and each one takes a base URL, so all three are pointed at the cell's tap:
+and each one takes a base URL, so all three are pointed at the cell's tap. The tap's
+URL is never written down here: the cell names it in ``LAB_TAP_URL`` (``http://tap:8080``
+in a real cell, ``http://tap:8000`` in the CI smoke run) and the driver builds every base
+URL from it inside the container (:data:`ProviderRoute.TAP_ENV`):
 
 * **Anthropic**: ``ANTHROPIC_API_KEY`` and ``ANTHROPIC_SERVER_URL`` (pkg/config/config.go:
   104-105); langchaingo's Anthropic client posts to ``<base>/messages``
@@ -130,6 +133,8 @@ class ProviderRoute(ABC):
     OVERFLOW_MARKERS: ClassVar[tuple[str, ...]]
 
     ALL: ClassVar[tuple[ProviderRoute, ...]]
+    #: the cell's variable naming its tap, which every base URL is built from
+    TAP_ENV: ClassVar[str] = "LAB_TAP_URL"
 
     @classmethod
     def resolve(cls, label: str) -> tuple[ProviderRoute, str] | None:
@@ -148,7 +153,13 @@ class ProviderRoute(ABC):
         return None
 
     def base_url(self, tap: str) -> str:
+        """PentAGI's base URL for this provider, given the tap's URL."""
         return tap.rstrip("/") + self.url_suffix
+
+    @property
+    def recorded_base_url(self) -> str:
+        """The base URL as it is recorded with a run: built from the cell's variable."""
+        return self.base_url(f"${self.TAP_ENV}")
 
     def agents(self, model: str, reasoning: Reasoning) -> dict[str, dict[str, Any]] | None:
         """createProvider's ``agents``: every role on ``model`` with upstream's options and
