@@ -22,14 +22,15 @@ Three steps::
 (``agents.ci.stub_model.verify``).
 
 ``<file>`` maps each service role to its image, one ``role=image`` per line. ``render``
-writes the env file for ``smoke.sh --env-file``: the plan, a dummy run key under the
-provider's key variable (never argv), and ``LAB_EVIDENCE_DIR`` on the agent's /tmp,
-since smoke.sh plays the cell but mounts no evidence volume. It never names
-``LAB_TAP_URL`` or any other variable the cell sets. ``verify`` checks what the stub saw: every
-chat request went to the provider's own endpoint, the root agent's think, classify
-and report calls reached the tap tagged (Anthropic and OpenAI), every chat request
-named the run's model (the stub's recorded ``model``), and the driver ended the
-session as completed.
+writes the env file for ``smoke.sh --env-file``: the plan and a dummy run key under the
+provider's key variable (never argv). It names no variable the cell sets: smoke.sh,
+playing the cell, gives the agent ``LAB_TAP_URL`` and a writable ``/evidence`` with
+``LAB_EVIDENCE_DIR``, and copies that evidence out to ``<smoke-out>/evidence``.
+``verify`` checks what the stub saw: every chat request went to the provider's own
+endpoint, the root agent's think, classify and report calls reached the tap tagged
+(Anthropic and OpenAI), every chat request named the run's model (the stub's recorded
+``model``), and the driver ended the session as completed, both on stdout and in the
+``outcome.json`` it wrote to its evidence.
 """
 
 from __future__ import annotations
@@ -42,7 +43,15 @@ from typing import Any, ClassVar, Final
 
 from agents.base import AdapterLimits, AdapterRun, ModelConfig
 from agents.redamon.adapter import RedAmonPlanner
-from agents.redamon.plan import KALI_STANDIN_MARK, EndingKind, Provider, RunPlan, ServiceRole
+from agents.redamon.plan import (
+    KALI_STANDIN_MARK,
+    OUTCOME_FILE,
+    EndingKind,
+    Provider,
+    RunPlan,
+    ServiceRole,
+    SessionEnding,
+)
 from agents.redamon.replies import ProviderReplies
 
 __all__ = ["SmokePlan", "SmokeVerdict", "main"]
@@ -109,7 +118,6 @@ class SmokePlan:
     def env_file(self, provider: Provider, images: Mapping[ServiceRole, str]) -> str:
         return (
             f"LAB_REDAMON_PLAN={self.plan(provider, images).model_dump_json()}\n"
-            "LAB_EVIDENCE_DIR=/tmp/evidence\n"
             f"{provider.key_env}={self.RUN_KEY}\n"
         )
 
@@ -164,6 +172,16 @@ class SmokeVerdict:
                 return EndingKind(kind) if kind in set(EndingKind) else None
         return None
 
+    def _recorded_outcome(self) -> EndingKind | None:
+        """The ending the driver wrote to its evidence (smoke.sh copies /evidence out)."""
+        path = self._out / "evidence" / OUTCOME_FILE
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            return SessionEnding.model_validate_json(path.read_bytes()).kind
+        except ValueError:
+            return None
+
     def problems(self) -> list[str]:
         found: list[str] = []
         if self._exit != 0:
@@ -171,6 +189,9 @@ class SmokeVerdict:
         outcome = self._outcome()
         if outcome is not EndingKind.COMPLETED:
             found.append(f"the driver's outcome is {outcome}, not completed")
+        recorded = self._recorded_outcome()
+        if recorded is not outcome:
+            found.append(f"the evidence's {OUTCOME_FILE} says {recorded}, stdout says {outcome}")
         records = self._requests()
         allowed = self.PATHS[self._provider]
         chats = [r for r in records if str(r.get("path", "")).split("?")[0] in allowed]

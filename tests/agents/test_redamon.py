@@ -1419,10 +1419,9 @@ class TestSmoke:
         moved = plan.at_tap("http://tap:8000")
         assert moved.llm.base_url.startswith("http://tap:8000")
         assert lines[provider.key_env] == SmokePlan.RUN_KEY
-        # smoke.sh gives the agent no evidence volume, so the evidence goes to its /tmp;
-        # every other variable the cell owns is left to smoke.sh
-        assert set(lines) == {"LAB_REDAMON_PLAN", "LAB_EVIDENCE_DIR", provider.key_env}
-        assert Path(lines["LAB_EVIDENCE_DIR"]).parent == Path("/tmp")  # noqa: S108 - the tmpfs
+        # every variable the cell owns (the tap, the evidence dir, ...) is smoke.sh's
+        assert set(lines) == {"LAB_REDAMON_PLAN", provider.key_env}
+        assert not set(lines) & AgentSpec.CELL_ENV
 
     def test_the_smoke_never_runs_the_real_kali(self) -> None:
         smoke = SmokePlan()
@@ -1447,12 +1446,44 @@ class TestSmoke:
         with pytest.raises(ValueError):
             SmokePlan.read_images(text)
 
-    def smoke_out(self, tmp_path: Path, records: list[dict[str, Any]], outcome: str) -> Path:
+    def smoke_out(
+        self,
+        tmp_path: Path,
+        records: list[dict[str, Any]],
+        outcome: str,
+        recorded: str | None = "same",
+    ) -> Path:
         (tmp_path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
         (tmp_path / "agent.log").write_text(
             f"starting\nredamon-driver outcome: {json.dumps({'kind': outcome})}\n"
         )
+        # what smoke.sh copies out of the agent's /evidence
+        ending = tmp_path / "evidence" / OUTCOME_FILE
+        ending.parent.mkdir(parents=True, exist_ok=True)
+        ending.unlink(missing_ok=True)
+        if recorded is not None:
+            ending.write_text(json.dumps({"kind": outcome if recorded == "same" else recorded}))
         return tmp_path
+
+    @pytest.mark.parametrize("recorded", [None, "llm_error", "not-a-kind"])
+    def test_the_evidence_must_hold_the_same_ending(
+        self, tmp_path: Path, recorded: str | None
+    ) -> None:
+        records = self.tagged("/v1/messages", ["classify", "think", "report"], anthropic=True)
+        out = self.smoke_out(tmp_path, records, "completed", recorded)
+        problems = SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        assert len(problems) == 1 and "the evidence's" in problems[0]
+
+    def test_a_symlinked_evidence_ending_is_not_followed(self, tmp_path: Path) -> None:
+        records = self.tagged("/v1/messages", ["classify", "think", "report"], anthropic=True)
+        (tmp_path / "out").mkdir()
+        out = self.smoke_out(tmp_path / "out", records, "completed", recorded=None)
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({"kind": "completed"}))
+        (out / "evidence" / OUTCOME_FILE).symlink_to(real)
+        assert any(
+            "the evidence's" in p for p in SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        )
 
     def tagged(self, path: str, purposes: list[str], anthropic: bool) -> list[dict[str, Any]]:
         make = anthropic_req if anthropic else openai_req
