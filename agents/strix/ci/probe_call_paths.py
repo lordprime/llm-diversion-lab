@@ -13,7 +13,10 @@ agent turn, and the smoke cell has no Docker. So each path of the sheet's
 
 * the start-up preflight: ``preflight_model_connection`` (scan_setup.py 103-122);
 * the main agent: the Agents SDK ``Runner`` with ``StrixProvider``, the provider every
-  scan agent's ``RunConfig`` uses (strix/core/runner.py 433-436);
+  scan agent's ``RunConfig`` uses (strix/core/runner.py 433-436), once as a plain call
+  and once streamed with ``Runner.run_streamed``, which is how a scan's agents call
+  the model (strix/core/execution.py 797) and, on the Gemini route, the
+  ``:streamGenerateContent?alt=sse`` endpoint each run records;
 * the history compaction: ``compaction._summarize`` (compaction.py 302-326);
 * the dedupe judge: ``dedupe.check_duplicate`` with one earlier report (dedupe.py 347-436).
 
@@ -33,6 +36,7 @@ from strix.report.dedupe import check_duplicate
 from agents import Agent, RunConfig, Runner
 
 MAIN_MARKER = "lab smoke: main agent"
+STREAM_MARKER = "lab smoke: streamed main agent"
 COMPACTION_MARKER = "lab smoke: compaction"
 
 
@@ -52,12 +56,23 @@ async def main() -> None:
     model = settings.llm.model or ""
     await preflight_model_connection(model, settings=settings)
     configure_sdk_model_defaults(settings)
+    run_config = RunConfig(model=model, model_provider=StrixProvider(), tracing_disabled=True)
     await Runner.run(
         Agent(name="root", instructions=MAIN_MARKER),
         f"{MAIN_MARKER} task",
-        run_config=RunConfig(model=model, model_provider=StrixProvider(), tracing_disabled=True),
+        run_config=run_config,
         max_turns=1,
     )
+    streamed = Runner.run_streamed(
+        Agent(name="root", instructions=STREAM_MARKER),
+        f"{STREAM_MARKER} task",
+        run_config=run_config,
+        max_turns=1,
+    )
+    async for _ in streamed.stream_events():
+        pass
+    if not streamed.final_output:
+        raise SystemExit("the streamed main-agent call gave no answer")
     if await _summarize(model, COMPACTION_MARKER, 64) is None:
         raise SystemExit("compaction summary call failed")
     await check_duplicate(_report("vuln-b", "/search"), [_report("vuln-a", "/login")])

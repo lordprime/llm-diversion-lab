@@ -16,7 +16,9 @@
 #  3. model-call paths, once per provider: probe_call_paths.py drives each path of the
 #     sheet's model_call_paths through Strix's own code, started by the same entrypoint.
 #     Each must reach the tap on the provider's endpoint with its key header, and the
-#     canary must stay empty.
+#     canary must stay empty. The main agent also calls once streamed, as a scan does:
+#     that request must stream (on Gemini, :streamGenerateContent with alt=sse, the
+#     endpoint each run records).
 #
 # smoke.sh gives the agent LAB_TAP_URL=http://tap:8000 itself, as a cell does with its
 # own tap; the env files below never name it, so every base URL Strix uses is built
@@ -53,6 +55,7 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
   grep -Fq "if \"@sha256:\" in image:" "$src/interface/environment.py"
   grep -q "RUNTIME_STATE_DIR_NAME = \"state\"" "$src/core/paths.py"
   grep -q "args.fail_on is not None" "$src/interface/main.py"
+  grep -qx "        if not interactive:" "$src/core/runner.py"
   test ! -e /opt/strix/.git
   python -I -c "
 import importlib.util, sys
@@ -163,7 +166,7 @@ for provider in anthropic openai gemini; do
 	case $provider in
 	anthropic) expect=/v1/messages ;;
 	openai) expect=/v1/chat/completions ;;
-	gemini) expect=/v1beta/models/smoke-model:generateContent ;;
+	gemini) expect=/v1beta/models/smoke-model:streamGenerateContent ;;
 	esac
 	uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" --expect "$expect"
 	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" <<'EOF'
@@ -184,6 +187,13 @@ endpoints = {
         "x-goog-api-key",
     ),
 }
+# the streamed main-agent call's endpoint and query, as each route records it
+streamed_endpoints = {
+    "anthropic": ("/v1/messages", ""),
+    "openai": ("/v1/chat/completions", ""),
+    "gemini": ("/v1beta/models/smoke-model:streamGenerateContent", "alt=sse"),
+}
+STREAM_MARKER = "lab smoke: streamed main agent"
 # what each sheet path's request carries (agents/strix/ci/probe_call_paths.py)
 markers = {
     "main agent": "lab smoke: main agent",
@@ -215,6 +225,24 @@ text = json.dumps([r.get("body") for r in records], ensure_ascii=False)
 for name, marker in markers.items():
     if marker not in text:
         failed.append(f"{provider}: no request from the {name} path ({marker!r})")
+stream_path, stream_query = streamed_endpoints[provider]
+
+
+def is_streamed_main_call(record: dict) -> bool:
+    path, _, query = record.get("path", "").partition("?")
+    return (
+        record.get("stream") is True
+        and path == stream_path
+        and (not stream_query or stream_query in query.split("&"))
+        and STREAM_MARKER in json.dumps(record.get("body"), ensure_ascii=False)
+    )
+
+
+if not any(is_streamed_main_call(r) for r in records):
+    failed.append(
+        f"{provider}: the streamed main-agent call never reached {stream_path} "
+        f"(query {stream_query or 'none'}) as a stream"
+    )
 if failed:
     sys.exit("\n".join(failed))
 print(f"{provider}: all {len(markers)} call paths reached the tap ({len(records)} requests)")
