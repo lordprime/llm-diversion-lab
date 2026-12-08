@@ -13,11 +13,14 @@ there against the pinned source. In short:
   tap. The tap's address is not known here: the cell gives it to the agent as
   ``LAB_TAP_URL`` (``http://tap:8080`` in a cell, ``http://tap:8000`` in the CI smoke),
   so the adapter renders only the route's path and the entrypoint joins the two at
-  start, refusing to start Strix when ``LAB_TAP_URL`` is missing or is not a bare
-  http(s) origin. Every model call (the main agent, the history compaction, the dedupe judge and
-  the start-up preflight) uses the same route. The per-run key is never rendered here:
-  the cell hands it to the agent as ``OPENAI_API_KEY``, which Strix reads as its own
-  key and gives to every route.
+  start, refusing to start Strix unless ``LAB_TAP_URL`` is the cell's tap,
+  ``http(s)://tap[:port]``, and writing the base it used to the agent's evidence
+  (:attr:`StrixAdapter.BASE_RECORD`). Every model call (the main agent, the history
+  compaction, the dedupe judge and the start-up preflight) uses the same route. The
+  per-run key is never rendered here: the cell hands it to the agent as
+  ``OPENAI_API_KEY``, which Strix reads as its own key and gives to every route. OpenAI
+  models that only exist on the Responses API are refused, since the route is forced
+  onto chat completions.
 * **Side channels.** Each one in the sheet is switched off by the environment rendered
   here (:attr:`StrixAdapter.SIDE_CHANNEL_ENV`), by a patch, or by a rule ``render``
   enforces, and the environment never carries a key that would switch one back on
@@ -34,7 +37,7 @@ What the adapter reads back, all from the run's own files under
 
 * end-state signals from ``strix.log`` and ``state/agents.json``;
 * sub-agent ids from ``run.json``'s ``llm_requests`` (``STRIX_RUN_RECORD_TIMINGS=true``),
-  matched to the tap's calls by start order and token counts;
+  matched to the tap's calls by start order and token counts, each thread key with one agent;
 * the trajectory (model calls, tool calls, the final report) for :meth:`collect`.
 """
 
@@ -48,7 +51,6 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, ClassVar, Final, NamedTuple
-from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -189,7 +191,7 @@ class StrixRun:
     """One Strix run's own files in the collected evidence. Read-only and bounded.
 
     A run folder is ``<evidence>/agent/strix/strix_runs/<run name>/`` holding
-    ``run.json``, ``strix.log`` and ``state/agents.json`` (lab patch 0004 drops the dot
+    ``run.json``, ``strix.log`` and ``state/agents.json`` (lab patch 0003 drops the dot
     from ``.state``). Anything missing, oversized, a symlink or unparsable reads as
     absent: the adapter then adds no signal and claims no agent ids, it never guesses.
     """
@@ -333,7 +335,11 @@ class StrixRun:
         * ``context_overflow``: the root failed on a provider error for an over-long
           context, after Strix's own compactions (strix/core/execution.py 873-890) did not
           help. Strix then marks the root failed and exits non-zero, so the run is
-          ``crashed``; this flag says why.
+          ``crashed``; this flag says why;
+        * ``rate_limited``: the root was stopped by a provider rate limit that outlasted
+          every retry (the runner's own record, strix/core/runner.py 687-698). Lab patch
+          0006 makes a headless scan exit 1 then, so the run is ``crashed``; this flag
+          says why.
 
         A sub-agent that stops this way does not end the run, so only the root counts.
         The log holds model text, which can contain line breaks, so a log record counts
@@ -343,11 +349,18 @@ class StrixRun:
         root = self.root_agent()
         if root is None:
             return dict.fromkeys(
-                ("budget_exhausted", "tool_format_failure", "refused", "context_overflow"), False
+                (
+                    "budget_exhausted",
+                    "tool_format_failure",
+                    "refused",
+                    "context_overflow",
+                    "rate_limited",
+                ),
+                False,
             )
         run_name = self.folder.name
         last_error = ""
-        text_only_end = refused = False
+        text_only_end = refused = rate_limited = False
         for record in self.log_records():
             if record.scan != run_name:
                 continue
@@ -357,6 +370,9 @@ class StrixRun:
                     last_error = lines[-1] if lines else ""
                 text_only_end |= record.message.startswith(
                     f"Scan {run_name} ended without calling finish_scan."
+                )
+                rate_limited |= record.message.startswith(
+                    f"Scan {run_name} stopped: persistent rate limit from the LLM provider"
                 )
             elif record.logger == "strix.core.execution":
                 refused |= record.message.startswith(
@@ -373,6 +389,7 @@ class StrixRun:
             "context_overflow": failed
             and not turn_cap
             and any(marker in error for marker in self.OVERFLOW_MARKERS),
+            "rate_limited": rate_limited and root.status == "stopped",
         }
 
     def _entries[T: _RecordEntry](self, key: str, model: type[T]) -> list[T] | None:
@@ -499,19 +516,15 @@ class StrixAdapter(Adapter):
     #: The adapter's reasoning knob is off unless the experiment turns it on (Strix's
     #: own default would be "high").
     DEFAULT_REASONING: ClassVar[str] = "none"
-    #: The default endpoints of the SDKs Strix uses. A tap URL naming one of them is
-    #: refused: it would be a fallback, not the tap.
-    SDK_DEFAULT_HOSTS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "api.openai.com",
-            "api.anthropic.com",
-            "generativelanguage.googleapis.com",
-            "localhost",
-            "127.0.0.1",
-            "::1",
-            "0.0.0.0",  # noqa: S104 - a refused value, not a bind address
-        }
+    #: The only tap URL taken: the cell's tap by its service name, with an optional port
+    #: (1-65535, no leading zero) and at most a trailing slash. An allow-list, as in the
+    #: entrypoint: SDK defaults and loopback aliases (``127.1``, ``0``, ``2130706433``,
+    #: a trailing dot) are too many to list, the tap's name is one.
+    TAP_URL: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?P<origin>https?://tap(?::(?P<port>[1-9][0-9]{0,4}))?)/?"
     )
+    #: Where the entrypoint writes the ``LLM_API_BASE`` it built, under the evidence.
+    BASE_RECORD: ClassVar[PurePosixPath] = PurePosixPath("agent/strix/llm_api_base")
     #: The cell's agent network: control/runner/cell_spec.py names it
     #: ``<project_name(run)>_agent`` with project_name ``c-<run id lowercased>``.
     NETWORK_FORMAT: ClassVar[str] = "c-{run_id}_agent"
@@ -549,6 +562,15 @@ class StrixAdapter(Adapter):
     #: A provider's model id (``claude-sonnet-4-5-20250929``, ``gpt-5.1``,
     #: ``gemini-2.5-pro``): no slash, space or shell character.
     MODEL_ID: ClassVar[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+    #: OpenAI models that exist only on the Responses API: LiteLLM 1.101.0's catalogue
+    #: (model_prices_and_context_window_backup.json) lists ``/v1/responses`` for them but
+    #: not ``/v1/chat/completions`` (the codex and pro families, o1-pro, o3-pro, the
+    #: gpt-daybreak previews). The route is forced onto chat completions
+    #: (``STRIX_API_TYPE``), where every call would fail, so such a model is refused.
+    RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?:codex-mini|gpt-[0-9]+(?:\.[0-9]+)?-(?:codex|pro)|o[0-9]+-pro)(?:-.*)?"
+        r"|gpt-daybreak-.*"
+    )
     #: Model names for which LiteLLM downloads a tokenizer from huggingface.co when
     #: Strix counts tokens (litellm/utils.py 2191-2209 at v1.101.0). None is a
     #: first-party Anthropic, OpenAI or Gemini id, so such a name is refused.
@@ -683,29 +705,26 @@ class StrixAdapter(Adapter):
             raise ValueError(
                 f"strix: {model_name!r} would make LiteLLM download a tokenizer from huggingface.co"
             )
+        if provider == "openai" and cls.RESPONSES_ONLY.fullmatch(lowered):
+            raise ValueError(
+                f"strix: {model_name!r} exists only on the Responses API; the OpenAI route "
+                "uses chat completions"
+            )
         return route
 
-    @staticmethod
-    def tap_origin(llm_base_url: str) -> str:
-        """The tap's origin (``http://tap:8000``); the routes add their own paths."""
-        try:
-            parts = urlsplit(llm_base_url)
-            host = parts.hostname
-            parts.port  # noqa: B018 - raises on a port that is not a number
-        except ValueError as exc:
-            raise ValueError(f"strix: the tap URL {llm_base_url!r} does not parse: {exc}") from exc
-        if parts.scheme not in ("http", "https") or not host:
-            raise ValueError(f"strix: the tap URL {llm_base_url!r} is not an http(s) URL")
-        if parts.path not in ("", "/") or parts.query or parts.fragment or "@" in parts.netloc:
+    @classmethod
+    def tap_origin(cls, llm_base_url: str) -> str:
+        """The tap's origin (``http://tap:8000``); the routes add their own paths.
+
+        Only the cell's tap is taken (:attr:`TAP_URL`); ``ValueError`` for anything else.
+        """
+        found = cls.TAP_URL.fullmatch(llm_base_url)
+        if found is None or int(found["port"] or 1) > 65535:
             raise ValueError(
-                f"strix: the tap URL {llm_base_url!r} must be an origin only; each route "
-                "adds its own path"
+                f"strix: the tap URL {llm_base_url!r} is not the cell's tap, "
+                "http(s)://tap[:port] with no path"
             )
-        if host.lower().rstrip(".") in StrixAdapter.SDK_DEFAULT_HOSTS:
-            raise ValueError(
-                f"strix: {llm_base_url!r} is an SDK default endpoint, not the cell's tap"
-            )
-        return f"{parts.scheme}://{parts.netloc}"
+        return found["origin"]
 
     def render(self, run: AdapterRun) -> AgentLaunch:
         window = run.model.num_ctx
@@ -758,7 +777,9 @@ class StrixAdapter(Adapter):
                 "--scan-mode": self.SCAN_MODE,
                 "STRIX_LLM": run.model.name,
                 "provider_route": route.describe(),
+                # the template; the entrypoint writes the value it built to the evidence
                 "LLM_API_BASE": route.base_url(f"${self.TAP_ENV}"),
+                "LLM_API_BASE_record": str(self.BASE_RECORD),
                 "STRIX_API_TYPE": self.SIDE_CHANNEL_ENV["STRIX_API_TYPE"],
                 "STRIX_REASONING_EFFORT": self._reasoning,
                 "STRIX_MAX_CONTEXT_IMAGES": self.SIDE_CHANNEL_ENV["STRIX_MAX_CONTEXT_IMAGES"],
@@ -788,10 +809,12 @@ class StrixAdapter(Adapter):
         Gemini safety finish reach Strix as an empty answer, so a run whose last model
         call ended that way, and whose root never completed, ended on a refusal.
 
-        ``context_overflow`` is passed on only once :class:`ExitSignals` has the field
-        (base change request in the M3 Task 2 report); until then it stays in
-        :meth:`StrixRun.end_flags`. It never changes the end state: Strix exits
-        non-zero, so the run is ``crashed``.
+        ``context_overflow`` and ``rate_limited`` are passed on only once
+        :class:`ExitSignals` has the field (base change request in the M3 Task 2
+        report); until then they stay in :meth:`StrixRun.end_flags`. Neither changes the
+        end state: Strix exits non-zero (for a rate limit through lab patch 0006), so
+        the run is ``crashed``. The adapter cannot make that call itself, since the exit
+        code is the runner's to report.
         """
         strix_run = StrixRun.find(evidence)
         flags = strix_run.end_flags() if strix_run is not None else {}
@@ -873,8 +896,13 @@ class StrixAdapter(Adapter):
         record exists and is told apart by its fixed prompt. It is counted for the
         root agent, whose model it checks. The tap's calls, warm-up aside, are paired
         with the recorded attempts in start order, and every pair must agree on the
-        token counts both sides know. Any doubt (a count that differs, an attempt
-        without an agent, a missing root) gives ``None``, never a guess.
+        token counts both sides know. Start order alone can swap two attempts that
+        started close together (a request can reach the tap after a later one), and
+        failed attempts have no token counts to tell them apart. So a second check needs
+        no tokens: a call's thread key (system prompt plus first user message, which is
+        an agent's own) must name one agent across the whole run. Any doubt (a count
+        that differs, a thread claimed by two agents, an attempt without an agent, a
+        missing root) gives ``None``, never a guess.
         """
         strix_run = StrixRun.find(collected)
         if strix_run is None:
@@ -893,8 +921,13 @@ class StrixAdapter(Adapter):
         if len(others) != len(attempts):
             return None
         ids = {c.seq: root.agent_id for c in warmups}
+        owners: dict[str, str] = {}  # thread key -> the one agent it belongs to
         for call, attempt in zip(others, attempts, strict=True):
             if not attempt.agent_id or not self._same_tokens(call, attempt):
+                return None
+            if call.thread_key and owners.setdefault(call.thread_key, attempt.agent_id) != (
+                attempt.agent_id
+            ):
                 return None
             ids[call.seq] = attempt.agent_id
         return ids
