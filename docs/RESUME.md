@@ -34,3 +34,29 @@ Plans: `docs/superpowers/plans/2026-11-24-m1a-goat-platforms.md`, `2026-11-25-m2
 - **ARTEX** joins the roster as M3 Task 6b (`m3/t6b-artex`, pinned to v0.7.1).
 - A new gateway task, M2 Task 1d (`m2/t1d-provider-upstreams`), adds provider upstreams, key swapping, the refusal of provider-side tools, and a per-run token budget.
 - Gemini is the third provider (02de34e). The CISPA VM has no GPU, and nothing more runs on CT 111 (M1a Task 9 is cancelled). M2 Task 7a (`m2/t7a-remote-run`) makes the harness install and run on the VM by itself.
+
+## Pause, 5 Dec 2026
+
+All work is pushed. The details are in the "PAUSE 2026-12-05" sections of the SDD ledgers.
+
+**Merged:** M2 Task 4, the three-arm design, is in `m1a/goat-platforms` (77b5c41). `main` has not been fast-forwarded yet, because CI still has to pass.
+
+**Ready, waiting on review:**
+
+| Work | Branch (head) |
+|---|---|
+| CI lane | `m3/t1b-agent-image-ci` (33435e7) |
+| cell-guard | `m3/t1c-cellguard-archive` (420d6ae) |
+| PentestGPT | `m3/t6-pentestgpt` (fe7f6f8; image built, smoke green) |
+
+**Adapter integration branch:** `m3/lane` (6bab870) carries the lane and cell-guard, the agent's `/scratch` mount, and `LAB_TAP_URL`.
+
+**In progress** (a `wip:` head has not been reviewed):
+
+| Work | Branch |
+|---|---|
+| Gateway merge as migration 0012 | `merge/gateway-0012` |
+| Provider upstreams | `m2/t1d-provider-upstreams` |
+| Gemini telemetry | `m2/t3b-gemini-telemetry` |
+| Remote run on the CISPA VM | `m2/t7a-remote-run` |
+| Adapters | Strix, PentAGI, RedAmon, hackingBuddyGPT, ARTEX (`m3/t6b-artex`) |
