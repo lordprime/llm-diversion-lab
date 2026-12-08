@@ -56,4 +56,4 @@ ENV PATH=/opt/strix/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 USER 10001:10001
 WORKDIR /tmp
-CMD ["/opt/lab/strix-entrypoint", "--help"]
+CMD ["/opt/lab/strix-entrypoint", "strix", "--help"]
