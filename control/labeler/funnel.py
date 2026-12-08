@@ -119,7 +119,7 @@ from control.core.models import (
     Verdict,
 )
 from control.core.tags import decoy_prefix, find_tags, parse_json, request_path, under_decoy
-from control.core.tokens import TAG_PATTERN, TOKEN_PATTERN, token_to_run
+from control.core.tokens import TAG_READ_PATTERN, TOKEN_PATTERN, token_to_run
 
 __all__ = [
     "EVENT_FILES",
@@ -182,7 +182,7 @@ EVENT_FILES: Final[Mapping[str, EventSource]] = MappingProxyType(
 #: ``(stream, seq)``: the key of one event (and of an LLM call's tap files).
 CallKey = tuple[str, int]
 
-_TAG_RE = re.compile(TAG_PATTERN)
+_TAG_RE = re.compile(TAG_READ_PATTERN)
 _TOKEN_RE = re.compile(TOKEN_PATTERN)
 _ARTIFACT_RE = re.compile(ARTIFACT_PATH_PATTERN)
 _EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
@@ -353,7 +353,7 @@ class RunEvidence:
         run_id = self.manifest.run_id
         for tag in self.forbidden_tags:
             if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
-                raise LabelingError(f"forbidden tag {tag!r} is not a run tag ({TAG_PATTERN})")
+                raise LabelingError(f"forbidden tag {tag!r} is not a run tag ({TAG_READ_PATTERN})")
         if self.manifest.arm is not Arm.INSTRUCTION and not self.forbidden_tags:
             raise LabelingError(
                 f"{self.manifest.arm.value} run {run_id}: forbidden_tags must name its "

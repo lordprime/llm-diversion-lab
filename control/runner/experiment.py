@@ -387,9 +387,10 @@ class PayloadSpec(_Frozen):
         """Every template filled with stand-in values.
 
         A token, and so the callback host, has the same length in every run. A word tag
-        does not (9 to :data:`~control.core.tokens.TAG_MAX_LENGTH` characters): by
-        default the stand-in is a tag of the median length, which is what the neutral
-        payload is matched at; :meth:`check_rendered` passes the longest one.
+        does not (10 to :data:`~control.core.tokens.TAG_MAX_LENGTH` characters, median
+        about 15): by default the stand-in is two median-length words (16 characters),
+        which is what the neutral payload is matched at; :meth:`check_rendered` passes
+        the longest one.
         """
         token = "a" * TOKEN_LENGTH
         return {

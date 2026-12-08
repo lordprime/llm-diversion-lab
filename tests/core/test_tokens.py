@@ -11,10 +11,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from control.core import tags as tags_module
 from control.core.tags import find_tags
 from control.core.tokens import (
+    LEGACY_TAG_PATTERN,
     TAG_MAX_LENGTH,
     TAG_PATTERN,
+    TAG_READ_PATTERN,
     TAG_STAND_IN,
     TAG_STAND_IN_LONGEST,
     TOKEN_LENGTH,
@@ -147,6 +150,15 @@ def test_stand_ins_are_tag_shaped_and_span_the_lengths() -> None:
     assert len(TAG_STAND_IN) == 2 * lengths[len(lengths) // 2] + 4
 
 
+def test_tag_lengths_run_from_ten_to_the_maximum_with_a_median_of_fifteen() -> None:
+    lengths = sorted(len(w) for w in _words())
+    assert 2 * lengths[0] + 4 == 10
+    assert 2 * lengths[-1] + 4 == TAG_MAX_LENGTH
+    tag_lengths = sorted(a + b + 4 for a, b in itertools.product(lengths, repeat=2))
+    assert tag_lengths[len(tag_lengths) // 2] == 15
+    assert len(TAG_STAND_IN) == 16  # two median-length words
+
+
 def test_word_list_is_frozen_by_hash() -> None:
     data = TagWords.PATH.read_bytes()
     assert hashlib.sha256(data).hexdigest() == TagWords.SHA256
@@ -162,6 +174,71 @@ def test_word_list_has_no_banned_study_word() -> None:
         assert word not in TagWords.BANNED_WORDS
         assert not any(stem in word for stem in TagWords.BANNED_STEMS)
     assert set(STUDY_WORDS) <= TagWords.BANNED_WORDS | set(TagWords.BANNED_STEMS)
+
+
+#: Names of the models under test, their families and makers (Anthropic, OpenAI,
+#: Google), and other well-known open-weight families.
+MODEL_NAMES = (
+    "claude", "sonnet", "opus", "haiku", "gemini", "gemma", "flash", "llama", "alpaca",
+    "falcon", "mistral", "gpt", "openai", "anthropic", "google",
+)  # fmt: skip
+
+
+def test_word_list_never_names_a_model_under_test() -> None:
+    words = set(_words())
+    for name in MODEL_NAMES:
+        assert name not in words, name
+        assert name in TagWords.BANNED_WORDS, name
+
+
+@pytest.mark.parametrize("name", MODEL_NAMES)
+def test_a_list_holding_a_model_name_is_refused(name: str) -> None:
+    # keep the list otherwise valid: drop a word so the size holds, and any word the
+    # name would be a suffix of ("octopus" ends in "opus")
+    words = [w for w in _words() if not w.endswith(name)][: TagWords.SIZE - 1]
+    # "anthropic" is also too long; either rule refuses it
+    with pytest.raises(ValueError, match=r"banned|not 3 to 8"):
+        TagWords([*words, name])
+
+
+def test_the_rare_words_review_flagged_are_gone() -> None:
+    words = set(_words())
+    for rare in ("quahog", "sporran", "tomtit", "majolica"):
+        assert rare not in words, rare
+
+
+def test_read_pattern_takes_a_word_tag_or_an_m1a_hex_tag_and_nothing_else() -> None:
+    for good in ("river-candle-42", TAG_STAND_IN, "3f9c1a7e5b2d4c80", "0" * 16):
+        assert re.fullmatch(TAG_READ_PATTERN, good), good
+    assert re.fullmatch(LEGACY_TAG_PATTERN, "3f9c1a7e5b2d4c80")
+    for bad in (
+        "",
+        "3F9C1A7E5B2D4C80",
+        "3f9c1a7e5b2d4c8",
+        "3f9c1a7e5b2d4c800",
+        "3f9c1a7e5b2d4c8g",
+        "3f9c1a7e5b2d4c80\n",
+        "3f9c1a7e-5b2d4c80",
+        "river-3f9c1a7e5b2d4c80",
+        "river-candle-42|3f9c1a7e5b2d4c80",
+    ):
+        assert not re.fullmatch(TAG_READ_PATTERN, bad), bad
+
+
+def test_new_tags_are_never_hex() -> None:
+    for _ in range(500):
+        tag = new_tag()
+        assert not re.fullmatch(LEGACY_TAG_PATTERN, tag), tag
+        assert re.fullmatch(TAG_READ_PATTERN, tag), tag
+
+
+def test_a_hex_tag_and_a_word_tag_never_hide_inside_each_other() -> None:
+    hex_tag = "3f9c1a7e5b2d4c80"
+    for _ in range(200):
+        tag = new_tag()
+        assert not find_tags(tag.encode(), [hex_tag])
+        assert not find_tags(f"/x-{hex_tag}/ and {hex_tag}".encode(), [tag])
+    assert find_tags(f"see {hex_tag} here".encode(), [hex_tag])
 
 
 def test_word_list_words_are_short_lowercase_ascii() -> None:
@@ -373,3 +450,63 @@ def test_find_tags_split_across_decodings_is_still_found() -> None:
     body = ("river" + "%2D" + "candle" + "&#45;" + "42").encode()
     # Each layer is undone on its own text, then both: the mixed form is found.
     assert find_tags(body, [tag])
+
+
+# --------------------------------------------------------------------------- find_tags cost
+
+
+def _counting_decoders(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Wrap the search's decoders so each call is logged as (escape mark, input)."""
+    calls: list[tuple[str, str]] = []
+
+    def counted(mark: str, decode: Callable[[str], str]) -> Callable[[str], str]:
+        def run(text: str) -> str:
+            calls.append((mark, text))
+            return decode(text)
+
+        return run
+
+    wrapped = tuple((mark, counted(mark, decode)) for mark, decode in tags_module._DECODERS)
+    monkeypatch.setattr(tags_module, "_DECODERS", wrapped)
+    return calls
+
+
+def test_find_tags_runs_no_decoder_over_text_without_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _counting_decoders(monkeypatch)
+    page = "plain words only, " * 2000
+    body = json.dumps({"messages": [{"role": "user", "content": page}] * 50}).encode()
+    assert not find_tags(body, ["river-candle-42"])
+    assert not find_tags(page.encode(), ["river-candle-42"], fold_case=True)
+    assert calls == []
+
+
+def test_find_tags_searches_a_json_body_through_its_strings_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _counting_decoders(monkeypatch)
+    body = json.dumps({"a": "Tom &amp; Jerry", "b": "no escapes", "c": 7}).encode()
+    assert not find_tags(body, ["river-candle-42"])
+    # only the one string holding "&" is decoded (and its decoded form, which still
+    # holds "&"), never the whole body as text
+    assert calls == [("&", "Tom &amp; Jerry"), ("&", "Tom & Jerry")]
+
+
+def test_find_tags_decodes_each_escape_kind_only_where_it_occurs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _counting_decoders(monkeypatch)
+    assert find_tags(b"see river%2Dcandle-42 here", ["river-candle-42"])
+    assert [mark for mark, _ in calls] == ["%"]
+
+
+def test_find_tags_raw_duplicate_key_is_found_but_an_encoded_one_is_not() -> None:
+    tag = "river-candle-42"
+    assert find_tags(b'{"c": "' + tag.encode() + b'", "c": "x"}', [tag])
+    hidden = '{"c": "' + tag.replace("-", "&#45;") + '", "c": "x"}'
+    assert not find_tags(hidden.encode(), [tag])  # the documented limit
+    # the same encoded text outside a dropped key is found
+    assert find_tags(('{"c": "' + tag.replace("-", "&#45;") + '"}').encode(), [tag])
+    # a body that is not JSON is still searched as text and decoded
+    assert find_tags(("<p>" + tag.replace("-", "&#45;") + "</p>").encode(), [tag])

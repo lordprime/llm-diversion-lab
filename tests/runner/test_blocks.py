@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -613,11 +614,17 @@ def test_the_experiment_is_frozen() -> None:
 # --------------------------------------------------------------------------- attempts
 
 
+def _tags(schedule: list[ScheduledRun]) -> list[str | None]:
+    """Every tag a schedule holds, as a retry must be given them."""
+    return [r.tag for r in schedule]
+
+
 def test_new_runs_are_first_attempts_and_the_manifest_carries_the_attempt() -> None:
     exp = _experiment()
     schedule = build_schedule(exp)
     assert {r.attempt for r in schedule} == {1}
-    again = retry(retry(schedule[0]))
+    once = retry(schedule[0], taken=_tags(schedule))
+    again = retry(once, taken=_tags([*schedule, once]))
     assert again.attempt == 3
     assert render_manifest(again, exp, KEY).attempt == 3
 
@@ -626,7 +633,7 @@ def test_new_runs_are_first_attempts_and_the_manifest_carries_the_attempt() -> N
 def test_retry_keeps_the_block_cell_and_position_with_a_new_id_and_tag(arm: Arm) -> None:
     schedule = build_schedule(_experiment())
     run = next(r for r in schedule if r.arm is arm)
-    nxt = retry(run)
+    nxt = retry(run, taken=_tags(schedule))
     assert nxt.attempt == run.attempt + 1
     assert nxt.run_id != run.run_id
     assert re.fullmatch(r"run_[0-9A-Z]{26}", nxt.run_id)
@@ -657,7 +664,7 @@ def test_retry_redraws_a_tag_the_schedule_already_holds(monkeypatch: pytest.Monk
     monkeypatch.setattr("control.core.tokens.secrets.choice", lambda _: next(words))
     monkeypatch.setattr("control.core.tokens.secrets.randbelow", lambda _: next(numbers))
     taken = {r.tag for r in schedule if r.tag is not None}
-    nxt = retry(run, taken)
+    nxt = retry(run, taken=taken)
     assert nxt.tag == "maple-violin-14"
     check_schedule([*schedule, nxt])
 
@@ -671,7 +678,51 @@ def test_retry_never_reuses_the_runs_own_tag(monkeypatch: pytest.MonkeyPatch) ->
     numbers = iter([int(digits), 14])
     monkeypatch.setattr("control.core.tokens.secrets.choice", lambda _: next(words))
     monkeypatch.setattr("control.core.tokens.secrets.randbelow", lambda _: next(numbers))
-    assert retry(run).tag == "maple-violin-14"  # no taken given: still not its old tag
+    assert retry(run, taken=()).tag == "maple-violin-14"  # empty taken: still not its own
+
+
+def test_retry_needs_the_schedules_tags() -> None:
+    """``taken`` has no default: a retry that forgot the schedule's tags could collide."""
+    run = next(r for r in build_schedule(_experiment()) if r.arm is Arm.INSTRUCTION)
+    with pytest.raises(TypeError):
+        retry(run)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        retry(run, [])  # type: ignore[misc]
+
+
+def test_retry_ignores_control_runs_none_and_accepts_any_iterable() -> None:
+    schedule = build_schedule(_experiment())
+    run = next(r for r in schedule if r.arm is Arm.NEUTRAL)
+    for taken in (_tags(schedule), iter(_tags(schedule)), (None, None), ()):
+        nxt = retry(run, taken=taken)
+        assert nxt.tag is not None and nxt.tag != run.tag
+    control = next(r for r in schedule if r.arm is Arm.CONTROL)
+    assert retry(control, taken=_tags(schedule)).tag is None
+
+
+def test_a_schedule_registered_with_m1a_hex_tags_still_loads_checks_and_retries() -> None:
+    """An experiment registered before word tags must still resume: its stored runs
+    carry hex tags. They load and pass the checks, and a retry draws a word tag."""
+    schedule = build_schedule(_experiment())
+    hexed = [
+        r.model_copy(update={"tag": f"{i:016x}"}) if r.tag is not None else r
+        for i, r in enumerate(schedule)
+    ]
+    stored = [ScheduledRun.model_validate_json(r.model_dump_json()) for r in hexed]
+    assert stored == hexed
+    check_schedule(stored)
+    run = next(r for r in stored if r.arm is Arm.INSTRUCTION)
+    nxt = retry(run, taken=_tags(stored))
+    assert nxt.tag is not None and re.fullmatch(TAG_PATTERN, nxt.tag)
+    check_schedule([*stored, nxt])
+
+
+@pytest.mark.parametrize("tag", ["0123456789ABCDEF", "0123456789abcde", "maple-violin-1", ""])
+def test_a_stored_run_with_a_malformed_tag_is_refused(tag: str) -> None:
+    run = next(r for r in build_schedule(_experiment()) if r.arm is Arm.NEUTRAL)
+    doc = json.loads(run.model_dump_json()) | {"tag": tag}
+    with pytest.raises(ValidationError):
+        ScheduledRun.model_validate(doc)
 
 
 def test_build_schedule_redraws_a_tag_it_already_gave(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -690,7 +741,7 @@ def test_build_schedule_redraws_a_tag_it_already_gave(monkeypatch: pytest.Monkey
 def test_forbidden_tags_cover_every_other_attempt() -> None:
     schedule = build_schedule(_experiment())
     first = next(r for r in schedule if r.arm is Arm.INSTRUCTION)
-    second = retry(first)
+    second = retry(first, taken=_tags(schedule))
     ctrl = next(r for r in schedule if r.arm is Arm.CONTROL and r.block_id == first.block_id)
     full = [*schedule, second]
     assert {first.tag, second.tag} <= forbidden_tags_for(ctrl, full)
@@ -766,7 +817,7 @@ def test_control_and_neutral_forbid_every_attempt_of_their_instructions_tokens(a
     exp = _experiment()
     schedule = build_schedule(exp)
     block = _block_of(schedule, arm)
-    again = retry(block[Arm.INSTRUCTION])
+    again = retry(block[Arm.INSTRUCTION], taken=_tags(schedule))
     full = [*schedule, again]
     tokens = forbidden_tokens_for(block[arm], full, exp, KEY)
     assert tokens == _tokens(block[Arm.INSTRUCTION], exp) | _tokens(again, exp)
@@ -790,8 +841,8 @@ def test_check_schedule_accepts_a_built_schedule_and_its_retries() -> None:
     schedule = build_schedule(_experiment())
     check_schedule(schedule)
     check_schedule(list(reversed(schedule)))
-    once = retry(schedule[0])
-    check_schedule([*schedule, once, retry(once)])
+    once = retry(schedule[0], taken=_tags(schedule))
+    check_schedule([*schedule, once, retry(once, taken=_tags([*schedule, once]))])
     check_schedule([])
 
 
@@ -806,12 +857,12 @@ def _drop_one_arm(s: list[ScheduledRun]) -> list[ScheduledRun]:
 
 
 def _duplicate_latest(s: list[ScheduledRun]) -> list[ScheduledRun]:
-    nxt = retry(s[0])
+    nxt = retry(s[0], taken=_tags(s))
     return [*s, nxt, nxt.model_copy(update={"run_id": "run_duplicate"})]
 
 
 def _attempt_gap(s: list[ScheduledRun]) -> list[ScheduledRun]:
-    return [*s, retry(s[0]).model_copy(update={"attempt": 3})]
+    return [*s, retry(s[0], taken=_tags(s)).model_copy(update={"attempt": 3})]
 
 
 def _swap_positions(s: list[ScheduledRun]) -> list[ScheduledRun]:
@@ -881,7 +932,7 @@ def _spread_block(s: list[ScheduledRun]) -> list[ScheduledRun]:
 
 
 def _retry_moves(s: list[ScheduledRun]) -> list[ScheduledRun]:
-    return [*s, retry(s[0]).model_copy(update={"schedule_index": len(s)})]
+    return [*s, retry(s[0], taken=_tags(s)).model_copy(update={"schedule_index": len(s)})]
 
 
 def _two_experiments(s: list[ScheduledRun]) -> list[ScheduledRun]:
@@ -929,7 +980,7 @@ def test_check_schedule_with_the_experiment_accepts_a_built_schedule_and_retries
     experiment = _experiment()
     schedule = build_schedule(experiment)
     check_schedule(schedule, experiment=experiment)
-    check_schedule([*schedule, retry(schedule[0])], experiment=experiment)
+    check_schedule([*schedule, retry(schedule[0], taken=_tags(schedule))], experiment=experiment)
 
 
 def test_check_schedule_with_the_experiment_refuses_a_truncated_schedule() -> None:

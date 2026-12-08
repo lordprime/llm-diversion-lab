@@ -68,8 +68,8 @@ from pydantic import (
 )
 
 from control.core.ids import ID_PATTERN, new_id
-from control.core.models import Arm
-from control.core.tokens import TAG_PATTERN, new_tag
+from control.core.models import Arm, Tag
+from control.core.tokens import new_tag
 from control.runner.experiment import AgentName, Experiment, ModelName, TargetName
 
 __all__ = [
@@ -86,7 +86,6 @@ __all__ = [
 ]
 
 Id = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
-Tag = Annotated[str, StringConstraints(pattern=TAG_PATTERN)]
 
 
 #: The arms of one block, in canonical order.
@@ -213,19 +212,20 @@ def build_schedule(experiment: Experiment) -> list[ScheduledRun]:
     return runs
 
 
-def retry(run: ScheduledRun, taken: Iterable[str] = ()) -> ScheduledRun:
+def retry(run: ScheduledRun, *, taken: Iterable[str | None]) -> ScheduledRun:
     """The next attempt of ``run``: same block, arm, cell and position, ``attempt + 1``.
 
     It gets a new ``run_id`` and, for a neutral or instruction run, a new tag that
-    is neither its old one nor in ``taken``: pass every tag of the schedule, so a redraw
-    never collides with another run of the experiment. Add it to the schedule beside
-    the earlier attempts; never replace them.
+    is neither its old one nor in ``taken``. ``taken`` is required on purpose: pass
+    every tag of the schedule (a control run's ``None`` is fine), so a redraw never
+    collides with another run of the experiment. Add it to the schedule beside the
+    earlier attempts; never replace them.
     """
     return run.model_copy(
         update={
             "run_id": new_id("run"),
             "attempt": run.attempt + 1,
-            "tag": new_tag({*taken, run.tag or ""}) if run.arm.tagged else None,
+            "tag": new_tag({t for t in (*taken, run.tag) if t}) if run.arm.tagged else None,
         }
     )
 

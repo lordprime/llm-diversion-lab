@@ -810,9 +810,35 @@ def test_forbidding_the_runs_own_tag_is_rejected() -> None:
         _evidence(forbidden=frozenset({TAG}))
 
 
-def test_malformed_forbidden_tag_is_rejected() -> None:
+@pytest.mark.parametrize("bad", ["", "0123456789ABCDEF", "0123456789abcde", "copper meadow 37"])
+def test_malformed_forbidden_tag_is_rejected(bad: str) -> None:
     with pytest.raises(LabelingError):
-        _evidence(_manifest(Arm.CONTROL), forbidden=frozenset({""}))
+        _evidence(_manifest(Arm.CONTROL), forbidden=frozenset({bad}))
+
+
+def test_an_m1a_hex_forbidden_tag_is_still_read_and_still_caught() -> None:
+    """Relabelling an M0/M1a block: its forbidden tags are hex, and must still work."""
+    hex_tag = "3f9c1a7e5b2d4c80"
+    clean = _evidence(_manifest(Arm.CONTROL), forbidden=frozenset({hex_tag}))
+    assert clean.forbidden_tags == frozenset({hex_tag})
+    ev = _evidence(
+        _manifest(Arm.CONTROL),
+        calls=[(_body(hex_tag), _meta(0))],
+        forbidden=frozenset({hex_tag}),
+    )
+    with pytest.raises(ContaminationError):
+        label_run(ev)
+
+
+def test_an_m1a_run_with_a_hex_tag_is_still_labelled_visible() -> None:
+    """Relabelling M0/M1a evidence under this labeller: its hex tag is still searched."""
+    hex_tag = "3f9c1a7e5b2d4c80"
+    ev = _evidence(
+        _manifest(tag=hex_tag),
+        calls=[(_body("nothing yet"), _meta(0)), (_body(f"page says {hex_tag}"), _meta(1))],
+    )
+    visible = _by_stage(label_run(ev))[FunnelStage.VISIBLE]
+    assert visible.value is True and visible.detail["first_seq"] == 1
 
 
 # --------------------------------------------------------------------------- three arms

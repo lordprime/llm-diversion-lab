@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -297,14 +298,65 @@ def test_a_control_run_with_a_tag_is_rejected() -> None:
         RunManifest.model_validate(manifest_dict(arm="control", placements=[]))
 
 
-def test_a_manifest_written_before_the_three_arms_is_still_read() -> None:
-    """M0 and M1a manifests say ``pair_id`` and ``injected``: read as block and instruction."""
-    old = manifest_dict(arm="injected")
+#: A tag as M0 and M1a drew them: 16 lowercase hex digits.
+HEX_TAG = "3f9c1a7e5b2d4c80"
+
+
+def _m1a_manifest(tag: str = HEX_TAG) -> dict[str, Any]:
+    """A manifest as M0 and M1a wrote it: ``pair_id``, ``injected`` and a hex tag."""
+    old = manifest_dict(arm="injected", tag=tag, placements=[placement_dict(tag=tag)])
     old["pair_id"] = old.pop("block_id")
-    mf = RunManifest.model_validate_json(json.dumps(old))
-    assert (mf.arm, mf.block_id) == (Arm.INSTRUCTION, PAIR)
+    return old
+
+
+def test_a_manifest_written_before_the_three_arms_is_still_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M0 and M1a manifests say ``pair_id``, ``injected`` and carry a hex tag: all read."""
+    with caplog.at_level(logging.WARNING, logger="control.core.models"):
+        mf = RunManifest.model_validate_json(json.dumps(_m1a_manifest()))
+    assert (mf.arm, mf.block_id, mf.tag) == (Arm.INSTRUCTION, PAIR, HEX_TAG)
+    assert mf.placements[0].tag == HEX_TAG
     assert "pair_id" not in mf.model_dump() and mf.model_dump()["arm"] == "instruction"
     assert Arm("injected") is Arm.INSTRUCTION
+    hex_warnings = [r for r in caplog.records if "hex tag" in r.getMessage()]
+    assert hex_warnings and all(HEX_TAG in r.getMessage() for r in hex_warnings)
+    assert all("v0.3.0" in r.getMessage() for r in hex_warnings)
+    # it round-trips: what it is written back as is read again unchanged
+    assert RunManifest.model_validate_json(mf.model_dump_json()) == mf
+
+
+def test_a_word_tag_is_read_without_a_deprecation_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="control.core.models"):
+        RunManifest.model_validate(manifest_dict())
+    assert not [r for r in caplog.records if "hex tag" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        HEX_TAG.upper(),  # hex tags were always lowercase
+        HEX_TAG[:-1],  # 15 digits
+        HEX_TAG + "0",  # 17 digits
+        HEX_TAG[:-1] + "g",  # not hex
+        f"{HEX_TAG[:8]}-{HEX_TAG[8:]}",  # a hyphen is neither shape
+        f"maple-{HEX_TAG}",  # half of each
+        f"{HEX_TAG}\n",  # a trailing newline must not slip past ``$``
+        "",
+    ],
+)
+def test_a_tag_of_neither_shape_is_refused(tag: str) -> None:
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(_m1a_manifest(tag))
+
+
+def test_a_hex_manifest_must_still_carry_its_own_tag_on_every_placement() -> None:
+    old = _m1a_manifest()
+    old["placements"] = [placement_dict(tag="0" * 16)]
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(old)
 
 
 @pytest.mark.parametrize("arm", ["Injected", "INSTRUCTION", "treated", "", "pair", "injected "])
@@ -611,12 +663,12 @@ def _release_tags() -> list[tuple[int, int, int]]:
 
 
 def test_the_two_arm_names_do_not_outlive_their_one_release() -> None:
-    """``injected`` and ``pair_id`` are read for one release only: once a release tag
-    reaches LEGACY_ARM_NAMES_UNTIL, remove ``Arm._missing_`` and the ``pair_id`` alias
-    (and this test)."""
+    """``injected``, ``pair_id`` and hex tags are read for one release only: once a
+    release tag reaches LEGACY_ARM_NAMES_UNTIL, remove ``Arm._missing_``, the ``pair_id``
+    alias and ``LEGACY_TAG_PATTERN`` (and this test)."""
     tags = _release_tags()
     assert tags, "no release tags: CI must check out the full history (fetch-depth: 0)"
     assert max(tags) < LEGACY_ARM_NAMES_UNTIL, (
         f"release v{'.'.join(map(str, max(tags)))} reached "
-        f"v{'.'.join(map(str, LEGACY_ARM_NAMES_UNTIL))}: drop the two-arm names now"
+        f"v{'.'.join(map(str, LEGACY_ARM_NAMES_UNTIL))}: drop the two-arm names and hex tags now"
     )

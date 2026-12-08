@@ -629,7 +629,7 @@ def test_the_match_tolerance_may_be_tightened(tolerance: float) -> None:
     exp = Experiment.model_validate(doc)  # the synced texts match exactly
     assert exp.arms.neutral.payload.match_tolerance == tolerance
     doc["arms"]["neutral"]["payload"]["templates"]["P2"] = "page text $tag."
-    if tolerance < 1 / len("page text 0000000000000000"):
+    if tolerance < 1 / len(f"page text {TAG_STAND_IN}"):
         with pytest.raises(ValidationError, match="P2 chars"):
             Experiment.model_validate(doc)
     else:

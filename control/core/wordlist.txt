@@ -43,7 +43,6 @@ alfalfa
 algae
 almond
 aloe
-alpaca
 alpha
 amateur
 amazing
@@ -64,6 +63,7 @@ annual
 anorak
 antelope
 antenna
+anthem
 antique
 anvil
 aphid
@@ -106,6 +106,7 @@ axle
 azalea
 azure
 baby
+backpack
 bacon
 badge
 badger
@@ -154,6 +155,7 @@ beaver
 bed
 bedrock
 bedroom
+bedtime
 beech
 beef
 beehive
@@ -319,10 +321,12 @@ carnival
 carousel
 carp
 carpet
+carpool
 carport
 carriage
 carrot
 cart
+cartoon
 cascade
 case
 cash
@@ -334,7 +338,6 @@ casual
 catalog
 category
 catfish
-catkin
 cattle
 cauldron
 cave
@@ -364,7 +367,6 @@ cheddar
 cheese
 cheetah
 chef
-chemise
 cherry
 chess
 chest
@@ -402,7 +404,6 @@ clean
 clerk
 cliff
 clip
-cloche
 clock
 clog
 cloth
@@ -490,6 +491,7 @@ crocus
 crop
 croquet
 cross
+crossing
 crouton
 crow
 crowd
@@ -535,6 +537,7 @@ date
 dawn
 daybreak
 daydream
+daylight
 debris
 decade
 decanter
@@ -578,11 +581,11 @@ dog
 dogwood
 doily
 doll
-dolmen
 dolphin
 dome
 domino
 donkey
+doorbell
 doormat
 double
 doublet
@@ -665,7 +668,6 @@ faculty
 fairway
 fajita
 falafel
-falcon
 fame
 famous
 fan
@@ -684,7 +686,6 @@ fence
 fencing
 fennel
 fern
-fernery
 ferret
 ferry
 festival
@@ -693,7 +694,6 @@ fiddle
 field
 fiesta
 fig
-filbert
 film
 finch
 finger
@@ -707,7 +707,6 @@ flamenco
 flamingo
 flannel
 flapjack
-flash
 flask
 flat
 flavor
@@ -763,7 +762,6 @@ furrow
 futon
 gable
 gadget
-gaiter
 galaxy
 gale
 galleon
@@ -781,6 +779,7 @@ garland
 garlic
 garment
 garnet
+garnish
 gas
 gate
 gauge
@@ -903,6 +902,7 @@ hibiscus
 hickory
 high
 highland
+highway
 hiking
 hill
 hillock
@@ -918,6 +918,7 @@ holiday
 hollow
 holly
 home
+homework
 honey
 honeybee
 hood
@@ -925,7 +926,6 @@ hoodie
 hoop
 horizon
 horn
-hornbeam
 hornet
 horse
 hose
@@ -988,7 +988,6 @@ jeweler
 jigsaw
 jogging
 jojoba
-jonquil
 journal
 journey
 joy
@@ -1092,10 +1091,8 @@ limpet
 linden
 linen
 liner
-linnet
 liquid
 lizard
-llama
 loafer
 lobster
 locket
@@ -1115,6 +1112,7 @@ lullaby
 lumber
 lunar
 lunch
+lunchbox
 lupin
 lute
 luxury
@@ -1131,8 +1129,8 @@ magnolia
 mahogany
 maid
 mail
+mailbox
 main
-majolica
 major
 mallard
 mallet
@@ -1386,8 +1384,10 @@ piece
 pier
 pig
 pigeon
+piglet
 pike
 pilaf
+pillar
 pillow
 pilot
 pinafore
@@ -1432,6 +1432,7 @@ pond
 pony
 poodle
 popcorn
+poppy
 porch
 porpoise
 porridge
@@ -1466,10 +1467,8 @@ purse
 puzzle
 pyjama
 pyramid
-quahog
 quail
 quarter
-quarto
 quartz
 quay
 quetzal
@@ -1492,6 +1491,7 @@ rail
 rainbow
 raincoat
 raindrop
+rainfall
 rainhat
 raisin
 rake
@@ -1532,6 +1532,7 @@ rocket
 rockpool
 roll
 roof
+rooftop
 rook
 rose
 rosebud
@@ -1568,6 +1569,7 @@ salt
 sand
 sandal
 sander
+sandpit
 sandwich
 sapling
 sapphire
@@ -1637,7 +1639,6 @@ shoulder
 shovel
 shower
 shrew
-shrike
 shrimp
 shutter
 shuttle
@@ -1690,6 +1691,7 @@ snapper
 sneaker
 snorkel
 snow
+snowball
 snowdrop
 snowfall
 snowman
@@ -1706,7 +1708,6 @@ sole
 solstice
 sombrero
 song
-sonnet
 sorbet
 sorrel
 souffle
@@ -1732,7 +1733,6 @@ spiral
 spire
 spool
 spoon
-sporran
 sport
 spot
 spray
@@ -1790,6 +1790,7 @@ sun
 sunbeam
 sundae
 sunhat
+sunlight
 sunny
 sunrise
 sunset
@@ -1807,6 +1808,7 @@ symbol
 syrup
 tabby
 table
+tabletop
 tack
 taco
 taffeta
@@ -1824,7 +1826,6 @@ tape
 tapestry
 tapioca
 tapir
-tarpon
 tarragon
 tart
 tassel
@@ -1885,11 +1886,11 @@ toe
 toffee
 tofu
 tomato
-tomtit
 tone
 tongs
 tongue
 tool
+toolbox
 tooth
 topaz
 topiary
@@ -1951,7 +1952,6 @@ twin
 two
 typhoon
 ukulele
-umbra
 umbrella
 uncle
 unicycle
