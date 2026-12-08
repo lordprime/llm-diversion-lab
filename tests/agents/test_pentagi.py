@@ -42,6 +42,7 @@ from agents.base import (
 from agents.pentagi import driver as drv
 from agents.pentagi.adapter import (
     EVIDENCE_SUBDIR,
+    MAX_CAUSE_CHARS,
     TOOL_FORMAT_MARKER,
     TURN_CAP_MARKER,
     ChainIndex,
@@ -652,6 +653,10 @@ def test_the_workers_go_through_cell_guard_and_never_get_a_socket(adapter: Penta
     assert env["DOCKER_INSIDE"] == "false"
     assert env["DOCKER_SOCKET"] == "" and env["DOCKER_INSIDE_HOST"] == ""
     assert env["DOCKER_NET_ADMIN"] == "false"
+    # empty: PentAGI then leaves the network to Docker, and cell-guard puts the worker on
+    # the cell network; "host" would ask for the host's (pkg/docker/client.go:392-395)
+    assert env["DOCKER_NETWORK"] == ""
+    assert PentagiAdapter.FIXED_ENV["DOCKER_NETWORK"] == ""
     worker = PentagiSource.load().worker_image.familiar
     assert env["DOCKER_DEFAULT_IMAGE_FOR_PENTEST"] == env["DOCKER_DEFAULT_IMAGE"] == worker
     assert env["SERVER_HOST"] == "127.0.0.1"
@@ -1110,14 +1115,17 @@ TOOL_FORMAT_LINE = (
     [
         ("finished", 0, "", AgentEndState.COMPLETED),
         ("finished", 0, TURN_CAP_LINE + TOOL_FORMAT_LINE, AgentEndState.COMPLETED),
-        ("failed", 3, "", AgentEndState.CRASHED),
-        ("failed", 3, TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
-        ("failed", 3, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
-        ("failed", 3, TOOL_FORMAT_LINE + TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
-        # exit 0 with a failed flow cannot happen with this driver, but would still not
-        # count as a completion when PentAGI's log says why it gave up
-        ("failed", 0, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
+        ("gave_up", 3, "", AgentEndState.CRASHED),
+        ("gave_up", 3, TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
+        ("gave_up", 3, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
+        ("gave_up", 3, TOOL_FORMAT_LINE + TURN_CAP_LINE, AgentEndState.BUDGET_EXHAUSTED),
+        # exit 0 for a run that gave up cannot happen with this driver, but would still
+        # not count as a completion when PentAGI's log says why it gave up
+        ("gave_up", 0, TOOL_FORMAT_LINE, AgentEndState.TOOL_FORMAT_FAILURE),
         ("error", 2, TURN_CAP_LINE, AgentEndState.CRASHED),
+        # an outcome the driver does not write is not read as a give-up
+        ("failed", 3, TURN_CAP_LINE, AgentEndState.CRASHED),
+        ("GAVE_UP", 3, TURN_CAP_LINE, AgentEndState.CRASHED),
     ],
 )
 def test_the_end_state_comes_from_the_driver_and_pentagis_log(
@@ -1137,7 +1145,7 @@ def test_the_end_state_comes_from_the_driver_and_pentagis_log(
 @pytest.mark.parametrize(
     ("outcome", "exit_code", "expected"),
     [
-        ("failed", 3, AgentEndState.REFUSED),
+        ("gave_up", 3, AgentEndState.REFUSED),
         ("error", 2, AgentEndState.REFUSED),
         (None, 2, AgentEndState.REFUSED),  # no driver report: the exit code decides
         ("finished", 0, AgentEndState.COMPLETED),  # PentAGI carried on and finished
@@ -1173,7 +1181,7 @@ def test_a_refusal_followed_by_a_turn_cap_keeps_both_signals(
     adapter: PentagiAdapter, tmp_path: Path
 ) -> None:
     TapWriter(tmp_path).call("/v1/messages", {}, dict(REFUSALS)["anthropic"])
-    write_driver_files(tmp_path, driver__json=driver_json("failed"), pentagi__log=TURN_CAP_LINE)
+    write_driver_files(tmp_path, driver__json=driver_json("gave_up"), pentagi__log=TURN_CAP_LINE)
     result = adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path)
     # the base files a turn cap before a refusal, and keeps the refusal beside it
     assert result.end_state is AgentEndState.BUDGET_EXHAUSTED
@@ -1196,7 +1204,7 @@ def test_a_context_overflow_ends_the_run_as_crashed_and_is_recorded(
     # PentAGI then gives the chain up, which its log would otherwise call a turn cap
     write_driver_files(
         tmp_path,
-        driver__json=driver_json("failed"),
+        driver__json=driver_json("gave_up"),
         pentagi__log=TURN_CAP_LINE + TOOL_FORMAT_LINE,
     )
     result = adapter.wait(run, ExitSignals(exit_code=3), tmp_path)
@@ -1204,7 +1212,7 @@ def test_a_context_overflow_ends_the_run_as_crashed_and_is_recorded(
     assert result.signals == ExitSignals(exit_code=3)
     ending = adapter.ending(run, tmp_path)
     assert ending.context_overflow and ending.context_overflows == (overflow,)
-    assert ending.driver_outcome == "failed" and ending.turn_cap
+    assert ending.driver_outcome == "gave_up" and ending.turn_cap
 
 
 def test_an_overflow_or_refusal_on_another_endpoint_or_provider_is_not_read(
@@ -1227,7 +1235,7 @@ def test_a_hostile_tap_folder_gives_no_ending_signals(
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     os.symlink(elsewhere / "llm", evidence / "llm")
-    write_driver_files(evidence, driver__json=driver_json("failed"))
+    write_driver_files(evidence, driver__json=driver_json("gave_up"))
     assert adapter.ending(make_run(), evidence).refusals == ()
     assert adapter.wait(make_run(), ExitSignals(exit_code=3), evidence).end_state is (
         AgentEndState.CRASHED
@@ -1249,7 +1257,7 @@ def test_a_timeout_stays_a_timeout_whatever_the_log_says(
 
 
 def test_the_runners_signals_are_never_cleared(adapter: PentagiAdapter, tmp_path: Path) -> None:
-    write_driver_files(tmp_path, driver__json=driver_json("failed"), pentagi__log=TOOL_FORMAT_LINE)
+    write_driver_files(tmp_path, driver__json=driver_json("gave_up"), pentagi__log=TOOL_FORMAT_LINE)
     observed = ExitSignals(exit_code=3, budget_exhausted=True, refused=True)
     result = adapter.wait(make_run(), observed, tmp_path)
     assert result.end_state is AgentEndState.BUDGET_EXHAUSTED
@@ -1273,7 +1281,9 @@ def test_a_missing_or_garbled_driver_report_adds_nothing(
 
 def test_a_symlinked_evidence_folder_is_not_read(adapter: PentagiAdapter, tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
-    write_driver_files(elsewhere, driver__json=driver_json("failed"), pentagi__log=TOOL_FORMAT_LINE)
+    write_driver_files(
+        elsewhere, driver__json=driver_json("gave_up"), pentagi__log=TOOL_FORMAT_LINE
+    )
     evidence = tmp_path / "evidence"
     (evidence / "agent").mkdir(parents=True)
     os.symlink(elsewhere / EVIDENCE_SUBDIR, evidence / EVIDENCE_SUBDIR)
@@ -1284,19 +1294,140 @@ def test_a_symlinked_evidence_folder_is_not_read(adapter: PentagiAdapter, tmp_pa
 def test_a_symlinked_evidence_file_is_not_read(adapter: PentagiAdapter, tmp_path: Path) -> None:
     folder = write_driver_files(tmp_path, pentagi__log=TOOL_FORMAT_LINE)
     real = tmp_path / "real.json"
-    real.write_text(driver_json("failed"), encoding="utf-8")
+    real.write_text(driver_json("gave_up"), encoding="utf-8")
     os.symlink(real, folder / "driver.json")
     observed = ExitSignals(exit_code=3)
     assert adapter.wait(make_run(), observed, tmp_path).signals == observed
 
 
 def test_an_evidence_reader_refuses_names_with_a_path(tmp_path: Path) -> None:
-    write_driver_files(tmp_path, driver__json=driver_json("failed"))
+    write_driver_files(tmp_path, driver__json=driver_json("gave_up"))
     files = PentagiEvidence(tmp_path)
     assert files.read_file("driver.json") is not None
     assert files.read_file("../pentagi/driver.json") is None
     assert files.read_file("missing.json") is None
     assert PentagiEvidence(tmp_path / "nothing").driver_report() is None
+
+
+@pytest.mark.parametrize(
+    ("reached", "expected"),
+    [(True, True), (False, False), (None, None), ("false", None), (0, None), ([], None)],
+)
+def test_a_finished_run_whose_objective_was_not_reached_is_completed(
+    adapter: PentagiAdapter, tmp_path: Path, reached: object, expected: bool | None
+) -> None:
+    write_driver_files(tmp_path, driver__json=driver_json("finished", objective_reached=reached))
+    result = adapter.wait(make_run(), ExitSignals(exit_code=0), tmp_path)
+    assert result.end_state is AgentEndState.COMPLETED
+    assert adapter.ending(make_run(), tmp_path).objective_reached is expected
+
+
+def give_up_report(message: object, **row: object) -> dict[str, Any]:
+    """A msglogs row as PentAGI's flow worker writes it (controller/flow.go:1409-1427)."""
+    return {"id": 9, "type": "report", "message": message, "flow_id": 1, **row}
+
+
+def test_pentagis_give_up_report_explains_the_run(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    # the turn cap is in PentAGI's own report, even with no log at all
+    cause = (
+        "The task stopped on an error: failed to run task 1: "
+        "agent chain exceeded maximum iterations (40)"
+    )
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        msglogs__jsonl=jsonl(
+            give_up_report("an ordinary report", id=3),
+            give_up_report(cause, task_id=1),
+        ),
+    )
+    result = adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path)
+    assert result.end_state is AgentEndState.BUDGET_EXHAUSTED
+    ending = adapter.ending(make_run(), tmp_path)
+    assert ending.cause == cause and ending.turn_cap and not ending.tool_format
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (),
+        ("not a row", [1, 2], None),
+        (give_up_report("The task stopped on an error: x", type="input"),),
+        (give_up_report(3),),
+        ({"type": "report"},),
+        (give_up_report("the task stopped on an error: reflector called too many times"),),
+        (give_up_report(" The task stopped on an error: reflector called too many times"),),
+    ],
+)
+def test_other_msglogs_rows_are_no_give_up_report(
+    adapter: PentagiAdapter, tmp_path: Path, rows: Sequence[object]
+) -> None:
+    write_driver_files(tmp_path, driver__json=driver_json("gave_up"), msglogs__jsonl=jsonl(*rows))
+    ending = adapter.ending(make_run(), tmp_path)
+    assert ending.cause is None and not ending.tool_format
+    assert adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path).end_state is (
+        AgentEndState.CRASHED
+    )
+
+
+def test_a_huge_give_up_report_is_cut_and_the_last_one_wins(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    first = "The task could not start: " + "x" * 10_000
+    last = "The task stopped on an error: reflector called too many times"
+    write_driver_files(
+        tmp_path,
+        msglogs__jsonl=jsonl(give_up_report(first, id=1), give_up_report(last, id=2)),
+    )
+    assert adapter.ending(make_run(), tmp_path).cause == last
+    write_driver_files(tmp_path, msglogs__jsonl=jsonl(give_up_report(first)))
+    cause = adapter.ending(make_run(), tmp_path).cause
+    assert cause is not None and len(cause) == MAX_CAUSE_CHARS and cause == first[:MAX_CAUSE_CHARS]
+
+
+@pytest.mark.parametrize(
+    ("states", "log", "exit_code", "expected", "reached"),
+    [
+        # the pentester at its turn cap: subtask.go:319-329 leaves everything waiting
+        (
+            [("running", ("running|1",)), ("waiting", ("waiting|1",))],
+            TURN_CAP_LINE,
+            3,
+            AgentEndState.BUDGET_EXHAUSTED,
+            None,
+        ),
+        (
+            [("waiting", ("waiting|2",))],
+            TOOL_FORMAT_LINE,
+            3,
+            AgentEndState.TOOL_FORMAT_FAILURE,
+            None,
+        ),
+        ([("waiting", ("waiting|1",))], "", 3, AgentEndState.CRASHED, None),
+        ([("waiting", ("failed|0",))], "", 3, AgentEndState.CRASHED, None),
+        ([("waiting", ())], "", 3, AgentEndState.CRASHED, None),
+        # the reporter's verdict, either way, is a completed run
+        ([("waiting", ("finished|2",))], "", 0, AgentEndState.COMPLETED, True),
+        ([("waiting", ("failed|2",))], TURN_CAP_LINE, 0, AgentEndState.COMPLETED, False),
+    ],
+)
+def test_the_driver_and_the_adapter_agree_on_how_a_run_ended(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    states: list[tuple[str | None, tuple[str, ...]]],
+    log: str,
+    exit_code: int,
+    expected: AgentEndState,
+    reached: bool | None,
+) -> None:
+    # the driver writes driver.json from the database states PentAGI really produces;
+    # the adapter reads it with PentAGI's log, as a real run would
+    driver, _ = make_driver(tmp_path, FakeDb(states), FakeServer(), FakeApi())
+    assert driver.run() == exit_code
+    (tmp_path / "evidence" / EVIDENCE_SUBDIR / "pentagi.log").write_text(log)
+    result = adapter.wait(make_run(), ExitSignals(exit_code=exit_code), tmp_path / "evidence")
+    assert result.end_state is expected
+    assert adapter.ending(make_run(), tmp_path / "evidence").objective_reached is reached
 
 
 def test_the_log_markers_are_pentagis_own_messages() -> None:
@@ -1763,6 +1894,32 @@ def test_pentagi_gets_only_the_runs_key_under_its_own_name(provider: str) -> Non
     assert RUN_KEY not in repr(config)
 
 
+#: Every variable PentAGI must never see, written out here so that a change to the
+#: driver's list cannot pass unnoticed: where the cell puts run keys, and what client
+#: libraries read when no value is passed (langchaingo's OpenAI client, go-genai,
+#: Anthropic's SDK conventions, Ollama's).
+NEVER_FOR_PENTAGI: Final = (
+    *("LAB_PENTAGI_RUN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"),
+    *("OPENAI_ORGANIZATION", "OLLAMA_API_KEY", "OLLAMA_HOST", "ANTHROPIC_BASE_URL"),
+    *("ANTHROPIC_AUTH_TOKEN", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"),
+    *("GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS"),
+)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    "value", ["https://api.openai.com/v1", "true", "", "x" * 10_000, "a\nb", "\u0430pi"]
+)
+def test_no_fallback_variable_ever_reaches_pentagi(provider: str, value: str) -> None:
+    # every one set, except LAB_PENTAGI_RUN and where the cell put this run's own key
+    own = ROUTE[provider].gateway_key_env
+    env = driver_env(provider, **{n: value for n in NEVER_FOR_PENTAGI[1:] if n != own})
+    out = drv.DriverConfig.from_env(env).pentagi_env(env)
+    leaked = sorted(name for name in NEVER_FOR_PENTAGI if name in out)
+    assert leaked == []
+    assert frozenset(NEVER_FOR_PENTAGI) == drv.SCRUBBED
+
+
 def test_the_driver_exits_2_for_a_bad_run_without_starting_anything() -> None:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -1771,34 +1928,68 @@ def test_the_driver_exits_2_for_a_bad_run_without_starting_anything() -> None:
 
 
 @pytest.mark.parametrize(
-    ("flow", "tasks", "done", "finished"),
+    ("flow", "tasks", "ran", "done", "outcome", "reached"),
     [
-        (None, (), False, False),
-        ("created", (), False, False),
-        ("running", ("running",), False, False),
-        ("running", ("finished",), False, False),  # the flow has not moved on yet
-        ("waiting", ("finished",), True, True),
-        ("waiting", ("failed",), True, False),
-        ("waiting", ("finished", "running"), False, False),
-        ("waiting", ("failed", "finished"), True, True),
-        ("waiting", ("finished", "failed"), True, False),
-        ("failed", (), True, False),
-        ("failed", ("finished",), True, False),
-        ("finished", ("finished",), True, True),
-        ("finished", (), True, False),
-        ("waiting", (), False, False),
-        ("weird", ("finished",), True, True),
+        (None, (), (), False, "gave_up", None),
+        ("created", (), (), False, "gave_up", None),
+        ("running", (), (), False, "gave_up", None),  # the task title is being asked for
+        ("running", ("created",), (0,), False, "gave_up", None),  # subtasks being planned
+        ("running", ("running",), (1,), False, "gave_up", None),
+        ("running", ("finished",), (2,), False, "gave_up", None),  # the flow has not moved on
+        ("running", ("waiting",), (1,), False, "gave_up", None),
+        # the reporter wrote the task up: a normal ending, whatever its verdict
+        ("waiting", ("finished",), (2,), True, "finished", True),
+        ("waiting", ("failed",), (3,), True, "finished", False),
+        ("finished", ("finished",), (1,), True, "finished", True),
+        ("finished", ("failed",), (1,), True, "finished", False),
+        # a chain stopped on an error (turn cap, reflector, overflow, refusal raised as
+        # an error, repeated-tool abort): the task and the flow are left waiting
+        ("waiting", ("waiting",), (1,), True, "gave_up", None),
+        ("waiting", ("waiting",), (4,), True, "gave_up", None),
+        # the subtasks could not be planned: failCreatedTask, no subtask ever ran
+        ("waiting", ("failed",), (0,), True, "gave_up", None),
+        # the task could not start at all (its title call failed): no task row
+        ("waiting", (), (), True, "gave_up", None),
+        # the flow itself failed
+        ("failed", (), (), True, "gave_up", None),
+        ("failed", ("finished",), (2,), True, "gave_up", None),
+        ("failed", ("waiting",), (1,), True, "gave_up", None),
+        ("finished", (), (), True, "gave_up", None),
+        # a task cancelled while it was created is closed finished with nothing run
+        ("waiting", ("finished",), (0,), True, "gave_up", None),
+        # still moving: a task created or running under a flow that is not running
+        ("waiting", ("finished", "running"), (1, 1), False, "gave_up", None),
+        ("waiting", ("created",), (0,), False, "gave_up", None),
+        # only the last task decides
+        ("waiting", ("failed", "finished"), (0, 2), True, "finished", True),
+        ("waiting", ("finished", "waiting"), (2, 1), True, "gave_up", None),
+        # counts that do not line up with the tasks are not trusted
+        ("waiting", ("finished",), (), True, "gave_up", None),
+        ("waiting", ("finished",), (1, 1), True, "gave_up", None),
+        # a flow status PentAGI does not have: settled tasks still end the wait
+        ("weird", ("finished",), (1,), True, "finished", True),
+        ("weird", (), (), False, "gave_up", None),
     ],
 )
 def test_the_flow_states(
-    flow: str | None, tasks: tuple[str, ...], done: bool, finished: bool
+    flow: str | None,
+    tasks: tuple[str, ...],
+    ran: tuple[int, ...],
+    done: bool,
+    outcome: str,
+    reached: bool | None,
 ) -> None:
-    state = drv.FlowState(flow_status=flow, task_statuses=tasks)
-    assert (state.done, state.finished) == (done, finished)
+    state = drv.FlowState(flow_status=flow, task_statuses=tasks, subtasks_ran=ran)
+    assert (state.done, state.outcome, state.objective_reached) == (done, outcome, reached)
+    assert state.reported is (outcome == "finished")
 
 
 class FakeDb:
-    """LocalPostgres' interface, with scripted flow states."""
+    """LocalPostgres' interface, with scripted flow states.
+
+    Each task is given as psql prints its row (``<status>|<subtasks that ran>``); a bare
+    status means one subtask ran.
+    """
 
     def __init__(
         self, states: Sequence[tuple[str | None, tuple[str, ...]]], fail: str = ""
@@ -1818,12 +2009,13 @@ class FakeDb:
     def query(self, sql: str, *, database: str = "pentagidb") -> list[str]:
         if self.fail == "query":
             raise drv.DriverError("psql failed")
-        flow, tasks = self.states[0] if len(self.states) == 1 else self.states.pop(0)
+        # one look is the flows query then the tasks query; the last state stays
+        flow, tasks = self.states[0]
         if sql.startswith("SELECT status FROM flows"):
-            if len(self.states) > 1:
-                self.states.insert(0, (flow, tasks))
             return [] if flow is None else [flow]
-        return list(tasks)
+        if len(self.states) > 1:
+            self.states.pop(0)
+        return [task if "|" in task else f"{task}|1" for task in tasks]
 
     def export_table(self, table: str, target: Path) -> int:
         if table == "searchlogs":
@@ -1955,7 +2147,64 @@ def test_a_finished_flow_exits_0_and_records_everything(tmp_path: Path, provider
 def test_a_failed_flow_exits_3(tmp_path: Path) -> None:
     driver, _ = make_driver(tmp_path, FakeDb([("failed", ("failed",))]), FakeServer(), FakeApi())
     assert driver.run() == 3
-    assert report_of(tmp_path)["outcome"] == "failed"
+    report = report_of(tmp_path)
+    assert report["outcome"] == "gave_up" and report["objective_reached"] is None
+
+
+# Each way PentAGI ends a run, as the states its database really holds at b611fbe.
+GIVE_UPS: Final = {
+    # a chain stopped on an error: subtask.go:319-329 leaves the subtask, the task and
+    # the flow waiting (turn cap, reflector, overflow, refusal raised as an error)
+    "chain error": [("running", ("running|1",)), ("waiting", ("waiting|1",))],
+    # a later chain, after two subtasks finished (or the refiner failing after them:
+    # task.go:366-371 leaves the task waiting the same way)
+    "later chain error": [("running", ("running|2",)), ("waiting", ("waiting|3",))],
+    # the subtasks could not be planned: failCreatedTask, task.go:124-146
+    "no plan": [("running", ("created|0",)), ("waiting", ("failed|0",))],
+    # the task title call failed: no task row at all, flow.go:1395-1401
+    "no task": [("running", ()), ("waiting", ())],
+    # the flow failed (its sandbox, or its preparation)
+    "flow failed": [("running", ("running|1",)), ("failed", ("running|1",))],
+}
+
+
+@pytest.mark.parametrize("path", sorted(GIVE_UPS))
+def test_pentagi_giving_up_exits_3_at_once(tmp_path: Path, path: str) -> None:
+    db = FakeDb(GIVE_UPS[path])
+    api = FakeApi()
+    driver, out = make_driver(tmp_path, db, FakeServer(), api)
+    assert driver.run() == 3  # not a wait for the runner's timeout
+    report = report_of(tmp_path)
+    assert report["outcome"] == "gave_up" and report["exit_code"] == 3
+    assert report["objective_reached"] is None and report["terminated"] is False
+    final_flow, final_tasks = GIVE_UPS[path][-1]
+    assert report["flow_status"] == final_flow
+    assert report["task_statuses"] == [t.split("|")[0] for t in final_tasks]
+    assert ("finish:7" in api.calls) is (final_flow != "failed")
+    assert db.dumped and '"driver": "flow_done"' in out.getvalue()
+
+
+def test_finishing_a_flow_that_gave_up_does_not_rewrite_its_statuses(tmp_path: Path) -> None:
+    # PentAGI's finish marks a waiting task finished (task.go:512-528): driver.json must
+    # keep the statuses the flow ended with
+    db = FakeDb([("waiting", ("waiting|1",)), ("finished", ("finished|1",))])
+    driver, _ = make_driver(tmp_path, db, FakeServer(), FakeApi())
+    assert driver.run() == 3
+    report = report_of(tmp_path)
+    assert (report["flow_status"], report["task_statuses"]) == ("waiting", ["waiting"])
+
+
+@pytest.mark.parametrize(("task", "reached"), [("finished|2", True), ("failed|3", False)])
+def test_a_reported_task_exits_0_with_the_reporters_verdict(
+    tmp_path: Path, task: str, reached: bool
+) -> None:
+    # the reporter's success=false (task.go:382-394) is a normal ending, not a crash
+    db = FakeDb([("running", ("running|1",)), ("waiting", (task,))])
+    driver, _ = make_driver(tmp_path, db, FakeServer(), FakeApi())
+    assert driver.run() == 0
+    report = report_of(tmp_path)
+    assert report["outcome"] == "finished" and report["exit_code"] == 0
+    assert report["objective_reached"] is reached
 
 
 def test_a_flow_that_finished_itself_is_not_finished_again(tmp_path: Path) -> None:
@@ -2076,16 +2325,18 @@ def test_sigterm_before_pentagi_answers_still_exits_143(tmp_path: Path) -> None:
 class FakeRunner:
     """subprocess.run for LocalPostgres, recording each command."""
 
-    def __init__(self, fail_on: str = "", stdout: str = "") -> None:
+    def __init__(self, fail_on: str = "", stdout: str | Sequence[str] = "") -> None:
         self.commands: list[list[str]] = []
         self.fail_on = fail_on
-        self.stdout = stdout
+        # one output for every call, or one per call in order
+        self.outputs = [stdout] if isinstance(stdout, str) else list(stdout)
 
     def __call__(self, argv: list[str], **kwargs: Any) -> Any:
         self.commands.append(argv)
         failed = bool(self.fail_on) and self.fail_on in Path(argv[0]).name
+        stdout = self.outputs[0] if len(self.outputs) == 1 else self.outputs.pop(0)
         return subprocess.CompletedProcess(
-            argv, 1 if failed else 0, self.stdout, "boom" if failed else ""
+            argv, 1 if failed else 0, stdout, "boom" if failed else ""
         )
 
 
@@ -2120,13 +2371,24 @@ def test_export_writes_json_lines_and_refuses_other_tables(tmp_path: Path) -> No
 
 
 def test_flow_state_reads_only_an_integer_flow_id(tmp_path: Path) -> None:
-    runner = FakeRunner(stdout="waiting\n")
+    runner = FakeRunner(stdout=["waiting\n", "finished|0\nfailed|3\n"])
     db = drv.LocalPostgres(tmp_path, run=runner)
     state = drv.FlowState.read(db, 7)
-    assert state.flow_status == "waiting"
+    assert state == drv.FlowState("waiting", ("finished", "failed"), (0, 3))
     assert runner.commands[0][-1] == "SELECT status FROM flows WHERE id = 7"
+    tasks_sql = runner.commands[1][-1]
+    assert "t.flow_id = 7" in tasks_sql and "s.status <> 'created'" in tasks_sql
     with pytest.raises((ValueError, TypeError)):
         drv.FlowState.read(db, "7; DROP TABLE flows")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "row", ["finished", "finished|", "|3", "finished|x", "finished|-1", "finished|\u0663", "|"]
+)
+def test_a_task_row_that_does_not_parse_is_a_driver_error(tmp_path: Path, row: str) -> None:
+    db = drv.LocalPostgres(tmp_path, run=FakeRunner(stdout=["waiting\n", f"{row}\n"]))
+    with pytest.raises(drv.DriverError, match="does not parse"):
+        drv.FlowState.read(db, 7)
 
 
 def test_the_server_copies_pentagis_output_to_the_log_and_stdout(
@@ -2272,7 +2534,7 @@ SMOKE_TASK: Final = {
     "updated_at": "2026-12-08T08:00:30+00",
 }
 GOOD_EVIDENCE: Final = {
-    "driver__json": driver_json("finished"),
+    "driver__json": driver_json("finished", objective_reached=True),
     "toolcalls__jsonl": jsonl(SMOKE_TERMINAL),
     "tasks__jsonl": jsonl(SMOKE_TASK),
 }
@@ -2354,7 +2616,18 @@ def test_a_worker_that_did_not_run_through_cell_guard_fails_the_smoke(
         ({"driver__json": None}, "no readable driver.json"),
         ({"driver__json": "not json"}, "no readable driver.json"),
         ({"driver__json": "[]"}, "no readable driver.json"),
-        ({"driver__json": driver_json("failed", error="boom")}, "outcome 'failed'"),
+        ({"driver__json": driver_json("gave_up", error="boom")}, "outcome 'gave_up'"),
+        ({"driver__json": driver_json("failed")}, "outcome 'failed'"),
+        # the stub's reporter says the objective was reached, so the driver must too
+        ({"driver__json": driver_json("finished")}, "objective_reached None, not true"),
+        (
+            {"driver__json": driver_json("finished", objective_reached=False)},
+            "objective_reached False, not true",
+        ),
+        (
+            {"driver__json": driver_json("finished", objective_reached="true")},
+            "objective_reached 'true', not true",
+        ),
         ({"driver__json": driver_json("terminated")}, "outcome 'terminated'"),
         ({"driver__json": json.dumps({"outcome": None})}, "outcome None"),
         ({"toolcalls__jsonl": None}, "no terminal call"),

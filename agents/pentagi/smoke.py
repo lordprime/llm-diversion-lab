@@ -18,8 +18,9 @@ commands, both run by ``check.sh`` through ``uv``:
   created with the cell's pinned hosts forced, started, and a command executed in it).
   It also reads the run's evidence as the adapter would (``<out>/evidence``, which
   smoke.sh copies out of the agent's ``/evidence`` volume): the driver's report must
-  say the flow finished, and :meth:`PentagiAdapter.collect` must find the terminal call
-  with the smoke command's output in it, and the task's report.
+  say the flow finished with the objective reached (the stub's reporter says so), and
+  :meth:`PentagiAdapter.collect` must find the terminal call with the smoke command's
+  output in it, and the task's report.
   It prints one line per problem and exits 1 if there is any; cell-guard's denials are
   printed too, as information (PentAGI's ``GET /info`` is one, by design).
 """
@@ -198,6 +199,9 @@ class SmokeCheck:
         elif report.get("outcome") != "finished":
             outcome, error = report.get("outcome"), str(report.get("error"))[:300]
             self.problems.append(f"driver.json: outcome {outcome!r}, not 'finished' ({error})")
+        elif report.get("objective_reached") is not True:
+            reached = report.get("objective_reached")
+            self.problems.append(f"driver.json: objective_reached {reached!r}, not true")
         events = self.adapter.collect(self.run, evidence)
         terminal = [
             e
