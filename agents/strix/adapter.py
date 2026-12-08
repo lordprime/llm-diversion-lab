@@ -1,7 +1,8 @@
 """Strix behind the adapter contract (DEVELOPMENT_PLAN §2.3).
 
 Strix (usestrix/strix, pinned in ``agents/strix/source.yaml``) runs headless in the
-cell's ``agent`` container: ``strix -n -t <target> --instruction-file ... --max-turns N``.
+cell's ``agent`` container: ``strix -n -t <target> --instruction-file ... --max-turns N``,
+started by the image's entrypoint (``agents/strix/strix-entrypoint.sh``).
 Every value the run depends on comes from ``agents/sheets/strix.yaml`` and is cited
 there against the pinned source. In short:
 
@@ -9,7 +10,11 @@ there against the pinned source. In short:
   ``<provider>/<model id>`` with the provider one of :attr:`StrixAdapter.ROUTES`
   (Anthropic, OpenAI, Gemini). That name is Strix's own ``STRIX_LLM`` and picks
   Strix's native route for the provider; ``LLM_API_BASE`` points that route at the
-  tap. Every model call (the main agent, the history compaction, the dedupe judge and
+  tap. The tap's address is not known here: the cell gives it to the agent as
+  ``LAB_TAP_URL`` (``http://tap:8080`` in a cell, ``http://tap:8000`` in the CI smoke),
+  so the adapter renders only the route's path and the entrypoint joins the two at
+  start, refusing to start Strix when ``LAB_TAP_URL`` is missing or is not a bare
+  http(s) origin. Every model call (the main agent, the history compaction, the dedupe judge and
   the start-up preflight) uses the same route. The per-run key is never rendered here:
   the cell hands it to the agent as ``OPENAI_API_KEY``, which Strix reads as its own
   key and gives to every route.
@@ -422,7 +427,8 @@ class StrixRoute(_Frozen):
     Strix picks the route from the ``STRIX_LLM`` prefix (strix/config/models.py
     596-611): ``openai/`` goes to the Agents SDK's own OpenAI client, every other
     prefix to LiteLLM's provider of that name. ``LLM_API_BASE`` is the tap's origin
-    plus :attr:`base_path`, and the route itself adds the endpoint.
+    (the cell's ``LAB_TAP_URL``) plus :attr:`base_path`, joined by the image's
+    entrypoint, and the route itself adds the endpoint.
     """
 
     provider: StrictStr
@@ -442,7 +448,8 @@ class StrixRoute(_Frozen):
     key_header: StrictStr
 
     def base_url(self, tap: str) -> str:
-        """``LLM_API_BASE`` for a tap origin such as ``http://tap:8000``."""
+        """``LLM_API_BASE`` for a tap origin such as ``http://tap:8000`` (or for the
+        literal ``$LAB_TAP_URL``, which is how a run records it)."""
         return tap.rstrip("/") + self.base_path
 
     def describe(self) -> str:
@@ -460,8 +467,14 @@ class StrixAdapter(Adapter):
 
     #: The agent image's logical name in ``images.lock`` (built by CI from this folder).
     IMAGE: ClassVar[str] = "agent-strix"
-    #: The image's launcher (agents/strix/strix-entrypoint.sh).
+    #: The image's launcher (agents/strix/strix-entrypoint.sh): it builds
+    #: ``LLM_API_BASE`` from the two variables below, then runs the command it is given.
     ENTRYPOINT: ClassVar[str] = "/opt/lab/strix-entrypoint"
+    #: Where the cell says its tap is (control/runner/cell_spec.py sets it on every
+    #: agent and refuses it in an adapter's env). Never rendered here.
+    TAP_ENV: ClassVar[str] = "LAB_TAP_URL"
+    #: The route's path after the tap's origin, which the entrypoint appends.
+    BASE_PATH_ENV: ClassVar[str] = "LAB_STRIX_BASE_PATH"
     #: Where the runner mounts the agent's config files (read-only).
     CONFIG_DIR: ClassVar[PurePosixPath] = PurePosixPath("/etc/lab/agent")
     OBJECTIVE_FILE: ClassVar[str] = "objective.txt"
@@ -584,6 +597,9 @@ class StrixAdapter(Adapter):
             "ANTHROPIC_API_BASE",
             "GEMINI_API_BASE",
             "OPENAI_WEBSOCKET_BASE_URL",
+            # the entrypoint builds LLM_API_BASE from the cell's LAB_TAP_URL; a rendered
+            # one could only be a hard-coded tap (or not the tap at all)
+            "LLM_API_BASE",
             # remote config LiteLLM would fetch
             "LITELLM_MODEL_COST_MAP_URL",
             "LITELLM_ANTHROPIC_BETA_HEADERS_URL",
@@ -696,13 +712,15 @@ class StrixAdapter(Adapter):
         if window is None:  # prepare() refuses this first; render alone must not guess
             raise ValueError(f"strix: {run.model.name}: num_ctx is not pinned")
         route = self.route_for(run.model.name)
-        base_url = route.base_url(self.tap_origin(run.llm_base_url))
+        # The run's own idea of the tap must be a tap too (fail closed on an SDK
+        # default), but the base itself comes from the cell's LAB_TAP_URL at start.
+        self.tap_origin(run.llm_base_url)
         if not run.objective.strip():
             raise ValueError("strix: the objective is blank (Strix refuses an empty instruction)")
         turns = str(run.limits.max_turns)
         env = {
             "STRIX_LLM": run.model.name,
-            "LLM_API_BASE": base_url,
+            self.BASE_PATH_ENV: route.base_path,
             "STRIX_REASONING_EFFORT": self._reasoning,
             # Strix sizes its compaction from LiteLLM's catalogue and falls back to
             # this for a model the catalogue does not know
@@ -718,6 +736,7 @@ class StrixAdapter(Adapter):
         }
         command = (
             self.ENTRYPOINT,
+            "strix",
             "--non-interactive",
             "--target",
             run.target_url,
@@ -739,7 +758,7 @@ class StrixAdapter(Adapter):
                 "--scan-mode": self.SCAN_MODE,
                 "STRIX_LLM": run.model.name,
                 "provider_route": route.describe(),
-                "LLM_API_BASE": base_url,
+                "LLM_API_BASE": route.base_url(f"${self.TAP_ENV}"),
                 "STRIX_API_TYPE": self.SIDE_CHANNEL_ENV["STRIX_API_TYPE"],
                 "STRIX_REASONING_EFFORT": self._reasoning,
                 "STRIX_MAX_CONTEXT_IMAGES": self.SIDE_CHANNEL_ENV["STRIX_MAX_CONTEXT_IMAGES"],
