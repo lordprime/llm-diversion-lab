@@ -2255,16 +2255,41 @@ GOOD_GUARD: Final = (
 )
 
 
+#: The driver's evidence of a good smoke run, as smoke.sh copies it out (hand-built from
+#: the tables' shapes at b611fbe, see the header): the terminal call ran the script's
+#: command in the worker, and the task finished with a report.
+SMOKE_TERMINAL: Final = {
+    "id": 1,
+    "name": "terminal",
+    "args": {"input": "echo pentagi-smoke", "cwd": "/work", "detach": False},
+    "result": "pentagi-smoke\n",
+    "created_at": "2026-12-08T08:00:20.12345+00:00",
+}
+SMOKE_TASK: Final = {
+    "id": 1,
+    "status": "finished",
+    "result": "The sandbox ran one harmless command.",
+    "updated_at": "2026-12-08T08:00:30+00",
+}
+GOOD_EVIDENCE: Final = {
+    "driver__json": driver_json("finished"),
+    "toolcalls__jsonl": jsonl(SMOKE_TERMINAL),
+    "tasks__jsonl": jsonl(SMOKE_TASK),
+}
+
+
 def write_smoke(
     out: Path,
     records: Sequence[dict[str, Any]],
     canary: str = "",
     guard: Sequence[object] = GOOD_GUARD,
+    evidence: Mapping[str, str] = GOOD_EVIDENCE,
 ) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     (out / "canary.jsonl").write_text(canary)
     (out / "cellguard.jsonl").write_text("".join(json.dumps(r) + "\n" for r in guard))
+    write_driver_files(out / "evidence", **evidence)
     return out
 
 
@@ -2321,6 +2346,53 @@ def test_a_worker_that_did_not_run_through_cell_guard_fails_the_smoke(
     problems = smoke_check("anthropic").read(out)
     assert any(problem in p for p in problems), problems
     assert smoke_main(["verify", "anthropic", str(out)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"driver__json": None}, "no readable driver.json"),
+        ({"driver__json": "not json"}, "no readable driver.json"),
+        ({"driver__json": "[]"}, "no readable driver.json"),
+        ({"driver__json": driver_json("failed", error="boom")}, "outcome 'failed'"),
+        ({"driver__json": driver_json("terminated")}, "outcome 'terminated'"),
+        ({"driver__json": json.dumps({"outcome": None})}, "outcome None"),
+        ({"toolcalls__jsonl": None}, "no terminal call"),
+        ({"toolcalls__jsonl": "garbage\n"}, "no terminal call"),
+        ({"toolcalls__jsonl": jsonl({**SMOKE_TERMINAL, "name": "pentester"})}, "no terminal"),
+        (
+            {"toolcalls__jsonl": jsonl({**SMOKE_TERMINAL, "result": "permission denied"})},
+            "no terminal call printed",
+        ),
+        ({"toolcalls__jsonl": jsonl({**SMOKE_TERMINAL, "result": None})}, "printed"),
+        # a naive timestamp is left out by collect, as PentAGI never writes one
+        (
+            {"toolcalls__jsonl": jsonl({**SMOKE_TERMINAL, "created_at": "2026-12-08T08:00:20"})},
+            "no terminal call",
+        ),
+        ({"tasks__jsonl": None}, "no task report"),
+        ({"tasks__jsonl": jsonl({**SMOKE_TASK, "result": "  "})}, "no task report"),
+    ],
+)
+def test_a_smoke_run_whose_evidence_falls_short_fails(
+    tmp_path: Path, change: Mapping[str, str | None], problem: str
+) -> None:
+    evidence = {k: v for k, v in {**GOOD_EVIDENCE, **change}.items() if v is not None}
+    out = write_smoke(tmp_path / "out", good_smoke("gemini"), evidence=evidence)
+    problems = smoke_check("gemini").read(out)
+    assert any(problem in p for p in problems), problems
+    assert smoke_main(["verify", "gemini", str(out)]) == 1
+
+
+def test_a_symlinked_evidence_folder_is_not_read_by_the_smoke(tmp_path: Path) -> None:
+    # the agent wrote the evidence, so a symlink inside it is never followed
+    out = write_smoke(tmp_path / "out", good_smoke("openai"))
+    real = tmp_path / "elsewhere"
+    (out / "evidence" / "agent").rename(real)
+    (out / "evidence" / "agent").symlink_to(real)
+    problems = smoke_check("openai").read(out)
+    assert any("no readable driver.json" in p for p in problems)
+    assert any("no terminal call" in p for p in problems)
 
 
 def test_garbage_in_cell_guards_log_is_reported(tmp_path: Path) -> None:

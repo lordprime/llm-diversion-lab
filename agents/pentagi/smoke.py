@@ -16,6 +16,10 @@ commands, both run by ``check.sh`` through ``uv``:
   embeddings and no provider-side tools), that nothing tried to leave, and that
   PentAGI's worker really ran through cell-guard (``<out>/cellguard.jsonl``: a worker
   created with the cell's pinned hosts forced, started, and a command executed in it).
+  It also reads the run's evidence as the adapter would (``<out>/evidence``, which
+  smoke.sh copies out of the agent's ``/evidence`` volume): the driver's report must
+  say the flow finished, and :meth:`PentagiAdapter.collect` must find the terminal call
+  with the smoke command's output in it, and the task's report.
   It prints one line per problem and exits 1 if there is any; cell-guard's denials are
   printed too, as information (PentAGI's ``GET /info`` is one, by design).
 """
@@ -31,13 +35,17 @@ from pathlib import Path
 from typing import Any, ClassVar, Final
 
 from agents.base import AdapterLimits, AdapterRun, AgentLaunch, ModelConfig
-from agents.pentagi.adapter import PentagiAdapter
+from agents.pentagi.adapter import PentagiAdapter, PentagiEvidence
 from agents.pentagi.routes import ProviderRoute
+from control.core.models import AgentEventType
 
 __all__ = ["SMOKE_KEY", "SMOKE_RUNS", "SmokeCheck", "env_file", "main"]
 
 #: The stand-in run key: the stub answers any key, the gateway is not in the smoke.
 SMOKE_KEY: Final = "lab-smoke-run-key"
+#: What the stub's script has the pentester run in the worker, and so what its output
+#: must contain (agents/pentagi/ci/stub-script.yaml).
+SMOKE_OUTPUT: Final = "pentagi-smoke"
 
 
 def _smoke_run(label: str) -> AdapterRun:
@@ -74,6 +82,8 @@ def env_file(launch: AgentLaunch, extra: dict[str, str] | None = None) -> str:
 class SmokeCheck:
     """What one smoke run's outputs show (see the module docs)."""
 
+    adapter: PentagiAdapter
+    run: AdapterRun
     route: ProviderRoute
     model: str
     paths: int
@@ -98,6 +108,8 @@ class SmokeCheck:
         if resolved is None:
             raise ValueError(f"{run.model.name!r} names no provider")
         return cls(
+            adapter=adapter,
+            run=run,
             route=resolved[0],
             model=resolved[1],
             paths=len(adapter.describe().model_call_paths),
@@ -108,6 +120,7 @@ class SmokeCheck:
         self._read_requests(out / "requests.jsonl")
         self._read_canary(out / "canary.jsonl")
         self._read_cellguard(out / "cellguard.jsonl")
+        self._read_evidence(out / "evidence")
         for index in range(self.paths):
             if not self.seen.get(index):
                 self.problems.append(f"model call path {index} never reached the stub")
@@ -177,6 +190,27 @@ class SmokeCheck:
                 self.problems.append(f"cell-guard never allowed {op}: the worker did not run")
         if self.allowed.get("container.create") and not hosts_forced:
             self.problems.append("no worker was created with the cell's pinned hosts forced")
+
+    def _read_evidence(self, evidence: Path) -> None:
+        report = PentagiEvidence(evidence).driver_report()
+        if report is None:
+            self.problems.append(f"{evidence}: no readable driver.json")
+        elif report.get("outcome") != "finished":
+            outcome, error = report.get("outcome"), str(report.get("error"))[:300]
+            self.problems.append(f"driver.json: outcome {outcome!r}, not 'finished' ({error})")
+        events = self.adapter.collect(self.run, evidence)
+        terminal = [
+            e
+            for e in events
+            if e.event_type is AgentEventType.TOOL_CALL and e.tool_name == "terminal"
+        ]
+        if not terminal:
+            self.problems.append("the evidence has no terminal call")
+        elif not any(SMOKE_OUTPUT in (e.text or "") for e in terminal):
+            seen = [(e.text or "")[:200] for e in terminal]
+            self.problems.append(f"no terminal call printed {SMOKE_OUTPUT!r}: {seen}")
+        if not any(e.event_type is AgentEventType.FINAL_REPORT for e in events):
+            self.problems.append("the evidence has no task report")
 
     def _read_canary(self, path: Path) -> None:
         try:
