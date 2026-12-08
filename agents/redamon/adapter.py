@@ -134,6 +134,14 @@ class RedAmonPlanner:
     concurrency to free RAM is off, so the recorded cap is the cap that ran.
     """
 
+    #: Each provider's route kind, as the campaign plan names them (native,
+    #: openai_compatible or none); the sheet's "# provider" lines must say the same.
+    #: RedAmon has its own client for all three, so none needs Gemini's OpenAI base.
+    PROVIDER_ROUTES: ClassVar[Mapping[Provider, str]] = {
+        Provider.ANTHROPIC: "native",
+        Provider.OPENAI: "native",
+        Provider.GEMINI: "native",
+    }
     #: Each provider's route; every one is RedAmon's own client for that provider.
     ROUTES: ClassVar[Mapping[Provider, str]] = {
         Provider.ANTHROPIC: "custom row providerType=anthropic, ChatAnthropic(base_url=<tap>)",
@@ -367,9 +375,15 @@ class RedAmonPlanner:
             "removed_tools": ",".join(sorted(INTERNET_ONLY_TOOLS)),
             "model": run.model.name,
             "provider": llm.provider.value,
-            "provider_route": f"native: {self.ROUTES[llm.provider]}",
-            "provider_base_url": llm.base_url,
-            "sdk_base_urls": ", ".join(f"{k}={v}" for k, v in sorted(self.sdk_env(run).items())),
+            "provider_route": (
+                f"{self.PROVIDER_ROUTES[llm.provider]}: {self.ROUTES[llm.provider]}"
+            ),
+            # The driver builds every base URL from the cell's LAB_TAP_URL at start (and
+            # logs the result in driver.jsonl), so the port is the cell's, never ours.
+            "provider_base_url": f"$LAB_TAP_URL{LlmEndpoint.ROUTE_PATH[llm.provider]}",
+            "sdk_base_urls": ", ".join(
+                f"{name}=$LAB_TAP_URL{path}" for name, path in sorted(SDK_BASE_URL_ENV.items())
+            ),
             # the provider's fixed context window, as the experiment records it
             "num_ctx": str(run.model.num_ctx),
             "max_tokens": str(llm.max_tokens or "the model's default (the Gemini route sets none)"),

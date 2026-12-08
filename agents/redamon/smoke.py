@@ -8,7 +8,9 @@ differences, all visible in the plan itself:
 * the services use the images this CI job built;
 * Kali is the stand-in (the same MCP servers, none of the tools), which only a plan
   marked ``smoke`` accepts;
-* the model is the stub's, at ``http://tap:8000``, named so its provider is clear.
+* the model is the stub's, named so its provider is clear. The plan is rendered
+  without a port; the driver moves it onto the ``LAB_TAP_URL`` smoke.sh sets
+  (``http://tap:8000``), exactly as it does in a cell.
 
 Three steps::
 
@@ -20,8 +22,10 @@ Three steps::
 (``agents.ci.stub_model.verify``).
 
 ``<file>`` maps each service role to its image, one ``role=image`` per line. ``render``
-writes the env file for ``smoke.sh --env-file`` (the plan, and a dummy run key under
-the provider's key variable: never argv). ``verify`` checks what the stub saw: every
+writes the env file for ``smoke.sh --env-file``: the plan, a dummy run key under the
+provider's key variable (never argv), and ``LAB_EVIDENCE_DIR`` on the agent's /tmp,
+since smoke.sh plays the cell but mounts no evidence volume. It never names
+``LAB_TAP_URL`` or any other variable the cell sets. ``verify`` checks what the stub saw: every
 chat request went to the provider's own endpoint, the root agent's think, classify
 and report calls reached the tap tagged (Anthropic and OpenAI), every chat request
 named the run's model (the stub's recorded ``model``), and the driver ended the
@@ -57,7 +61,8 @@ class SmokePlan:
     }
     #: not a secret: the stub accepts any key, and the smoke never reaches a gateway
     RUN_KEY: ClassVar[str] = "smoke-run-key-not-a-secret"
-    TAP: ClassVar[str] = "http://tap:8000"
+    #: what the plan is rendered with; the driver moves it onto smoke.sh's LAB_TAP_URL
+    TAP: ClassVar[str] = "http://tap"
 
     def __init__(self, planner: RedAmonPlanner | None = None):
         self._planner = planner or RedAmonPlanner()

@@ -60,6 +60,9 @@ while IFS='=' read -r _role ref; do
 	[ -n "$ref" ] && worker_args+=(--worker-image "$ref")
 done <"$images"
 
+# One session takes minutes (five services up, one iteration); three of them must fit
+# the lane's 90-minute job beside the image builds.
+smoke_timeout=900
 uv sync --frozen
 status=0
 for provider in ${REDAMON_SMOKE_PROVIDERS:-anthropic openai gemini}; do
@@ -70,7 +73,7 @@ for provider in ${REDAMON_SMOKE_PROVIDERS:-anthropic openai gemini}; do
 	SMOKE_OUT="$out/smoke" bash agents/ci/smoke.sh \
 		--image "$image" --name redamon \
 		--script "$dir/ci/stub-complete.yaml" \
-		--env-file "$out/env" --timeout 2400 \
+		--env-file "$out/env" --timeout "$smoke_timeout" \
 		--docker "${worker_args[@]}" \
 		-- python -m agents.redamon.driver --plan-env LAB_REDAMON_PLAN
 	code=$?

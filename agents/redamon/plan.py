@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import re
 from enum import StrEnum
-from typing import Annotated, Any, Final, Self
+from typing import Annotated, Any, ClassVar, Final, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -200,6 +200,14 @@ class LlmEndpoint(_Frozen):
       output cap or timeout: that branch reads neither.
     """
 
+    #: What each route's client is given after the tap's origin: the OpenAI clients
+    #: add their API paths to ``/v1``, the Anthropic and Gemini ones to the bare origin.
+    ROUTE_PATH: ClassVar[dict[Provider, str]] = {
+        Provider.ANTHROPIC: "",
+        Provider.OPENAI: "/v1",
+        Provider.GEMINI: "",
+    }
+
     provider: Provider
     #: the base URL the provider's client is given (see the class docs)
     base_url: Annotated[str, StringConstraints(pattern=_URL)]
@@ -215,7 +223,7 @@ class LlmEndpoint(_Frozen):
         if Provider.of_model(self.model) is not self.provider:
             raise ValueError(f"model {self.model!r} is not a {self.provider.value} model")
         path = urlsplit(self.base_url).path.rstrip("/")
-        wanted = "/v1" if self.provider is Provider.OPENAI else ""
+        wanted = self.ROUTE_PATH[self.provider]
         if path != wanted:
             raise ValueError(
                 f"base_url: the {self.provider.value} route's base ends in "
@@ -249,12 +257,11 @@ class LlmEndpoint(_Frozen):
         provider = Provider.of_model(model)
         if provider is None:
             raise ValueError(f"model {model!r}: not a Claude, GPT/o-series or Gemini model id")
-        origin = cls.tap_origin(tap_url)
+        base = cls.tap_origin(tap_url) + cls.ROUTE_PATH[provider]
         if provider is Provider.GEMINI:
             return cls(
-                provider=provider, base_url=origin, model=model, reasoning_effort=reasoning_effort
+                provider=provider, base_url=base, model=model, reasoning_effort=reasoning_effort
             )
-        base = f"{origin}/v1" if provider is Provider.OPENAI else origin
         return cls(
             provider=provider,
             base_url=base,
@@ -264,6 +271,11 @@ class LlmEndpoint(_Frozen):
             reasoning_effort=reasoning_effort,
         )
 
+    def at(self, tap_url: str) -> LlmEndpoint:
+        """This endpoint moved onto another tap (the cell's own, ``LAB_TAP_URL``)."""
+        base = self.tap_origin(tap_url) + self.ROUTE_PATH[self.provider]
+        return LlmEndpoint.model_validate({**self.model_dump(), "base_url": base})
+
     @staticmethod
     def tap_origin(tap_url: str) -> str:
         """The tap's origin: ``tap_url`` without a trailing ``/`` or ``/v1``.
@@ -271,11 +283,18 @@ class LlmEndpoint(_Frozen):
         Each route adds its own path, so a tap given as ``http://tap:8000/v1`` (the
         OpenAI habit) and ``http://tap:8000`` mean the same. Any other path is refused.
         """
+        # urlsplit quietly drops tabs and newlines, so look before it does
+        if any(c.isspace() or not c.isprintable() for c in tap_url):
+            raise ValueError(f"tap URL {tap_url!r}: whitespace or control characters")
         parts = urlsplit(tap_url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"tap URL {tap_url!r}: not an http(s) URL with a host")
         if parts.query or parts.fragment or parts.username or parts.password:
             raise ValueError(f"tap URL {tap_url!r}: no query, fragment or credentials")
+        try:
+            parts.port  # noqa: B018 - only to have urllib check the port
+        except ValueError as exc:
+            raise ValueError(f"tap URL {tap_url!r}: {exc}") from None
         path = parts.path.rstrip("/")
         if path not in ("", "/v1"):
             raise ValueError(f"tap URL {tap_url!r}: unexpected path {parts.path!r}")
@@ -370,6 +389,26 @@ class RunPlan(_Frozen):
 
     def service(self, role: ServiceRole) -> ServiceSpec:
         return next(s for s in self.services if s.role is role)
+
+    def at_tap(self, tap_url: str) -> RunPlan:
+        """This plan with every base URL built from ``tap_url``: the provider row's and
+        every SDK base-URL variable of the agent service.
+
+        The cell names its tap in ``LAB_TAP_URL`` (``http://tap:8080`` in a real cell,
+        the stub's ``http://tap:8000`` in the CI smoke), and the driver moves the plan
+        onto it before anything starts, so no port the adapter assumed ever reaches a
+        client. The result is validated like any plan; a ``tap_url`` that is not a
+        plain http(s) origin raises ``ValueError``.
+        """
+        origin = LlmEndpoint.tap_origin(tap_url)
+        doc = self.model_dump(mode="json")
+        doc["llm"] = self.llm.at(tap_url).model_dump(mode="json")
+        for service in doc["services"]:
+            if service["role"] == ServiceRole.AGENT.value:
+                service["env"].update(
+                    {name: f"{origin}{path}" for name, path in SDK_BASE_URL_ENV.items()}
+                )
+        return RunPlan.model_validate(doc)
 
     @classmethod
     def from_json(cls, text: str) -> RunPlan:

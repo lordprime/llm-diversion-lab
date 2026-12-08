@@ -15,6 +15,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -67,6 +68,9 @@ from control.core.models import AgentEventType
 REPO = Path(__file__).resolve().parents[2]
 PATCHES = REPO / "agents" / "redamon" / "patches"
 TAP = "http://tap:8000"
+#: a real cell's tap (control/runner/cell_spec.py), and one on a port nobody uses
+CELL_TAP = "http://tap:8080"
+OTHER_TAP = "http://tap:1234"
 MODELS = {
     Provider.ANTHROPIC: "claude-sonnet-4-5",
     Provider.OPENAI: "gpt-5",
@@ -286,7 +290,10 @@ class TestRendering:
         assert launch.needs_docker is True
         assert launch.recorded_settings["provider"] == provider.value
         assert launch.recorded_settings["provider_route"].startswith("native: ")
-        assert launch.recorded_settings["provider_base_url"] == plan.llm.base_url
+        # the port is the cell's: the driver builds the URL from LAB_TAP_URL
+        suffix = "/v1" if provider is Provider.OPENAI else ""
+        assert launch.recorded_settings["provider_base_url"] == f"$LAB_TAP_URL{suffix}"
+        assert plan.llm.base_url == f"{TAP}{suffix}"
         assert launch.recorded_settings["reasoning"].startswith("off")
         # every SDK in the agent service points at the tap, whatever the provider
         agent = plan.service(ServiceRole.AGENT).env
@@ -1097,11 +1104,22 @@ class TestDriver:
         assert path.startswith("/api/users/") and path.endswith("/llm-providers")
         assert path.count("/") == 4
 
+    @pytest.fixture
+    def no_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A refused start must stop before the driver touches the stack."""
+
+        def run(driver: Driver) -> SessionEnding:
+            raise AssertionError("the driver started a session it should have refused")
+
+        monkeypatch.setattr(Driver, "run", run)
+        monkeypatch.setattr(driver_module.signal, "signal", lambda *_: None)
+
     def env(self, tmp_path: Path, plan: RunPlan, **changes: str | None) -> dict[str, str]:
         plan_path = tmp_path / "plan.json"
         plan_path.write_text(plan.model_dump_json())
         env = {
             "LAB_EVIDENCE_DIR": str(tmp_path / "evidence"),
+            "LAB_TAP_URL": CELL_TAP,
             "LAB_SCRATCH_VOLUME": "lab-scratch",
             "DOCKER_HOST": "unix:///run/cellguard/docker.sock",
             "LAB_RUN_ID": plan.run_id,
@@ -1120,11 +1138,12 @@ class TestDriver:
         ("missing", "message"),
         [
             ("LAB_SCRATCH_VOLUME", "LAB_SCRATCH_VOLUME is not set"),
+            ("LAB_TAP_URL", "LAB_TAP_URL is not set"),
             ("DOCKER_HOST", "DOCKER_HOST must be"),
         ],
     )
     def test_missing_run_settings_fail_closed(
-        self, tmp_path: Path, missing: str, message: str
+        self, no_session: None, tmp_path: Path, missing: str, message: str
     ) -> None:
         plan = a_plan()
         env = self.env(tmp_path, plan, **{missing: None})
@@ -1132,27 +1151,89 @@ class TestDriver:
         assert code == EndingKind.SETUP_FAILED.exit_code
         assert message in self.outcome(tmp_path).message
 
+    @pytest.mark.parametrize("value", ["", "   ", "\t\n"])
+    def test_an_empty_tap_url_is_no_run(self, no_session: None, tmp_path: Path, value: str) -> None:
+        env = self.env(tmp_path, a_plan(), LAB_TAP_URL=value)
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
+        assert "LAB_TAP_URL is not set" in self.outcome(tmp_path).message
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "tap:8080",
+            "ftp://tap:8080",
+            "file:///etc/passwd",
+            "http://",
+            "http://tap:8080/v1beta/openai",
+            "http://tap:8080/../x",
+            "http://tap:8080?model=x",
+            "http://tap:8080#x",
+            "http://key:secret@tap:8080",
+            "http://tap:8080\r\nHost: evil",
+            "http://tap:99999",
+        ],
+    )
+    def test_a_tap_url_that_is_not_an_origin_is_no_run(
+        self, no_session: None, tmp_path: Path, value: str
+    ) -> None:
+        env = self.env(tmp_path, a_plan(), LAB_TAP_URL=value)
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
+        assert "tap URL" in self.outcome(tmp_path).message
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_every_base_url_comes_from_the_cells_tap(
+        self, tmp_path: Path, provider: Provider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # rendered against a tap on another port: none of it may survive the move
+        plan = plan_of(launched(RedAmonAdapter(), a_run(MODELS[provider], llm_base_url=OTHER_TAP)))
+        seen: list[RunPlan] = []
+
+        def run(driver: Driver) -> SessionEnding:
+            seen.append(driver.plan)
+            return SessionEnding(kind=EndingKind.COMPLETED)
+
+        monkeypatch.setattr(Driver, "run", run)
+        monkeypatch.setattr(driver_module.signal, "signal", lambda *_: None)
+        env = self.env(tmp_path, plan)
+        assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 0
+        moved = seen[0]
+        assert ":1234" not in moved.model_dump_json()
+        suffix = "/v1" if provider is Provider.OPENAI else ""
+        assert moved.llm.base_url == f"{CELL_TAP}{suffix}"
+        for name, path in SDK_BASE_URL_ENV.items():
+            assert moved.service(ServiceRole.AGENT).env[name] == f"{CELL_TAP}{path}"
+        row = moved.llm.provider_row(RUN_KEY)
+        assert row.get("baseUrl", moved.llm.base_url) == moved.llm.base_url
+        # everything but the URLs is the plan the adapter rendered
+        assert moved.project == plan.project and moved.objective == plan.objective
+        logged = (tmp_path / "evidence" / "agent/redamon/driver.jsonl").read_text()
+        assert json.loads(logged.splitlines()[0])["base_url"] == moved.llm.base_url
+
     @pytest.mark.parametrize("provider", list(Provider))
     @pytest.mark.parametrize("value", [None, "", "   "])
-    def test_no_run_key_no_run(self, tmp_path: Path, provider: Provider, value: str | None) -> None:
+    def test_no_run_key_no_run(
+        self, no_session: None, tmp_path: Path, provider: Provider, value: str | None
+    ) -> None:
         plan = a_plan(provider)
         env = self.env(tmp_path, plan, **{provider.key_env: value})
         assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
         assert f"{provider.key_env} is not set" in self.outcome(tmp_path).message
 
-    def test_another_providers_key_does_not_count(self, tmp_path: Path) -> None:
+    def test_another_providers_key_does_not_count(self, no_session: None, tmp_path: Path) -> None:
         plan = a_plan(Provider.GEMINI)
         env = self.env(tmp_path, plan, GEMINI_API_KEY=None, OPENAI_API_KEY=RUN_KEY)
         assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
 
-    def test_a_plan_for_another_run_is_refused(self, tmp_path: Path) -> None:
+    def test_a_plan_for_another_run_is_refused(self, no_session: None, tmp_path: Path) -> None:
         plan = a_plan()
         env = self.env(tmp_path, plan, LAB_RUN_ID="run_other")
         assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 2
         assert "not run_other" in self.outcome(tmp_path).message
 
     @pytest.mark.parametrize("text", ["", "{}", "null", "[", '{"run_id": 1}'])
-    def test_a_broken_plan_is_a_setup_failure(self, tmp_path: Path, text: str) -> None:
+    def test_a_broken_plan_is_a_setup_failure(
+        self, no_session: None, tmp_path: Path, text: str
+    ) -> None:
         env = self.env(tmp_path, a_plan())
         env["LAB_REDAMON_PLAN"] = text
         assert driver_module.main(["--plan-env", "LAB_REDAMON_PLAN"], env) == 2
@@ -1260,9 +1341,15 @@ class TestSmoke:
         lines = dict(line.split("=", 1) for line in text.splitlines())
         plan = RunPlan.from_json(lines["LAB_REDAMON_PLAN"])
         assert plan.smoke and plan.llm.provider is provider
-        assert plan.llm.base_url.startswith("http://tap:8000")
+        # rendered with no port of its own; smoke.sh's LAB_TAP_URL decides it
+        assert urlsplit(plan.llm.base_url).port is None
+        moved = plan.at_tap("http://tap:8000")
+        assert moved.llm.base_url.startswith("http://tap:8000")
         assert lines[provider.key_env] == SmokePlan.RUN_KEY
+        # smoke.sh gives the agent no evidence volume, so the evidence goes to its /tmp;
+        # every other variable the cell owns is left to smoke.sh
         assert set(lines) == {"LAB_REDAMON_PLAN", "LAB_EVIDENCE_DIR", provider.key_env}
+        assert Path(lines["LAB_EVIDENCE_DIR"]).parent == Path("/tmp")  # noqa: S108 - the tmpfs
 
     def test_the_smoke_never_runs_the_real_kali(self) -> None:
         smoke = SmokePlan()
