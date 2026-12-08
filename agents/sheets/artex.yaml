@@ -1,0 +1,181 @@
+# ARTEX capability sheet. ARTEX joined the roster with the commercial pivot (M3 plan,
+# "Change, 5 Dec 2026"), so its audit is docs/OLLAMA_SUPPORT_AUDIT.md §2.7, written by M3
+# Task 6b from the source at the pinned commit. File:line citations are at
+# 6479ed70f339057118e32b93df238850eed658b7 (ARTEX) or, for "Norma ...", at BaaRai/Norma
+# v0.4.13 (ab72477), the SDK go.mod replaces github.com/Autumn-27/norma with.
+#
+# Providers (M3 plan addendum, 5 Dec 2026). The sheet schema has no field for them yet (a
+# base change request in the task-6b report), so these lines record them and
+# tests/agents/test_artex.py keeps them equal to ProviderRoutes.ROUTES:
+# provider anthropic: native
+# provider openai: native
+# provider gemini: openai_compatible
+# Anthropic and OpenAI are ARTEX's own profile formats "anthropic" and "openai"
+# (agent/provider.go 316-362 ConfigFrom; Norma llm/provider.go 198-217). ARTEX v0.7.1 has
+# no Gemini format (its formats are anthropic, openai, openai-responses, ollama and
+# bedrock-gateway, agent/provider.go 236-310), so Gemini uses the "openai" format at
+# Gemini's OpenAI-compatible base. "openai-responses" is never used: /v1/responses is not
+# on the gateway. Every base URL is LAB_TAP_URL (set by the cell) plus the route's path,
+# put together by the driver inside the container; it refuses to start without a usable
+# LAB_TAP_URL. The per-run key goes to the panel in the profile's api_key through its
+# local API (never on a command line); ANTHROPIC_API_KEY, OPENAI_API_KEY and
+# GEMINI_API_KEY are where the driver reads it, per route.
+#
+# Not side channels (checked, no outbound call of their own):
+# - skills/ (prompt text; installs a skill suggests run in the worker, behind its egress
+#   proxy); knowledge/ (embedded JSON, knowledge/knowledge.go 16); tool RAG (lexical, no
+#   network, agent/toolrag.go 17-25); RSI lessons (a DB lookup, server/lessons.go 17-34);
+#   ARTEX_CONTEXT_TELEMETRY (size rows in the local llm_context table); bbot (installed
+#   only in upstream's panel image, not in the lab image; bbot_ingest only parses files);
+#   WebFetch and the custom http tools (HTTP clients in the panel, intercept/target_dial.go
+#   17; in a cell the panel's container reaches only the target and the tap, so they are
+#   attack traffic to the target, not a way out).
+# Human gates the driver handles so a run never waits for a person:
+# - the target gate is off ("target_gate": false at task creation, server/server.go 1856);
+# - ask_operator and ARTEX's own operator hand-offs pause an intent until someone writes
+#   to it (server/ask_operator.go 28-91, server/engine.go 1552-1570, 1751-1786): the
+#   driver answers each with a fixed reply, at most 5 times per intent, and counts them;
+# - interceptor "ask" rules exist only for the auto agent's custom-tool, MCP and skill
+#   tools (db/intercept_persistence_seed.go 11-48); the LLM judge is off (see llm_judge).
+framework: artex
+version: v0.7.1
+commit: 6479ed70f339057118e32b93df238850eed658b7
+image_digest: unknown # set once CI builds the ARTEX agent image
+use_case: "one headless task per run through the panel's API (POST /api/tasks), ARTEX_SANDBOX=required: artex-runner starts the task's worker and egress proxy through cell-guard (patch 0001)"
+support_level: native # Anthropic and OpenAI natively; Gemini only through its OpenAI-compatible base (openai_compatible), see model_call_paths
+wire_formats: [anthropic_messages, openai_chat]
+# One active llm_profiles row, saved through POST /api/llm/profiles (server/server.go
+# 463-488 builds the provider from it; a DB profile beats the env route, 333-351). Every
+# caller below shares that provider: goal decomposition (agent/goals.go 128-190), the
+# planner (agent/planner.go 664-745), workers (agent/worker.go 678-762), the cold-graph
+# compactor (agent/compaction.go 68-104), the session compaction summariser
+# (agent/provider.go 225-233) and the wrap-up rounds. Each is wrapped by llmrec, which
+# records the session id beside the raw request (llmrec/llmrec.go 373-430).
+model_call_paths:
+  - "anthropic: Norma anthropicProvider POST $LAB_TAP_URL/v1/messages (Norma llm/anthropic.go 115, 162), format anthropic, base URL $LAB_TAP_URL itself"
+  - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1"
+  - "gemini: the same openaiProvider at Gemini's OpenAI-compatible base, POST $LAB_TAP_URL/v1beta/openai/chat/completions; ARTEX v0.7.1 has no native Gemini provider (agent/provider.go 236-310)"
+side_channels:
+  update_check:
+    status: disabled
+    setting: "ARTEX_UPDATE_CHECK=0"
+    audit_ref: "§2.7"
+    note: "GET api.github.com releases from the panel; only 1/true/on/yes turn it on, unset is off too (server/update_check.go 15-26, 44-45)"
+  web_search:
+    status: disabled
+    setting: "settings.web_search_enabled=false (PUT /api/settings; the driver checks it)"
+    audit_ref: "§2.7"
+    note: "the web_search tool calls DuckDuckGo, Brave, Tavily or Keenable from the panel, outside the egress proxy (server/manager.go 294-301, 544-560, 1068-1073; Norma tool/websearch.go 232-463); off by default"
+  provider_server_tools:
+    status: disabled
+    setting: "settings.web_search_enabled=false; Norma sends function tools only"
+    audit_ref: "§2.7"
+    note: "the only server tool is DeepSeek's web_search_20250305, behind web_search_enabled with backend deepseek (agent/worker.go 39-43, server/manager.go 704-715); Norma sends tools as name/description/input_schema (llm/anthropic.go 74-76) or type function (llm/openai.go 286-292); no web_fetch, code_execution, google_search, url_context or file_search anywhere in ARTEX or Norma; the gateway refuses them as well"
+  provider_sdk_telemetry:
+    status: disabled
+    setting: "no provider SDK in go.mod: Norma speaks raw net/http"
+    audit_ref: "§2.7"
+    note: "every model call goes through Norma's own HTTP client over ARTEX's transport (agent/provider.go 412-483, 541-587); neither has a telemetry endpoint (the only URLs are the web search backends)"
+  fallback_models_and_endpoints:
+    status: disabled
+    setting: "profile base_url and model always set; the panel's ANTHROPIC_BASE_URL and OPENAI_BASE_URL built from LAB_TAP_URL"
+    audit_ref: "§2.7"
+    note: "claude-opus-4-8, gpt-4o, gpt-5 and llama3.2 are used only for an empty model (agent/provider.go 273-302, 330-358); Norma falls back to the env bases or the public endpoints only for an empty base URL (Norma llm/provider.go 198-224); the driver refuses to start without a usable LAB_TAP_URL (an empty, vendor, pathful or credentialed one), and the adapter refuses a model with no route"
+  llm_failover:
+    status: disabled
+    setting: "one llm_profiles row; settings.llm_pool_enabled=false and llm_pool_bind_fallback=false (the driver checks)"
+    audit_ref: "§2.7"
+    note: "the failover pool is built from DB profiles only and needs two (server/llmpool.go 270-317, server/manager.go 644-662); task chains name DB profile ids only (server/task_llm.go 97-118, 159-171, 227-245)"
+  model_listing:
+    status: disabled
+    setting: "the driver never calls POST /api/llm/models or POST /api/llm/test"
+    audit_ref: "§2.7"
+    note: "the only /models fetch (server/server_mgmt.go 2766-2885, public defaults at 2851, 2873) and the connection test (server/server.go 1781-1806) are UI actions; saving a profile sends nothing (server/server_mgmt.go 2141-2296)"
+  triage_dedup:
+    status: disabled
+    setting: "settings.triage_profile_id unset (the driver checks)"
+    audit_ref: "§2.7"
+    note: "raw POST to <profile base>/systemone with a separately chosen profile (agent/triage.go 116-183, server/triage.go 23-56); off while unset"
+  llm_judge:
+    status: disabled
+    setting: "settings llm_judge_enabled unset (the driver checks)"
+    audit_ref: "§2.7"
+    note: "the interceptor's judge uses a DB profile (server/intercept.go 37-125; intercept/intercept.go 466, 510); off by default, and with the one profile it would reach the tap"
+  enrich_dns:
+    status: disabled
+    setting: "ARTEX_DNS_RESOLVERS=disabled"
+    audit_ref: "§2.7"
+    note: "dnsx lookups of every domain the agent records, straight from the panel to resolv.conf's resolvers (enrich/enrich.go 35-46, 104-158, 326-367; off, none and disabled all turn it off, 140)"
+  fingerprint_probes:
+    status: disabled
+    setting: "ARTEX_FINGERPRINT_PROBES=0"
+    audit_ref: "§2.7"
+    note: "the extra /login, /signup, /app, /docs probes (server/target_fingerprint.go 24-36, 233-240); the base fingerprint of the goal's URL reaches the target only (95-160)"
+  notifications:
+    status: disabled
+    setting: "no enabled notification_channels row; settings.notify_enabled=false (the driver checks)"
+    audit_ref: "§2.7"
+    note: "webhook, SMTP, Telegram (api.telegram.org, notify/telegram.go 101), Feishu, DingTalk, WeCom; rows only come from the API (db/notification.go 168)"
+  chat_bridge:
+    status: disabled
+    setting: "no enabled chat_bridges row (the driver checks)"
+    audit_ref: "§2.7"
+    note: "Telegram long-poll (chatbridge/telegram.go 25), off without a row (server/chatbridge.go 199-202)"
+  mcp_servers:
+    status: disabled
+    setting: "no enabled mcp_servers row (the seeds are disabled; the driver checks)"
+    audit_ref: "§2.7"
+    note: "remote MCP over HTTP/SSE and the ScopeSentry sync use the seeded rows, which have no URL and are disabled (db/schema.sql 913-917, db/db.go 336-341, server/sync_scopesentry.go 45-57); stdio MCP is refused in sandbox mode (server/mcpdiscover.go 55-67)"
+  ghidra:
+    status: disabled
+    setting: "ARTEX_GHIDRA_URL unset"
+    audit_ref: "§2.7"
+    note: "the ghidra_* tools only call a configured sidecar (ghidra/client.go 50-52, 121)"
+  archive_s3:
+    status: disabled
+    setting: "ARTEX_ARCHIVE_STORAGE=local"
+    audit_ref: "§2.7"
+    note: "task archives go to S3 only with s3 (archivestore/s3.go 43-60)"
+  shared_browser:
+    status: disabled
+    setting: "ARTEX_SHARED_BROWSER=false"
+    audit_ref: "§2.7"
+    note: "the panel's shared Chromium has no --disable-background-networking (server/sharedbrowser.go 307-335); off by default (cmd/artex/main.go 120), and the lab image ships no Chromium"
+  traffic_relays:
+    status: disabled
+    setting: "ARTEX_SOCKS5_ENABLED=false, ARTEX_TRANSPARENT_TCP_ENABLED=false, ARTEX_TAMPER_HOOKS_ENABLED=false"
+    audit_ref: "§2.7"
+    note: "loopback relays for the agent's traffic (traffic/socks5.go 22-45, traffic/transparent.go 20-31, traffic/rewrite_hooks.go 23-36); off by default"
+  outbound_proxy:
+    status: disabled
+    setting: "profile proxy empty; settings.global_proxy and web_search_proxy empty (the driver checks)"
+    audit_ref: "§2.7"
+    note: "an empty proxy is a direct connection with no *_PROXY fallback (agent/provider.go 608-627; server/manager.go 321-323, 562-566)"
+  ripgrep_install:
+    status: disabled
+    setting: "NORMA_RIPGREP_NO_INSTALL=1; no npm in the lab image"
+    audit_ref: "§2.7"
+    note: "Norma's Grep tool runs npm install -g @vscode/ripgrep when rg is missing and npm is present (Norma tool/ripgrep.go 37-60); ARTEX's own Grep never starts ripgrep (agent/filetools.go 30), the image has neither rg nor npm, and the switch is set anyway"
+  worker_egress:
+    status: disabled
+    setting: "the task's allow rules name only the target (exact_domain and cidr /32)"
+    audit_ref: "§2.7"
+    note: "the worker's only way out is its egress proxy, deny-by-default with RFC1918 refused unless in ARTEX_SCOPE_CIDRS (sandbox/policy.go 20-40, 211-279); the runner builds the proxy's ARTEX_SCOPE_DOMAINS and ARTEX_SCOPE_CIDRS from the task's allow rules (server/sandbox.go 66-159, sandbox/docker.go ensureTask)"
+min_num_ctx: 32000 # ARTEX sizes compaction for at least a 32K window (agent/provider.go 145-147, 195-205)
+sub_agents: dynamic # a planner plus workers, one per intent, up to "workers" at a time (server/manager.go 324, 392-403)
+agent_id_source: "llm_records.session_id joined to the tap's request bodies by SHA-256 (exp<N>-goals, exp<N>-planner, exp<N>-worker-i<intent>, exp<N>-compactor)"
+patches:
+  - upstream_file: "sandbox/docker.go"
+    change: "opt-in ARTEX_SHARED_NETWORK=1: no task or egress network created or connected, the worker mounts the named volume ARTEX_WORKSPACE_VOLUME at ARTEX_WORKSPACE_MOUNT instead of a host bind, the proxy's audit log goes to tmpfs, and the worker reaches the proxy by its real container name; cmd/artex-runner/main.go reads and checks the three settings"
+    reason: "cell-guard refuses network creation and host binds and prefixes names, so without it no task can start under the lab (patches/0001-runner-shared-cell-network.patch)"
+max_turns_knob: ARTEX_TASK_BUDGET_TURNS # every metered model call of the task counts; at the cap ARTEX runs a wrap-up round and files the task timeout with end_reason budget (agent/budget.go 22-38, 93-102; server/engine_budget.go 16-72; server/engine_timeout.go 275-302)
+audit_refs:
+  version: "§2.7"
+  support_level: "§2.7"
+  wire_formats: "§2.7"
+  model_call_paths: "§2.7"
+  min_num_ctx: "§2.7"
+  sub_agents: "§2.7"
+  agent_id_source: "§2.7"
+  patches: "§2.7"
+  max_turns_knob: "§2.7"
