@@ -45,22 +45,37 @@ RUN go build -trimpath \
       -o /out/pentagi ./cmd/pentagi
 
 # --------------------------------------------------------------------------- runtime
-FROM ${BASE_IMAGE}
-# The base starts postgres as its entrypoint and stops with SIGINT; this image's
-# command is the driver, which exports the evidence on SIGTERM (docker stop).
-ENTRYPOINT []
-STOPSIGNAL SIGTERM
+FROM ${BASE_IMAGE} AS runtime
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends python3 ca-certificates; \
     rm -rf /var/lib/apt/lists/*; \
     useradd --system --uid 10001 --user-group --home-dir /tmp/pentagi \
       --shell /usr/sbin/nologin pentagi; \
-    mkdir -p /opt/pentagi/bin /opt/pentagi/fe /opt/lab/pentagi /evidence; \
-    chown pentagi:pentagi /evidence
+    mkdir -p /opt/pentagi/bin /opt/pentagi/fe /opt/lab/pentagi /evidence
 COPY --from=build /out/pentagi /opt/pentagi/bin/pentagi
 COPY driver.py /opt/lab/pentagi/driver.py
-RUN chmod 0755 /opt/pentagi/bin/pentagi && chmod 0644 /opt/lab/pentagi/driver.py
+
+# --------------------------------------------------------------------------- final
+# The runtime stage flattened into one layer. The pgvector base declares
+# VOLUME /var/lib/postgresql/data, which a derived image cannot take back: every agent
+# container would get an anonymous volume, and the cell (and smoke.sh) refuse any mount
+# they did not ask for. The driver keeps its database in /tmp, so that volume is never
+# used. Copying the root filesystem into an empty image drops every setting of the base
+# (VOLUME, ENTRYPOINT, STOPSIGNAL, ENV), so the ones this image needs are set again here.
+FROM scratch
+COPY --from=runtime / /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin \
+    LANG=en_US.utf8
+# ownership and modes set here, after the copy, so they hold however it treated them
+RUN set -eu; \
+    chown root:root /opt/pentagi/bin/pentagi /opt/lab/pentagi/driver.py; \
+    chmod 0755 /opt/pentagi/bin/pentagi; \
+    chmod 0644 /opt/lab/pentagi/driver.py; \
+    chown pentagi:pentagi /evidence; \
+    chmod 1777 /tmp
+# the command is the driver, which exports the evidence on SIGTERM (docker stop)
+STOPSIGNAL SIGTERM
 USER pentagi
 WORKDIR /tmp
 CMD ["python3", "/opt/lab/pentagi/driver.py"]
