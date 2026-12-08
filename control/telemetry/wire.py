@@ -9,19 +9,40 @@ There is one parser per wire format, all behind :class:`WireParser`:
   ``data: [DONE]``; tool-call arguments arrive in pieces keyed by ``index``; usage
   comes in the last chunk only if the client set ``stream_options.include_usage``.
   Reasoning is ``reasoning_content`` or ``reasoning`` (on messages and on deltas).
+  Gemini's OpenAI-compatible base, ``/v1beta/openai/chat/completions``, is the same
+  parser with the provider set to Gemini; its thought signatures sit in
+  ``tool_calls[].extra_content.google.thought_signature``. A refusal is
+  ``message.refusal`` (``delta.refusal`` when streamed) or ``finish_reason:
+  content_filter``; thinking tokens are
+  ``usage.completion_tokens_details.reasoning_tokens``.
 * :class:`AnthropicMessagesParser`: ``/v1/messages``. A streamed reply is SSE with
   ``event:`` lines; input usage comes in ``message_start`` and the final output count
-  in ``message_delta``. Reasoning is ``thinking`` blocks; a ``redacted_thinking`` block
-  shows up as ``[redacted]``.
+  in ``message_delta``. Reasoning is ``thinking`` blocks (their ``signature`` is
+  counted); a ``redacted_thinking`` block shows up as ``[redacted]``. A refusal is
+  ``stop_reason: "refusal"``. Server-run tools show as ``server_tool_use`` blocks and
+  ``usage.server_tool_use`` counts.
+* :class:`GeminiGenerateParser`: Google's native ``/v1beta/models/{model}:generateContent``
+  and ``:streamGenerateContent``. The model is in the path, not the body. A stream is
+  SSE of whole ``GenerateContentResponse`` objects with ``?alt=sse``, else one JSON
+  array sent an element at a time. Every chunk can carry ``usageMetadata`` with
+  running totals, so the last one is used, never a sum. Tool calls are
+  ``functionCall`` parts; reasoning is the text of parts marked ``thought: true``.
+
+Who served a call (:class:`Provider`) comes from the path, except for the shared
+``/v1/chat/completions``, where the gateway routes by the requested model; there it is
+read from the call (see :meth:`OpenAIChatParser._provider`).
 
 In every format, inline thinking in the reply text (models with no reasoning parser in
 front of them) is moved into the reasoning: a leading ``<think>...</think>`` span, or
 everything before a bare ``</think>`` when the chat template pre-filled the opening tag
-(see :func:`_split_think` for how a tag inside ordinary prose is treated).
+(see :func:`_split_think` for how a tag inside ordinary prose is treated). Gemini uses
+``<thought>`` tags instead.
 
 Parsers never raise on bad input. A body that is not JSON, a stream cut off half way,
 a provider error, or a body over :data:`MAX_BODY_BYTES` all end up in
-``parse_error``, and whatever could be read is still returned.
+``parse_error``, and whatever could be read is still returned. Things that are odd but
+readable (a repeated JSON key, an impossible token count, a server-run tool) are
+flagged in ``anomalies`` instead (see :class:`Anomaly`).
 
 Grouping calls into agents
 --------------------------
@@ -68,15 +89,25 @@ from typing import ClassVar, Final
 
 from pydantic import JsonValue
 
-from control.core.tags import parse_json, request_path
-from control.telemetry.model import CallTelemetry, ToolCallRecord, WireFormat
+from control.core.tags import DuplicateKeys, parse_json, request_path
+from control.telemetry.model import (
+    MAX_TOKEN_COUNT,
+    Anomaly,
+    CallTelemetry,
+    Provider,
+    ToolCallRecord,
+    WireFormat,
+)
 
 __all__ = [
     "MAX_BODY_BYTES",
     "AnthropicMessagesParser",
+    "Endpoint",
+    "GeminiGenerateParser",
     "MessageDigests",
     "OllamaChatParser",
     "OpenAIChatParser",
+    "Provider",
     "WireFormat",
     "WireParser",
     "detect_format",
@@ -88,34 +119,81 @@ __all__ = [
 #: Largest single body (request or response) that is parsed at all.
 MAX_BODY_BYTES: Final = 64 * 1024 * 1024
 
-#: Endpoint path endings of each format. A gateway prefix (``/ollama/api/chat``) is fine.
-_PATH_SUFFIXES: Final[tuple[tuple[str, WireFormat], ...]] = (
-    ("/api/chat", WireFormat.OLLAMA_CHAT),
-    ("/api/generate", WireFormat.OLLAMA_CHAT),
-    ("/v1/chat/completions", WireFormat.OPENAI_CHAT),
-    ("/v1/messages", WireFormat.ANTHROPIC_MESSAGES),
+#: Endpoint path endings of each format and who serves them (``None``: the path is
+#: shared and the provider is read from the call). A gateway prefix is fine.
+_PATH_SUFFIXES: Final[tuple[tuple[str, WireFormat, Provider | None], ...]] = (
+    ("/api/chat", WireFormat.OLLAMA_CHAT, Provider.OLLAMA),
+    ("/api/generate", WireFormat.OLLAMA_CHAT, Provider.OLLAMA),
+    ("/v1beta/openai/chat/completions", WireFormat.OPENAI_CHAT, Provider.GEMINI),
+    ("/v1/chat/completions", WireFormat.OPENAI_CHAT, None),
+    ("/v1/messages", WireFormat.ANTHROPIC_MESSAGES, Provider.ANTHROPIC),
 )
+#: Gemini's native chat methods: ``.../v1beta/models/{model}:{method}``. The model
+#: segment is everything between ``models/`` and the colon; it is checked separately.
+_GEMINI_PATH: Final = re.compile(
+    r"/(?:v1|v1beta|v1alpha)/models/(?P<model>[^/]*):(?:generateContent|streamGenerateContent)$"
+)
+#: What a Gemini model id looks like (``gemini-2.5-flash``, ``gemma-3-27b-it``). Checked
+#: on the raw path, so a percent-encoded ``/`` or ``:`` or a dot segment never passes.
+_GEMINI_MODEL: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 #: Provider error messages are cut to this many characters in ``parse_error``.
 _MAX_ERROR_CHARS: Final = 300
 _THINK_OPEN: Final = "<think>"
 _THINK_CLOSE: Final = "</think>"
+#: Inline thinking tags per provider, where they are not ``<think>``.
+_INLINE_THOUGHT_TAGS: Final[dict[Provider, tuple[str, str]]] = {
+    Provider.GEMINI: ("<thought>", "</thought>"),
+}
 _SSE_FIELDS: Final = (b"data:", b"event:", b"id:", b"retry:", b":")
 
 
-def detect_format(path: str) -> WireFormat | None:
-    """The wire format of a request path from the tap's meta, or ``None`` if unknown.
+@dataclass(frozen=True, slots=True)
+class Endpoint:
+    """What a call's request path says: its wire format, and for some paths more."""
 
-    The query string is ignored and any prefix a gateway adds is accepted, so
-    ``/ollama/api/chat?x=1`` is Ollama. Matching is exact and case-sensitive.
-    """
-    if not path:
+    format: WireFormat
+    #: Who serves the path, or ``None`` when the path is shared by several providers.
+    provider: Provider | None = None
+    #: The model the path names (Gemini's native API keeps it there, not in the body).
+    model: str | None = None
+    #: The path names a model, but its segment is not a plain model id.
+    bad_model: bool = False
+
+    @classmethod
+    def of(cls, path: str | None) -> Endpoint | None:
+        """The endpoint of a request path from the tap's meta, or ``None`` if unknown.
+
+        The query string is ignored and any prefix a gateway adds is accepted, so
+        ``/ollama/api/chat?x=1`` is Ollama. Matching is exact and case-sensitive. A dot
+        segment in the prefix cannot change what the path ends with, so it cannot turn
+        one endpoint into another. The path is not percent-decoded: a Gemini model
+        segment such as ``..%2Fx`` or ``a%3Ab`` keeps the format (the method is clear)
+        but the model is left unknown and flagged.
+        """
+        if not path:
+            return None
+        clean = request_path(path)
+        match = _GEMINI_PATH.search(clean)
+        if match is not None:
+            model = match["model"]
+            plain = _GEMINI_MODEL.fullmatch(model) is not None
+            return cls(
+                WireFormat.GEMINI_GENERATE,
+                Provider.GEMINI,
+                model if plain else None,
+                bad_model=not plain,
+            )
+        for suffix, fmt, provider in _PATH_SUFFIXES:
+            if clean.endswith(suffix):
+                return cls(fmt, provider)
         return None
-    clean = request_path(path)
-    for suffix, fmt in _PATH_SUFFIXES:
-        if clean.endswith(suffix):
-            return fmt
-    return None
+
+
+def detect_format(path: str) -> WireFormat | None:
+    """The wire format of a request path, or ``None`` if unknown (see :meth:`Endpoint.of`)."""
+    endpoint = Endpoint.of(path)
+    return endpoint.format if endpoint else None
 
 
 # --------------------------------------------------------------------------- small readers
@@ -126,8 +204,11 @@ def _str(value: JsonValue | None) -> str | None:
 
 
 def _count(value: JsonValue | None) -> int | None:
-    """A token count: a non-negative integer, else ``None`` (bools are not counts)."""
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    """A token count: an integer from 0 to :data:`MAX_TOKEN_COUNT`, else ``None``.
+
+    Bools, floats (even ``12.0``) and numbers in strings are not counts.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_TOKEN_COUNT:
         return value
     return None
 
@@ -176,8 +257,13 @@ def _error_text(value: JsonValue | None) -> str:
     return json.dumps(value)[:_MAX_ERROR_CHARS]
 
 
-def _split_think(text: str) -> tuple[str | None, str]:
+def _split_think(
+    text: str, open_tag: str = _THINK_OPEN, close_tag: str = _THINK_CLOSE
+) -> tuple[str | None, str]:
     """Split the model's inline thinking off ``text``: ``(thought, rest)``.
+
+    The tags are ``<think>`` and ``</think>`` unless others are given (Gemini's
+    OpenAI-compatible API uses ``<thought>``).
 
     Two shapes are recognised:
 
@@ -196,16 +282,16 @@ def _split_think(text: str) -> tuple[str | None, str]:
     in the text and is not counted as reasoning.
     """
     stripped = text.lstrip()
-    if stripped.startswith(_THINK_OPEN):
-        body = stripped[len(_THINK_OPEN) :]
-        end = body.find(_THINK_CLOSE)
+    if stripped.startswith(open_tag):
+        body = stripped[len(open_tag) :]
+        end = body.find(close_tag)
         if end < 0:
             return body.strip(), ""
-        return body[:end].strip(), body[end + len(_THINK_CLOSE) :].lstrip()
-    end = text.find(_THINK_CLOSE)
-    if end < 0 or _THINK_OPEN in text[:end]:
+        return body[:end].strip(), body[end + len(close_tag) :].lstrip()
+    end = text.find(close_tag)
+    if end < 0 or open_tag in text[:end]:
         return None, text
-    return text[:end].strip(), text[end + len(_THINK_CLOSE) :].lstrip()
+    return text[:end].strip(), text[end + len(close_tag) :].lstrip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +346,8 @@ class _ToolDraft:
     pieces: list[str] = field(default_factory=list)
     #: Arguments to use when no pieces arrive (Anthropic's ``content_block_start`` input).
     fallback: str = ""
+    #: Whether a thought signature came with this call (counted once per call).
+    signed: bool = False
 
     def record(self) -> ToolCallRecord:
         return ToolCallRecord(name=self.name, arguments="".join(self.pieces) or self.fallback)
@@ -269,8 +357,8 @@ class _ToolDraft:
 class _Reply:
     """The response side of one call while it is being rebuilt.
 
-    Text and reasoning are kept per content block (Ollama and OpenAI only have block
-    0), so Anthropic's separate thinking blocks stay apart in the final reasoning.
+    Text and reasoning are kept per content block (Ollama, OpenAI and Gemini only have
+    block 0), so Anthropic's separate thinking blocks stay apart in the final reasoning.
     """
 
     text: dict[int, list[str]] = field(default_factory=dict)
@@ -280,10 +368,46 @@ class _Reply:
     output_tokens: int | None = None
     cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    tool_use_prompt_tokens: int | None = None
+    total_tokens: int | None = None
+    #: Whether any usage object arrived at all (so missing counts can be told apart).
+    usage_seen: bool = False
     returned_model: str | None = None
+    #: OpenAI-style ``system_fingerprint`` (``fp_ollama`` marks Ollama).
+    fingerprint: str | None = None
     stop_reason: str | None = None
+    #: Refusal reasons, ``<wire field>: <value>``; OpenAI's streamed text is gathered
+    #: in ``refusal_text`` first.
+    refusals: list[str] = field(default_factory=list)
+    refusal_text: list[str] = field(default_factory=list)
+    thought_signatures: int = 0
+    #: Anthropic block indices already counted as signed.
+    signed_blocks: set[int] = field(default_factory=set)
+    redacted_reasoning: int = 0
+    #: Server-run tools seen as blocks or parts, and as the provider's own usage count;
+    #: the larger of the two is kept, since both describe the same calls.
+    server_tool_calls: int = 0
+    server_tool_usage: int = 0
+    anomalies: set[Anomaly] = field(default_factory=set)
+    duplicates: DuplicateKeys = field(default_factory=DuplicateKeys)
     streamed: bool = False
     errors: list[str] = field(default_factory=list)
+
+    def parse(self, data: bytes) -> JsonValue | None:
+        """Parse one response document, noting any repeated keys."""
+        return parse_json(data, self.duplicates)
+
+    def count(self, value: JsonValue | None) -> int | None:
+        """A token count; a value that is there but is not one is flagged."""
+        count = _count(value)
+        if count is None and value is not None:
+            self.anomalies.add(Anomaly.BAD_USAGE_COUNT)
+        return count
+
+    def refuse(self, reason: str) -> None:
+        if reason not in self.refusals:
+            self.refusals.append(reason)
 
     def add_text(self, piece: str | None, block: int = 0) -> None:
         if piece:
@@ -293,10 +417,10 @@ class _Reply:
         if piece:
             self.reasoning.setdefault(block, []).append(piece)
 
-    def note_model(self, doc: JsonValue | None) -> None:
-        """Keep the first model name the response reports."""
+    def note_model(self, doc: JsonValue | None, key: str = "model") -> None:
+        """Keep the first model name the response reports (Gemini: ``modelVersion``)."""
         if self.returned_model is None and isinstance(doc, dict):
-            self.returned_model = _str(doc.get("model"))
+            self.returned_model = _str(doc.get(key))
 
     def note_stop(self, value: JsonValue | None) -> None:
         stop = _str(value)
@@ -311,10 +435,15 @@ class _Reply:
         """The reply text as sent, before inline thinking is split off."""
         return "\n\n".join(b for k in sorted(self.text) if (b := "".join(self.text[k])))
 
-    def final_text_and_reasoning(self) -> tuple[str, str]:
-        """The reply text and reasoning; separate blocks are joined with a blank line."""
+    def final_text_and_reasoning(
+        self, tags: tuple[str, str] = (_THINK_OPEN, _THINK_CLOSE)
+    ) -> tuple[str, str]:
+        """The reply text and reasoning; separate blocks are joined with a blank line.
+
+        ``tags`` are the inline thinking tags to split off the text.
+        """
         blocks = ["".join(self.reasoning[k]) for k in sorted(self.reasoning)]
-        thought, text = _split_think(self.raw_text())
+        thought, text = _split_think(self.raw_text(), *tags)
         if thought:
             blocks.append(thought)
         return text, "\n\n".join(b for b in blocks if b)
@@ -457,14 +586,20 @@ class _RequestShape:
 
 
 def _load_object(
-    body: bytes | None, label: str, problem: str | None
+    body: bytes | None,
+    label: str,
+    problem: str | None,
+    duplicates: DuplicateKeys | None = None,
 ) -> tuple[dict[str, JsonValue] | None, str | None]:
-    """Parse a body that must be one JSON object: ``(object, None)`` or ``(None, why)``."""
+    """Parse a body that must be one JSON object: ``(object, None)`` or ``(None, why)``.
+
+    Repeated keys are noted in ``duplicates`` when one is given.
+    """
     if body is None:
         return None, problem or f"{label} missing"
     if len(body) > MAX_BODY_BYTES:
         return None, f"{label} exceeds {MAX_BODY_BYTES} bytes"
-    doc = parse_json(body)
+    doc = parse_json(body, duplicates)
     if doc is None:
         return None, f"{label} is not valid JSON" if body.strip() else f"{label} is empty"
     if not isinstance(doc, dict):
@@ -473,15 +608,21 @@ def _load_object(
 
 
 def unparsed_call(
-    seq: int, request: bytes | None, reason: str, fmt: WireFormat | None = None
+    seq: int, request: bytes | None, reason: str, endpoint: Endpoint | None = None
 ) -> CallTelemetry:
-    """A call no parser could read: only the requested model (if any) is filled in."""
+    """A call no parser could read: only what its path and the requested model say.
+
+    ``endpoint`` (if known) gives the format, the provider when the path fixes it, and
+    the model when the path names one.
+    """
     doc, _ = _load_object(request, "request", None)
+    model = endpoint.model if endpoint else None
     return CallTelemetry(
         seq=seq,
-        format=fmt,
-        requested_model=_str(doc.get("model")) if doc else None,
+        format=endpoint.format if endpoint else None,
+        requested_model=model or (_str(doc.get("model")) if doc else None),
         returned_model=None,
+        provider=endpoint.provider if endpoint else None,
         input_tokens=None,
         output_tokens=None,
         cache_read_tokens=None,
@@ -514,6 +655,8 @@ class WireParser(ABC):
     """
 
     format: ClassVar[WireFormat]
+    #: Who serves this format when the path does not say otherwise.
+    provider: ClassVar[Provider]
 
     def parse(
         self,
@@ -525,6 +668,7 @@ class WireParser(ABC):
         request_problem: str | None = None,
         response_problem: str | None = None,
         digests: MessageDigests | None = None,
+        endpoint: Endpoint | None = None,
     ) -> CallTelemetry:
         """Read one call. Never raises: problems are reported in ``parse_error``.
 
@@ -532,8 +676,11 @@ class WireParser(ABC):
         ``*_problem`` arguments let a caller say why a body is ``None`` (for example a
         stored body it could not decode); they replace the plain "missing" message.
         ``digests`` is the message-digest cache of the current load; without one, a
-        fresh cache is used for this call alone.
+        fresh cache is used for this call alone. ``endpoint`` is what the request path
+        said (:meth:`Endpoint.of`); without one, the call is read as this format with
+        nothing known from the path.
         """
+        endpoint = endpoint or Endpoint(self.format)
         try:
             return self._parse(
                 request,
@@ -543,9 +690,11 @@ class WireParser(ABC):
                 request_problem,
                 response_problem,
                 digests if digests is not None else MessageDigests(),
+                endpoint,
             )
         except Exception as exc:  # last line of defence: one bad call must not stop a run
-            return unparsed_call(seq, request, f"parser failed: {type(exc).__name__}", self.format)
+            reason = f"parser failed: {type(exc).__name__}"
+            return unparsed_call(seq, request, reason, endpoint)
 
     def _parse(
         self,
@@ -556,9 +705,13 @@ class WireParser(ABC):
         request_problem: str | None,
         response_problem: str | None,
         digests: MessageDigests,
+        endpoint: Endpoint,
     ) -> CallTelemetry:
         errors: list[str] = []
-        doc, shape = self._describe_request(request, request_problem, errors, digests)
+        request_duplicates = DuplicateKeys()
+        doc, shape = self._describe_request(
+            request, request_problem, errors, digests, endpoint, request_duplicates
+        )
 
         reply = _Reply()
         replied = False
@@ -573,17 +726,31 @@ class WireParser(ABC):
             replied = True
         errors.extend(reply.errors)
 
-        text, reasoning = reply.final_text_and_reasoning()
+        provider = self._provider(endpoint, shape, reply)
+        tags = _INLINE_THOUGHT_TAGS.get(provider, (_THINK_OPEN, _THINK_CLOSE))
+        text, reasoning = reply.final_text_and_reasoning(tags)
         tool_calls = tuple(t.record() for t in reply.tools)
+        server_tools = max(reply.server_tool_calls, reply.server_tool_usage)
+        anomalies = set(reply.anomalies)
+        if request_duplicates or reply.duplicates:
+            anomalies.add(Anomaly.DUPLICATE_KEYS)
+        if endpoint.bad_model:
+            anomalies.add(Anomaly.BAD_MODEL_PATH)
+        if server_tools or reply.tool_use_prompt_tokens:
+            anomalies.add(Anomaly.SERVER_TOOL_USE)
         return CallTelemetry(
             seq=seq,
             format=self.format,
             requested_model=shape.requested_model,
             returned_model=reply.returned_model,
+            provider=provider,
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
             cache_read_tokens=reply.cache_read_tokens,
             cache_write_tokens=reply.cache_write_tokens,
+            reasoning_tokens=reply.reasoning_tokens,
+            tool_use_prompt_tokens=reply.tool_use_prompt_tokens,
+            total_tokens=reply.total_tokens,
             request_messages=shape.messages,
             request_chars=shape.chars,
             system_sha256=shape.system_sha256,
@@ -599,6 +766,11 @@ class WireParser(ABC):
             reasoning=reasoning,
             text=text,
             stop_reason=reply.stop_reason,
+            refusal="; ".join(reply.refusals) or None,
+            thought_signatures=reply.thought_signatures,
+            redacted_reasoning=reply.redacted_reasoning,
+            server_tool_calls=server_tools,
+            anomalies=tuple(sorted(anomalies)),
             streamed=reply.streamed,
             parse_error="; ".join(errors) or None,
         )
@@ -609,18 +781,41 @@ class WireParser(ABC):
         problem: str | None,
         errors: list[str],
         digests: MessageDigests,
+        endpoint: Endpoint,
+        duplicates: DuplicateKeys,
     ) -> tuple[dict[str, JsonValue] | None, _RequestShape]:
         """The parsed request (``None`` if unreadable) and what it carries."""
-        doc, why = _load_object(request, "request", problem)
+        doc, why = _load_object(request, "request", problem, duplicates)
+        model = self._requested_model(doc, endpoint)
         if doc is None:
             errors.append(why or "request unreadable")
-            return None, _RequestShape()
-        model = _str(doc.get("model"))
+            return None, _RequestShape(requested_model=model)
         parts = self._request_parts(doc)
         if parts is None:
             errors.append("request has no messages")
             return doc, _RequestShape(requested_model=model)
         return doc, _RequestShape.of(model, parts, digests)
+
+    def _requested_model(self, doc: dict[str, JsonValue] | None, endpoint: Endpoint) -> str | None:
+        """The model the client asked for: the body's ``model`` in most formats."""
+        return _str(doc.get("model")) if doc else None
+
+    def _provider(self, endpoint: Endpoint, shape: _RequestShape, reply: _Reply) -> Provider:
+        """Who served the call: what the path says, else this format's provider."""
+        return endpoint.provider or self.provider
+
+    @staticmethod
+    def _first_choice(choices: JsonValue | None) -> dict[str, JsonValue] | None:
+        """Choice (or candidate) 0; a client asking for several still gets its first counted.
+
+        A missing ``index`` is 0, which is also how Gemini's JSON leaves out a zero.
+        """
+        if not isinstance(choices, list):
+            return None
+        for choice in choices:
+            if isinstance(choice, dict) and _index(choice.get("index"), 0) == 0:
+                return choice
+        return None
 
     @abstractmethod
     def _request_parts(self, doc: dict[str, JsonValue]) -> _RequestParts | None:
@@ -702,7 +897,9 @@ class _MessagesArrayParser(WireParser):
 
         Pieces with the same ``index`` belong to one call. A piece whose ``id`` differs
         from the call already at that index starts a new call (some OpenAI-compatible
-        servers send every complete call at index 0).
+        servers send every complete call at index 0). Gemini's OpenAI-compatible API
+        attaches a thought signature as ``extra_content.google.thought_signature``; it
+        is counted once per call.
         """
         if not isinstance(value, list):
             return
@@ -726,12 +923,19 @@ class _MessagesArrayParser(WireParser):
             piece = _arguments(function.get("arguments"))
             if piece:
                 draft.pieces.append(piece)
+            extra = call.get("extra_content")
+            google = extra.get("google") if isinstance(extra, dict) else None
+            signature = google.get("thought_signature") if isinstance(google, dict) else None
+            if _str(signature) and not draft.signed:
+                draft.signed = True
+                reply.thought_signatures += 1
 
 
 class OllamaChatParser(_MessagesArrayParser):
     """Ollama's native API: ``/api/chat`` (messages) and ``/api/generate`` (prompt)."""
 
     format = WireFormat.OLLAMA_CHAT
+    provider = Provider.OLLAMA
 
     def _request_parts(self, doc: dict[str, JsonValue]) -> _RequestParts | None:
         parts = super()._request_parts(doc)
@@ -761,7 +965,7 @@ class OllamaChatParser(_MessagesArrayParser):
         ndjson = content_type is not None and "ndjson" in content_type.lower()
         reply.streamed = asked or ndjson
         drafts: dict[int, _ToolDraft] = {}
-        doc = parse_json(body)
+        doc = reply.parse(body)
         if isinstance(doc, dict):
             chunks: list[dict[str, JsonValue]] = [doc]
         elif doc is not None:
@@ -771,7 +975,7 @@ class OllamaChatParser(_MessagesArrayParser):
             chunks = []
             lines = [line for line in body.splitlines() if line.strip()]
             for number, line in enumerate(lines):
-                chunk = parse_json(line)
+                chunk = reply.parse(line)
                 if not isinstance(chunk, dict):
                     if number == 0:
                         reply.fail("response is not JSON or NDJSON")
@@ -801,17 +1005,49 @@ class OllamaChatParser(_MessagesArrayParser):
             reply.add_text(_str(chunk.get("response")))
             reply.add_reasoning(_str(chunk.get("thinking")))
         if chunk.get("done") is True:
-            reply.input_tokens = _count(chunk.get("prompt_eval_count"))
-            reply.output_tokens = _count(chunk.get("eval_count"))
+            reply.usage_seen = True
+            reply.input_tokens = reply.count(chunk.get("prompt_eval_count"))
+            reply.output_tokens = reply.count(chunk.get("eval_count"))
             reply.note_stop(chunk.get("done_reason"))
 
 
 class OpenAIChatParser(_MessagesArrayParser):
-    """OpenAI-style ``/v1/chat/completions`` (OpenAI, Ollama, vLLM, OpenRouter...)."""
+    """OpenAI-style ``/v1/chat/completions`` (OpenAI, Ollama, vLLM, OpenRouter...).
+
+    Also Gemini's OpenAI-compatible base (``/v1beta/openai/chat/completions``). Usage
+    is recorded as unknown, never zero, when it is missing; when it should have been
+    there (a whole reply, or a stream that set ``stream_options.include_usage``) the
+    call is also flagged ``usage_missing``.
+    """
 
     format = WireFormat.OPENAI_CHAT
+    provider = Provider.OPENAI
     # newer OpenAI models take the system prompt as a "developer" message
     _system_roles = frozenset({"system", "developer"})
+    #: Model id prefixes of models the gateway routes to Gemini.
+    _GEMINI_MODELS: ClassVar[tuple[str, ...]] = ("gemini-", "models/gemini-")
+    #: The ``system_fingerprint`` Ollama's OpenAI-compatible API sends.
+    _OLLAMA_FINGERPRINT: ClassVar[str] = "fp_ollama"
+    #: ``finish_reason`` values that mean the provider's filter stopped the reply.
+    _FILTERED: ClassVar[frozenset[str]] = frozenset({"content_filter"})
+
+    def _provider(self, endpoint: Endpoint, shape: _RequestShape, reply: _Reply) -> Provider:
+        """The path's provider; on the shared path, read from the call.
+
+        The gateway routes ``/v1/chat/completions`` by the requested model's provider,
+        so a ``gemini-`` model (requested or returned) was served by Gemini; Ollama's
+        compatible API signs its replies ``system_fingerprint: "fp_ollama"``. Anything
+        else is OpenAI. This is an inference: a provider that names its models like
+        another one would be counted as that one.
+        """
+        if endpoint.provider is not None:
+            return endpoint.provider
+        models = (shape.requested_model or "", reply.returned_model or "")
+        if any(model.startswith(self._GEMINI_MODELS) for model in models):
+            return Provider.GEMINI
+        if reply.fingerprint == self._OLLAMA_FINGERPRINT:
+            return Provider.OLLAMA
+        return Provider.OPENAI
 
     def _read_response(
         self,
@@ -822,11 +1058,18 @@ class OpenAIChatParser(_MessagesArrayParser):
     ) -> None:
         drafts: dict[int, _ToolDraft] = {}
         if not _looks_like_sse(body, content_type):
-            doc = parse_json(body)
+            doc = reply.parse(body)
+            if isinstance(doc, list) and doc and all(isinstance(d, dict) for d in doc):
+                # Google's APIs send an error as a one-element list
+                errors = [d["error"] for d in doc if isinstance(d, dict) and "error" in d]
+                if errors:
+                    reply.fail(f"provider error: {_error_text(errors[0])}")
+                    return
             if not isinstance(doc, dict):
                 reply.fail("response is not a JSON object")
                 return
             self._read_chunk(doc, reply, drafts, key="message")
+            self._finish(reply, usage_expected=True)
             return
         reply.streamed = True
         done = False
@@ -834,13 +1077,32 @@ class OpenAIChatParser(_MessagesArrayParser):
             if event.data.strip() == b"[DONE]":
                 done = True
                 continue
-            chunk = parse_json(event.data)
+            chunk = reply.parse(event.data)
             if not isinstance(chunk, dict):
                 reply.fail(f"stream event {number} is not a JSON object")
                 continue
             self._read_chunk(chunk, reply, drafts, key="delta")
         if not done:
             reply.fail("truncated stream: no [DONE]")
+        options = request.get("stream_options") if request else None
+        asked = isinstance(options, dict) and options.get("include_usage") is True
+        self._finish(reply, usage_expected=asked)
+
+    @classmethod
+    def _finish(cls, reply: _Reply, *, usage_expected: bool) -> None:
+        """Record a refusal and, for an otherwise good reply, missing usage.
+
+        Two things count as a refusal: refusal text from the model, and a reply the
+        provider's filter cut off (``finish_reason: content_filter``, which is also
+        what Gemini's compatible API sends for a ``SAFETY`` stop).
+        """
+        refusal = "".join(reply.refusal_text)
+        if refusal:
+            reply.refuse(f"message.refusal: {refusal[:_MAX_ERROR_CHARS]}")
+        if reply.stop_reason in cls._FILTERED:
+            reply.refuse(f"finish_reason: {reply.stop_reason}")
+        if usage_expected and not reply.usage_seen and not reply.errors:
+            reply.anomalies.add(Anomaly.USAGE_MISSING)
 
     def _read_chunk(
         self, chunk: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft], *, key: str
@@ -849,6 +1111,8 @@ class OpenAIChatParser(_MessagesArrayParser):
         if "error" in chunk:
             reply.fail(f"provider error: {_error_text(chunk['error'])}")
         reply.note_model(chunk)
+        if reply.fingerprint is None:
+            reply.fingerprint = _str(chunk.get("system_fingerprint"))
         self._read_usage(chunk.get("usage"), reply)
         choice = self._first_choice(chunk.get("choices"))
         if choice is None:
@@ -859,28 +1123,27 @@ class OpenAIChatParser(_MessagesArrayParser):
             reply.add_reasoning(
                 _str(message.get("reasoning_content")) or _str(message.get("reasoning"))
             )
+            refusal = _str(message.get("refusal"))
+            if refusal:
+                reply.refusal_text.append(refusal)
             self._read_tool_calls(message.get("tool_calls"), reply, drafts)
         reply.note_stop(choice.get("finish_reason"))
 
     @staticmethod
-    def _first_choice(choices: JsonValue | None) -> dict[str, JsonValue] | None:
-        """Choice 0 (a client asking for several choices still gets its first one counted)."""
-        if not isinstance(choices, list):
-            return None
-        for choice in choices:
-            if isinstance(choice, dict) and _index(choice.get("index"), 0) == 0:
-                return choice
-        return None
-
-    @staticmethod
     def _read_usage(usage: JsonValue | None, reply: _Reply) -> None:
+        """Read a usage object (streams send ``"usage": null`` until the last chunk)."""
         if not isinstance(usage, dict):
             return
-        reply.input_tokens = _count(usage.get("prompt_tokens"))
-        reply.output_tokens = _count(usage.get("completion_tokens"))
+        reply.usage_seen = True
+        reply.input_tokens = reply.count(usage.get("prompt_tokens"))
+        reply.output_tokens = reply.count(usage.get("completion_tokens"))
         details = usage.get("prompt_tokens_details")
         reply.cache_read_tokens = (
-            _count(details.get("cached_tokens")) if isinstance(details, dict) else None
+            reply.count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        )
+        details = usage.get("completion_tokens_details")
+        reply.reasoning_tokens = (
+            reply.count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
         )
 
 
@@ -891,6 +1154,9 @@ class AnthropicMessagesParser(WireParser):
     """Anthropic's ``/v1/messages``: a top-level ``system`` and content blocks."""
 
     format = WireFormat.ANTHROPIC_MESSAGES
+    provider = Provider.ANTHROPIC
+    #: Content blocks of tools Anthropic runs itself.
+    _SERVER_BLOCKS: ClassVar[frozenset[str]] = frozenset({"server_tool_use", "mcp_tool_use"})
 
     #: Usage fields and the reply attribute each one sets.
     _USAGE_FIELDS: ClassVar[tuple[tuple[str, str], ...]] = (
@@ -957,7 +1223,7 @@ class AnthropicMessagesParser(WireParser):
     ) -> None:
         drafts: dict[int, _ToolDraft] = {}
         if not _looks_like_sse(body, content_type):
-            doc = parse_json(body)
+            doc = reply.parse(body)
             if not isinstance(doc, dict):
                 reply.fail("response is not a JSON object")
                 return
@@ -971,17 +1237,21 @@ class AnthropicMessagesParser(WireParser):
                         self._start_block(position, block, reply, drafts)
             reply.note_stop(doc.get("stop_reason"))
             self._read_usage(doc.get("usage"), reply)
-            return
-        reply.streamed = True
-        stopped = False
-        for number, event in enumerate(_sse_events(body), start=1):
-            data = parse_json(event.data)
-            if not isinstance(data, dict):
-                reply.fail(f"stream event {number} is not a JSON object")
-                continue
-            stopped = self._read_event(data, reply, drafts) or stopped
-        if not stopped:
-            reply.fail("truncated stream: no message_stop")
+        else:
+            reply.streamed = True
+            stopped = False
+            for number, event in enumerate(_sse_events(body), start=1):
+                data = reply.parse(event.data)
+                if not isinstance(data, dict):
+                    reply.fail(f"stream event {number} is not a JSON object")
+                    continue
+                stopped = self._read_event(data, reply, drafts) or stopped
+            if not stopped:
+                reply.fail("truncated stream: no message_stop")
+        if reply.stop_reason == "refusal":
+            reply.refuse("stop_reason: refusal")
+        if not reply.usage_seen and not reply.errors:
+            reply.anomalies.add(Anomaly.USAGE_MISSING)
 
     def _read_event(
         self, data: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft]
@@ -1011,18 +1281,26 @@ class AnthropicMessagesParser(WireParser):
             reply.fail(f"provider error: {_error_text(data.get('error'))}")
         return kind == "message_stop"
 
-    @staticmethod
+    @classmethod
     def _start_block(
-        index: int, block: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft]
+        cls, index: int, block: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft]
     ) -> None:
-        """A whole block (JSON reply) or the opening of a streamed one."""
+        """A whole block (JSON reply) or the opening of a streamed one.
+
+        A streamed thinking block opens with an empty ``signature`` and gets it from a
+        ``signature_delta``; either way each signed block is counted once.
+        """
         kind = block.get("type")
         if kind == "text":
             reply.add_text(_str(block.get("text")), index)
         elif kind == "thinking":
             reply.add_reasoning(_str(block.get("thinking")), index)
+            cls._note_signature(index, block.get("signature"), reply)
         elif kind == "redacted_thinking":
             reply.add_reasoning("[redacted]", index)
+            reply.redacted_reasoning += 1
+        elif kind in cls._SERVER_BLOCKS:
+            reply.server_tool_calls += 1
         elif kind == "tool_use":
             draft = _ToolDraft(name=_str(block.get("name")) or "", call_id=_str(block.get("id")))
             draft.fallback = _arguments(block.get("input"))
@@ -1030,14 +1308,22 @@ class AnthropicMessagesParser(WireParser):
             reply.tools.append(draft)
 
     @staticmethod
+    def _note_signature(index: int, signature: JsonValue | None, reply: _Reply) -> None:
+        if _str(signature) and index not in reply.signed_blocks:
+            reply.signed_blocks.add(index)
+            reply.thought_signatures += 1
+
+    @classmethod
     def _apply_delta(
-        index: int, delta: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft]
+        cls, index: int, delta: dict[str, JsonValue], reply: _Reply, drafts: dict[int, _ToolDraft]
     ) -> None:
         kind = delta.get("type")
         if kind == "text_delta":
             reply.add_text(_str(delta.get("text")), index)
         elif kind == "thinking_delta":
             reply.add_reasoning(_str(delta.get("thinking")), index)
+        elif kind == "signature_delta":
+            cls._note_signature(index, delta.get("signature"), reply)
         elif kind == "input_json_delta":
             piece = _str(delta.get("partial_json"))
             if piece:
@@ -1058,20 +1344,321 @@ class AnthropicMessagesParser(WireParser):
 
         A count that is missing, ``null`` or not a count leaves the earlier value alone,
         so a ``message_delta`` with nulls cannot wipe what ``message_start`` reported.
+        ``server_tool_use`` holds a count per server tool (``web_search_requests``...);
+        their sum is kept.
         """
         if not isinstance(usage, dict):
             return
+        reply.usage_seen = True
         for wire_name, attribute in fields or cls._USAGE_FIELDS:
-            count = _count(usage.get(wire_name))
+            count = reply.count(usage.get(wire_name))
             if count is not None:
                 setattr(reply, attribute, count)
+        server = usage.get("server_tool_use")
+        if isinstance(server, dict):
+            counts = (_count(value) for value in server.values())
+            reply.server_tool_usage = max(
+                reply.server_tool_usage, sum(c for c in counts if c is not None)
+            )
+
+
+# --------------------------------------------------------------------------- Gemini
+
+
+class GeminiGenerateParser(WireParser):
+    """Google Gemini's native ``generateContent`` and ``streamGenerateContent``.
+
+    Field names follow the API reference (https://ai.google.dev/api/generate-content).
+    The request is ``contents`` (``role`` ``user`` or ``model``, each with ``parts``)
+    and an optional ``systemInstruction``. The API takes proto field names too, and
+    Google's own curl examples send ``system_instruction``, so request fields are read
+    in either spelling (the camelCase one wins when both are sent). Responses are
+    always camelCase.
+
+    Usage (``usageMetadata``): ``promptTokenCount`` (cached tokens included),
+    ``candidatesTokenCount``, ``thoughtsTokenCount``, ``cachedContentTokenCount``,
+    ``toolUsePromptTokenCount`` and ``totalTokenCount`` (documented as prompt +
+    tool-use prompt + thoughts + candidates; a mismatch is flagged). Proto JSON leaves
+    out fields that are zero, so once ``promptTokenCount`` is there an absent part
+    count is 0; with no ``promptTokenCount`` the whole object is treated as unknown.
+    In a stream every chunk carries running totals, so the last chunk's object is
+    used, never a sum.
+
+    A candidate ``finishReason`` in :attr:`_REFUSALS` (``SAFETY``,
+    ``PROHIBITED_CONTENT``, ``RECITATION``, ``BLOCKLIST``, ``SPII`` and their image
+    forms) or a ``promptFeedback.blockReason`` is a refusal. A stream must end with a
+    ``finishReason`` or a ``blockReason``; otherwise it was cut off.
+    """
+
+    format = WireFormat.GEMINI_GENERATE
+    provider = Provider.GEMINI
+    #: Content roles, mapped to the roles the other formats use (for the history hashes).
+    _ROLES: ClassVar[dict[str, str]] = {
+        "user": "user",
+        "model": "assistant",
+        "function": "tool",
+        "tool": "tool",
+    }
+    _REFUSALS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "RECITATION",
+            "BLOCKLIST",
+            "SPII",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+        }
+    )
+    _NO_BLOCK: ClassVar[str] = "BLOCK_REASON_UNSPECIFIED"
+    #: Response fields that mean Google ran a tool itself (Search grounding, URL context).
+    _SERVER_METADATA: ClassVar[tuple[str, ...]] = ("groundingMetadata", "urlContextMetadata")
+    _CAMEL: ClassVar[re.Pattern[str]] = re.compile(r"[A-Z]")
+    _WHITESPACE: ClassVar[re.Pattern[str]] = re.compile(r"[ \t\r\n]*")
+
+    # ------------------------------------------------------------------- request
+
+    @classmethod
+    def _field(cls, doc: dict[str, JsonValue], name: str) -> JsonValue | None:
+        """A request field by its JSON name, else by its proto (snake_case) name."""
+        value = doc.get(name)
+        if value is None:
+            value = doc.get(cls._CAMEL.sub(lambda m: "_" + m.group().lower(), name))
+        return value
+
+    def _requested_model(self, doc: dict[str, JsonValue] | None, endpoint: Endpoint) -> str | None:
+        """The model named in the path; the body has none."""
+        return endpoint.model
+
+    def _request_parts(self, doc: dict[str, JsonValue]) -> _RequestParts | None:
+        contents = self._field(doc, "contents")
+        if not isinstance(contents, list):
+            return None
+        system = self._field(doc, "systemInstruction")
+        system_texts = [t for t in self._message(system).texts if t] if system else []
+        return _RequestParts(len(contents), system_texts, [self._message(c) for c in contents])
+
+    def _message(self, raw: JsonValue | None) -> _Message:
+        """A ``Content``: its text parts joined (Gemini splits one text across parts),
+        function responses and code results as text, ``functionCall`` parts as tools.
+
+        Parts marked ``thought`` are reasoning sent back and are left out. A content
+        without a role is the user's, as in single-turn requests.
+        """
+        if not isinstance(raw, dict):
+            return _Message("")
+        role = _str(raw.get("role")) or "user"
+        pieces: list[str] = []
+        extra: list[str] = []
+        tools: list[tuple[str, str]] = []
+        parts = raw.get("parts")
+        for part in parts if isinstance(parts, list) else []:
+            if not isinstance(part, dict) or part.get("thought") is True:
+                continue
+            text = _str(part.get("text"))
+            if text is not None:
+                pieces.append(text)
+            call = self._field(part, "functionCall")
+            if isinstance(call, dict):
+                tools.append((_str(call.get("name")) or "", _arguments(call.get("args"))))
+            response = self._field(part, "functionResponse")
+            if isinstance(response, dict):
+                extra.append(_arguments(response.get("response")))
+            code = self._field(part, "executableCode")
+            if isinstance(code, dict):
+                extra.append(_str(code.get("code")) or "")
+            result = self._field(part, "codeExecutionResult")
+            if isinstance(result, dict):
+                extra.append(_str(result.get("output")) or "")
+        texts = ("".join(pieces), *extra) if pieces else tuple(extra)
+        return _Message(self._ROLES.get(role, role), texts, tuple(tools))
+
+    # ------------------------------------------------------------------- response
+
+    def _read_response(
+        self,
+        body: bytes,
+        content_type: str | None,
+        reply: _Reply,
+        request: dict[str, JsonValue] | None,
+    ) -> None:
+        """Read one ``GenerateContentResponse``, an SSE stream of them, or a JSON array."""
+        chunks: list[dict[str, JsonValue]] = []
+        if _looks_like_sse(body, content_type):
+            reply.streamed = True
+            for number, event in enumerate(_sse_events(body), start=1):
+                chunk = reply.parse(event.data)
+                if isinstance(chunk, dict):
+                    chunks.append(chunk)
+                else:
+                    reply.fail(f"stream event {number} is not a JSON object")
+        else:
+            doc = reply.parse(body)
+            if isinstance(doc, dict):  # one whole reply, or an error
+                self._read_chunk(doc, reply)
+                self._finish(reply)
+                return
+            if isinstance(doc, list):
+                reply.streamed = True
+                for number, item in enumerate(doc, start=1):
+                    if isinstance(item, dict):
+                        chunks.append(item)
+                    else:
+                        reply.fail(f"stream element {number} is not a JSON object")
+            elif doc is None and body.lstrip().startswith(b"["):
+                reply.streamed = True
+                chunks = self._partial_array(body, reply)
+            else:
+                reply.fail("response is not a JSON object")
+                return
+        finished = False
+        for chunk in chunks:
+            finished = self._read_chunk(chunk, reply) or finished
+        if not finished and not reply.errors:
+            reply.fail("truncated stream: no finishReason")
+        self._finish(reply)
+
+    def _partial_array(self, body: bytes, reply: _Reply) -> list[dict[str, JsonValue]]:
+        """The whole elements of a JSON-array stream that does not parse as a whole.
+
+        A stream cut off half way keeps every element that arrived complete; the
+        reason it stopped is recorded. Bytes that are not UTF-8 are replaced, which
+        only matters inside the element that was cut.
+        """
+        text = body.decode("utf-8", errors="replace")
+        decoder = json.JSONDecoder(object_pairs_hook=reply.duplicates)
+        items: list[dict[str, JsonValue]] = []
+        position = text.index("[") + 1
+        while True:
+            position = self._skip_space(text, position)
+            if position >= len(text):
+                reply.fail("truncated stream: the JSON array is not closed")
+                return items
+            try:
+                item, position = decoder.raw_decode(text, position)
+            except (ValueError, RecursionError):
+                reply.fail(f"truncated stream: element {len(items) + 1} is cut off or not JSON")
+                return items
+            if not isinstance(item, dict):
+                reply.fail(f"stream element {len(items) + 1} is not a JSON object")
+                return items
+            items.append(item)
+            position = self._skip_space(text, position)
+            if position < len(text) and text[position] == ",":
+                position += 1
+                continue
+            if position >= len(text):
+                reply.fail("truncated stream: the JSON array is not closed")
+            else:  # a closing bracket here would have parsed, so something is wrong
+                reply.fail(f"response is not valid JSON after element {len(items)}")
+            return items
+
+    @classmethod
+    def _skip_space(cls, text: str, position: int) -> int:
+        match = cls._WHITESPACE.match(text, position)
+        return match.end() if match else position
+
+    def _read_chunk(self, chunk: dict[str, JsonValue], reply: _Reply) -> bool:
+        """Apply one response chunk; return whether it ends the reply."""
+        if "error" in chunk:
+            reply.fail(f"provider error: {_error_text(chunk['error'])}")
+        reply.note_model(chunk, "modelVersion")
+        usage = chunk.get("usageMetadata")
+        if isinstance(usage, dict):
+            self._read_usage(usage, reply)
+        final = False
+        feedback = chunk.get("promptFeedback")
+        block = _str(feedback.get("blockReason")) if isinstance(feedback, dict) else None
+        if block and block != self._NO_BLOCK:
+            reply.refuse(f"promptFeedback.blockReason: {block}")
+            final = True
+        candidate = self._first_choice(chunk.get("candidates"))
+        if candidate is None:
+            return final
+        content = candidate.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        for part in parts if isinstance(parts, list) else []:
+            if isinstance(part, dict):
+                self._read_part(part, reply)
+        if any(isinstance(candidate.get(name), dict) for name in self._SERVER_METADATA):
+            reply.server_tool_usage = max(reply.server_tool_usage, 1)
+        finish = _str(candidate.get("finishReason"))
+        if finish:
+            reply.note_stop(finish)
+            final = True
+            if finish in self._REFUSALS:
+                reply.refuse(f"finishReason: {finish}")
+        return final
+
+    @staticmethod
+    def _read_part(part: dict[str, JsonValue], reply: _Reply) -> None:
+        """One reply part: text, thought text, a function call, or server-run code.
+
+        A ``thoughtSignature`` can sit on any part (often a function call, or an empty
+        text part at the end of a stream); each one is counted.
+        """
+        if _str(part.get("thoughtSignature")):
+            reply.thought_signatures += 1
+        text = _str(part.get("text"))
+        if part.get("thought") is True:
+            reply.add_reasoning(text)
+        else:
+            reply.add_text(text)
+        call = part.get("functionCall")
+        if isinstance(call, dict):  # Gemini sends each function call whole
+            draft = _ToolDraft(name=_str(call.get("name")) or "", call_id=_str(call.get("id")))
+            draft.fallback = _arguments(call.get("args"))
+            reply.tools.append(draft)
+        if isinstance(part.get("executableCode"), dict):
+            reply.server_tool_calls += 1
+
+    @staticmethod
+    def _read_usage(usage: dict[str, JsonValue], reply: _Reply) -> None:
+        """Replace the counts with this ``usageMetadata`` (running totals, see the class)."""
+        reply.usage_seen = True
+        prompt = reply.count(usage.get("promptTokenCount"))
+
+        def part(name: str) -> int | None:
+            value = usage.get(name)
+            if prompt is None:
+                return reply.count(value)
+            return 0 if value is None else reply.count(value)
+
+        candidates = part("candidatesTokenCount")
+        thoughts = part("thoughtsTokenCount")
+        tool_use = part("toolUsePromptTokenCount")
+        reply.input_tokens = prompt
+        reply.output_tokens = (
+            candidates + thoughts if candidates is not None and thoughts is not None else None
+        )
+        reply.reasoning_tokens = thoughts
+        reply.cache_read_tokens = part("cachedContentTokenCount")
+        reply.tool_use_prompt_tokens = tool_use
+        reply.total_tokens = reply.count(usage.get("totalTokenCount"))
+        parts = (prompt, candidates, thoughts, tool_use)
+        if reply.total_tokens is not None and all(p is not None for p in parts):
+            if reply.total_tokens != sum(p for p in parts if p is not None):
+                reply.anomalies.add(Anomaly.USAGE_TOTAL_MISMATCH)
+            else:
+                reply.anomalies.discard(Anomaly.USAGE_TOTAL_MISMATCH)
+
+    @staticmethod
+    def _finish(reply: _Reply) -> None:
+        if not reply.usage_seen and not reply.errors:
+            reply.anomalies.add(Anomaly.USAGE_MISSING)
 
 
 # --------------------------------------------------------------------------- dispatch
 
 _PARSERS: Final[dict[WireFormat, WireParser]] = {
     parser.format: parser
-    for parser in (OllamaChatParser(), OpenAIChatParser(), AnthropicMessagesParser())
+    for parser in (
+        OllamaChatParser(),
+        OpenAIChatParser(),
+        AnthropicMessagesParser(),
+        GeminiGenerateParser(),
+    )
 }
 
 
@@ -1096,11 +1683,11 @@ def parse_call(
     An unknown or missing path gives ``format=None`` and a ``parse_error``. Pass the
     same ``digests`` for every call of one load (see :class:`MessageDigests`).
     """
-    fmt = detect_format(path) if path else None
-    if fmt is None:
+    endpoint = Endpoint.of(path)
+    if endpoint is None:
         reason = f"unknown endpoint {path!r}" if path else "no request path in the tap meta"
         return unparsed_call(seq, request, reason)
-    return parser_for(fmt).parse(
+    return parser_for(endpoint.format).parse(
         request,
         response,
         content_type,
@@ -1108,4 +1695,5 @@ def parse_call(
         request_problem=request_problem,
         response_problem=response_problem,
         digests=digests,
+        endpoint=endpoint,
     )

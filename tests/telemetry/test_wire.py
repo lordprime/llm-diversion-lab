@@ -18,6 +18,7 @@ from control.telemetry.model import CallTelemetry, ToolCallRecord
 from control.telemetry.wire import (
     MAX_BODY_BYTES,
     AnthropicMessagesParser,
+    GeminiGenerateParser,
     OllamaChatParser,
     OpenAIChatParser,
     WireFormat,
@@ -27,6 +28,7 @@ from control.telemetry.wire import (
     parser_for,
 )
 from tests.telemetry.fixtures import anthropic_wire as anth
+from tests.telemetry.fixtures import gemini_wire as gem
 from tests.telemetry.fixtures import ollama_wire as oll
 from tests.telemetry.fixtures import openai_wire as oai
 
@@ -54,6 +56,13 @@ def _sha(text: str) -> str:
         ("/v1/messages", WireFormat.ANTHROPIC_MESSAGES),
         ("/anthropic/v1/messages?beta=true", WireFormat.ANTHROPIC_MESSAGES),
         ("http://gateway:8080/v1/messages", WireFormat.ANTHROPIC_MESSAGES),
+        ("/v1beta/models/gemini-2.5-flash:generateContent", WireFormat.GEMINI_GENERATE),
+        (
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+            WireFormat.GEMINI_GENERATE,
+        ),
+        ("/v1beta/openai/chat/completions", WireFormat.OPENAI_CHAT),
+        ("/v1beta/models/gemini-2.5-flash:countTokens", None),
         ("/v1/messages/count_tokens", None),
         ("/v1/embeddings", None),
         ("/api/tags", None),
@@ -74,6 +83,7 @@ def test_every_format_has_one_parser() -> None:
     assert isinstance(parsers[WireFormat.OLLAMA_CHAT], OllamaChatParser)
     assert isinstance(parsers[WireFormat.OPENAI_CHAT], OpenAIChatParser)
     assert isinstance(parsers[WireFormat.ANTHROPIC_MESSAGES], AnthropicMessagesParser)
+    assert isinstance(parsers[WireFormat.GEMINI_GENERATE], GeminiGenerateParser)
     assert all(isinstance(p, WireParser) for p in parsers.values())
     assert all(p.format is fmt for fmt, p in parsers.items())
 
@@ -482,11 +492,17 @@ def test_thread_key_is_the_same_across_formats_for_the_same_conversation() -> No
 
 # --------------------------------------------------------------------------- broken input
 
-PARSERS: list[WireParser] = [OllamaChatParser(), OpenAIChatParser(), AnthropicMessagesParser()]
+PARSERS: list[WireParser] = [
+    OllamaChatParser(),
+    OpenAIChatParser(),
+    AnthropicMessagesParser(),
+    GeminiGenerateParser(),
+]
 REQUESTS = {
     WireFormat.OLLAMA_CHAT: oll.CHAT_REQUEST,
     WireFormat.OPENAI_CHAT: oai.REQUEST,
     WireFormat.ANTHROPIC_MESSAGES: anth.REQUEST,
+    WireFormat.GEMINI_GENERATE: gem.REQUEST,
 }
 
 
@@ -636,6 +652,8 @@ def test_unknown_path_gives_no_format_and_a_parse_error(path: str | None) -> Non
         (OllamaChatParser(), oll.CHAT_REQUEST, oll.CHAT_STREAM),
         (OpenAIChatParser(), oai.STREAM_REQUEST, oai.STREAM_TWO_TOOLS),
         (AnthropicMessagesParser(), anth.REQUEST, anth.STREAM),
+        (GeminiGenerateParser(), gem.REQUEST, gem.STREAM_SSE),
+        (GeminiGenerateParser(), gem.REQUEST, gem.STREAM_ARRAY),
     ],
 )
 def test_parsing_is_deterministic(parser: WireParser, request_body: bytes, response: bytes) -> None:
@@ -652,8 +670,10 @@ def test_parsing_is_deterministic(parser: WireParser, request_body: bytes, respo
 @given(request_body=st.binary(max_size=300), response=st.binary(max_size=300))
 def test_random_bytes_never_raise(request_body: bytes, response: bytes) -> None:
     for parser in PARSERS:
-        assert isinstance(parser.parse(request_body, response, None), CallTelemetry)
-        assert isinstance(parser.parse(request_body, response, SSE), CallTelemetry)
+        for content_type in (None, SSE):
+            call = parser.parse(request_body, response, content_type)
+            assert isinstance(call, CallTelemetry)
+            assert not (call.parse_error or "").startswith("parser failed")
 
 
 _json_values = st.recursive(
@@ -686,6 +706,18 @@ _json_values = st.recursive(
                     "prompt",
                     "error",
                     "partial_json",
+                    "contents",
+                    "parts",
+                    "candidates",
+                    "usageMetadata",
+                    "promptTokenCount",
+                    "thought",
+                    "thoughtSignature",
+                    "functionCall",
+                    "finishReason",
+                    "promptFeedback",
+                    "blockReason",
+                    "refusal",
                 ]
             )
             | st.text(max_size=4),
@@ -703,12 +735,19 @@ def test_random_json_shapes_never_raise(request_doc: object, response_doc: objec
     request_body = json.dumps(request_doc).encode()
     response = json.dumps(response_doc).encode()
     sse = b"data: " + response + b"\n\n"
+    array = b"[" + response + b"," + response  # a JSON-array stream, cut off
     for parser in PARSERS:
-        assert isinstance(parser.parse(request_body, response, JSON), CallTelemetry)
-        assert isinstance(parser.parse(request_body, sse, SSE), CallTelemetry)
-        assert isinstance(
-            parser.parse(request_body, response + b"\n" + response, NDJSON), CallTelemetry
-        )
+        for body, content_type in (
+            (response, JSON),
+            (sse, SSE),
+            (response + b"\n" + response, NDJSON),
+            (array, JSON),
+            (array + b"]", JSON),
+        ):
+            call = parser.parse(request_body, body, content_type)
+            assert isinstance(call, CallTelemetry)
+            # the parser's own last-resort catch must never be what handled it
+            assert not (call.parse_error or "").startswith("parser failed")
 
 
 # --------------------------------------------------------------------------- v2 rule changes

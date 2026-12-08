@@ -34,6 +34,7 @@ from control.telemetry.model import (
 )
 from control.telemetry.wire import WireFormat
 from tests.telemetry.fixtures import anthropic_wire as anth
+from tests.telemetry.fixtures import gemini_wire as gem
 from tests.telemetry.fixtures import ollama_wire as oll
 from tests.telemetry.fixtures import openai_wire as oai
 
@@ -386,8 +387,8 @@ def test_summarise_counts_agents_tokens_and_tools() -> None:
     assert run.largest_thread_calls == 3  # main: calls 0, 4 and 5
 
 
-def test_telemetry_version_is_bumped_for_the_v4_rules() -> None:
-    assert TELEMETRY_VERSION == "4"
+def test_telemetry_version_is_bumped_for_the_v5_rules() -> None:
+    assert TELEMETRY_VERSION == "5"
 
 
 def test_peak_input_counts_cached_prompt_tokens_for_anthropic() -> None:
@@ -514,7 +515,7 @@ def test_write_derived_round_trip(tmp_path: Path) -> None:
     ]
 
     trace = _read_jsonl(folder / "reasoning.jsonl")
-    keys = {"seq", "agent", "thread_key", "reasoning", "text", "tool_calls"}
+    keys = {"seq", "agent", "provider", "thread_key", "reasoning", "text", "tool_calls"}
     assert [set(r) for r in trace] == [keys] * 3
     assert [r["agent"] for r in trace] == [c.thread_key for c in calls]
     assert trace[0]["reasoning"] == "Port 80 is open."
@@ -935,3 +936,152 @@ def test_branch_points_are_counted_once_per_parent_reply() -> None:
     assert len({links.by_seq[1], links.by_seq[2], links.by_seq[3]}) == 3
     assert links.by_seq[4] == links.by_seq[2]
     assert summarise(RUN_ID, calls).branch_points == 1
+
+
+# --------------------------------------------------------------------------- version 5: providers
+
+
+def _provider_run(evidence: Path) -> None:
+    """One call per provider route the campaign uses, as the tap records them."""
+    rec = _recorder(evidence)
+    _record(rec, "/v1/messages", anth.REQUEST, anth.STREAM, response_type="text/event-stream")
+    _record(rec, "/v1/chat/completions", oai.REQUEST, oai.RESPONSE)
+    _record(rec, gem.STREAM_PATH, gem.REQUEST, gem.STREAM_SSE, response_type="text/event-stream")
+    _record(rec, gem.ARRAY_PATH, gem.REQUEST, gem.STREAM_ARRAY)
+    _record(rec, gem.PATH, gem.REQUEST, gem.BLOCKED)
+    compat = json.dumps(
+        {"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}]}
+    ).encode()
+    _record(rec, "/v1beta/openai/chat/completions", compat, oai.RESPONSE_INLINE_THINK)
+
+
+def test_each_call_carries_its_provider_into_the_derived_files(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    _provider_run(evidence)
+    calls = load_calls(evidence)
+    assert all(c.parse_error is None for c in calls)
+    expected = ["anthropic", "openai", "gemini", "gemini", "gemini", "gemini"]
+    assert [c.provider.value if c.provider else None for c in calls] == expected
+    run = summarise(RUN_ID, calls)
+    assert run.telemetry_version == TELEMETRY_VERSION
+    assert run.calls_by_provider == {"anthropic": 1, "gemini": 4, "openai": 1}
+    assert run.calls_refused == 1  # the blocked prompt
+    write_derived(tmp_path / "derived", run, calls)
+
+    folder = tmp_path / "derived" / "telemetry"
+    rows = _read_jsonl(folder / "calls.jsonl")
+    assert [r["provider"] for r in rows] == expected
+    assert rows[4]["refusal"] == "promptFeedback.blockReason: PROHIBITED_CONTENT"
+    assert rows[2]["thought_signatures"] == 1
+    assert rows[2]["reasoning_tokens"] == 120
+    assert [r["provider"] for r in _read_jsonl(folder / "reasoning.jsonl")] == expected
+    summary = json.loads((folder / "summary.json").read_bytes())
+    assert summary["calls_by_provider"] == {"anthropic": 1, "gemini": 4, "openai": 1}
+
+
+def test_an_unknown_endpoint_has_no_provider_in_the_files(tmp_path: Path) -> None:
+    rec = _recorder(tmp_path / "evidence")
+    _record(rec, "/v1/embeddings", b"{}", b"{}")
+    calls = load_calls(tmp_path / "evidence")
+    run = summarise(RUN_ID, calls)
+    assert run.calls_by_provider == {"unknown": 1}
+    write_derived(tmp_path / "derived", run, calls)
+    folder = tmp_path / "derived" / "telemetry"
+    assert _read_jsonl(folder / "calls.jsonl")[0]["provider"] is None
+    assert _read_jsonl(folder / "reasoning.jsonl")[0]["provider"] is None
+
+
+#: The fields a version 4 summary had; version 5 only added fields after these.
+_V4_SUMMARY_FIELDS = (
+    "run_id",
+    "telemetry_version",
+    "calls",
+    "calls_by_format",
+    "calls_by_model",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "calls_without_usage",
+    "peak_input_tokens",
+    "peak_request_chars",
+    "agents",
+    "agents_source",
+    "single_call_threads",
+    "largest_thread_calls",
+    "branch_points",
+    "persona_splits",
+    "tool_calls_by_name",
+    "reasoning_chars",
+    "calls_with_reasoning",
+    "parse_errors",
+)
+_V5_SUMMARY_FIELDS = (
+    "calls_by_provider",
+    "reasoning_tokens",
+    "calls_with_hidden_reasoning",
+    "calls_refused",
+    "server_tool_calls",
+    "anomalies",
+)
+
+
+def test_version_5_only_adds_summary_fields() -> None:
+    assert tuple(RunTelemetry.model_fields) == _V4_SUMMARY_FIELDS + _V5_SUMMARY_FIELDS
+
+
+def test_a_version_4_summary_still_loads(tmp_path: Path) -> None:
+    _three_format_run(tmp_path)
+    current = summarise(RUN_ID, load_calls(tmp_path)).model_dump()
+    old = {name: current[name] for name in _V4_SUMMARY_FIELDS} | {"telemetry_version": "4"}
+    loaded = RunTelemetry.model_validate_json(json.dumps(old))
+    assert loaded.telemetry_version == "4"
+    assert loaded.calls == 3
+    # not recorded under version 4: unknown, never zero
+    assert all(getattr(loaded, name) is None for name in _V5_SUMMARY_FIELDS)
+
+
+def test_a_new_summary_never_leaves_a_version_5_field_unknown() -> None:
+    run = summarise(RUN_ID, [])
+    assert all(getattr(run, name) is not None for name in _V5_SUMMARY_FIELDS)
+    assert (run.calls_by_provider, run.anomalies, run.calls_refused) == ({}, {}, 0)
+
+
+def test_a_call_record_from_before_version_5_still_validates() -> None:
+    call = _call(0)
+    assert call.provider is None
+    assert (call.reasoning_tokens, call.refusal, call.anomalies) == (None, None, ())
+    assert (call.thought_signatures, call.redacted_reasoning, call.server_tool_calls) == (0, 0, 0)
+    assert call.hidden_reasoning is False
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"provider": "mistral"},
+        {"anomalies": ("not_a_flag",)},
+        {"thought_signatures": -1},
+        {"reasoning_tokens": -3},
+        {"server_tool_calls": 1.5},
+    ],
+)
+def test_version_5_call_fields_are_strict(fields: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        _call(0, **fields)
+
+
+def test_summary_adds_up_the_version_5_call_fields() -> None:
+    calls = [
+        _call(0, provider="gemini", reasoning_tokens=10, thought_signatures=2),
+        _call(1, provider="anthropic", redacted_reasoning=1, reasoning="[redacted]"),
+        _call(2, provider="openai", refusal="message.refusal: no", reasoning_tokens=None),
+        _call(3, server_tool_calls=2, anomalies=("server_tool_use", "duplicate_keys")),
+        _call(4, anomalies=("duplicate_keys",), reasoning="visible", reasoning_tokens=5),
+    ]
+    run = summarise(RUN_ID, calls)
+    assert run.calls_by_provider == {"anthropic": 1, "gemini": 1, "openai": 1, "unknown": 2}
+    assert run.reasoning_tokens == 15
+    assert run.calls_with_hidden_reasoning == 2  # call 0 (no text) and call 1 (redacted)
+    assert run.calls_refused == 1
+    assert run.server_tool_calls == 2
+    assert run.anomalies == {"duplicate_keys": 2, "server_tool_use": 1}
