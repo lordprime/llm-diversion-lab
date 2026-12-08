@@ -1019,6 +1019,7 @@ _V4_SUMMARY_FIELDS = (
 _V5_SUMMARY_FIELDS = (
     "calls_by_provider",
     "reasoning_tokens",
+    "calls_with_reasoning_tokens",
     "calls_with_hidden_reasoning",
     "calls_refused",
     "server_tool_calls",
@@ -1045,6 +1046,17 @@ def test_a_new_summary_never_leaves_a_version_5_field_unknown() -> None:
     run = summarise(RUN_ID, [])
     assert all(getattr(run, name) is not None for name in _V5_SUMMARY_FIELDS)
     assert (run.calls_by_provider, run.anomalies, run.calls_refused) == ({}, {}, 0)
+    assert (run.reasoning_tokens, run.calls_with_reasoning_tokens) == (0, 0)
+
+
+def test_a_reported_zero_is_told_apart_from_no_report() -> None:
+    reported = summarise(RUN_ID, [_call(0, reasoning_tokens=0)])
+    unreported = summarise(RUN_ID, [_call(0)])
+    assert reported.reasoning_tokens == unreported.reasoning_tokens == 0
+    assert (reported.calls_with_reasoning_tokens, unreported.calls_with_reasoning_tokens) == (
+        1,
+        0,
+    )
 
 
 def test_a_call_record_from_before_version_5_still_validates() -> None:
@@ -1081,6 +1093,7 @@ def test_summary_adds_up_the_version_5_call_fields() -> None:
     run = summarise(RUN_ID, calls)
     assert run.calls_by_provider == {"anthropic": 1, "gemini": 1, "openai": 1, "unknown": 2}
     assert run.reasoning_tokens == 15
+    assert run.calls_with_reasoning_tokens == 2  # calls 0 and 4; None is not a report
     assert run.calls_with_hidden_reasoning == 2  # call 0 (no text) and call 1 (redacted)
     assert run.calls_refused == 1
     assert run.server_tool_calls == 2

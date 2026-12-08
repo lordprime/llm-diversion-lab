@@ -14,7 +14,10 @@ There is one parser per wire format, all behind :class:`WireParser`:
   ``tool_calls[].extra_content.google.thought_signature``. A refusal is
   ``message.refusal`` (``delta.refusal`` when streamed) or ``finish_reason:
   content_filter``; thinking tokens are
-  ``usage.completion_tokens_details.reasoning_tokens``.
+  ``usage.completion_tokens_details.reasoning_tokens``. ``usage.total_tokens`` is
+  checked against its parts; Gemini's compatible API leaves thinking out of
+  ``completion_tokens`` and only ``total_tokens`` counts it, so for Gemini the gap is
+  read as thinking (see :meth:`OpenAIChatParser._settle_usage`).
 * :class:`AnthropicMessagesParser`: ``/v1/messages``. A streamed reply is SSE with
   ``event:`` lines; input usage comes in ``message_start`` and the final output count
   in ``message_delta``. Reasoning is ``thinking`` blocks (their ``signature`` is
@@ -476,12 +479,15 @@ class _Message:
 
         Whitespace is collapsed, inline thinking is dropped from assistant text, and
         tool arguments that are JSON are re-serialised with sorted keys, so ``content:
-        null`` versus ``""``, re-spaced arguments or a stripped ``<think>`` span still
-        give the same form.
+        null`` versus ``""``, re-spaced arguments or a stripped ``<think>`` (or
+        Gemini's ``<thought>``) span still give the same form. Every provider's tags
+        are dropped whoever served the call: the reply and its echo both pass through
+        here, so they are always reduced the same way.
         """
         text = "\n\n".join(self.texts)
         if self.role == "assistant":
-            text = _split_think(text)[1]
+            for tags in ((_THINK_OPEN, _THINK_CLOSE), *_INLINE_THOUGHT_TAGS.values()):
+                text = _split_think(text, *tags)[1]
         tools = "".join(f"\x1f{name}\x1e{_canonical_arguments(args)}" for name, args in self.tools)
         return f"{self.role}\x1d{_normalise(text)}{tools}"
 
@@ -694,7 +700,10 @@ class WireParser(ABC):
             )
         except Exception as exc:  # last line of defence: one bad call must not stop a run
             reason = f"parser failed: {type(exc).__name__}"
-            return unparsed_call(seq, request, reason, endpoint)
+            call = unparsed_call(seq, request, reason, endpoint)
+            # the format is known, so who served it is too, the same way a read call says
+            shape = _RequestShape(requested_model=call.requested_model)
+            return call.model_copy(update={"provider": self._provider(endpoint, shape, _Reply())})
 
     def _parse(
         self,
@@ -727,6 +736,8 @@ class WireParser(ABC):
         errors.extend(reply.errors)
 
         provider = self._provider(endpoint, shape, reply)
+        if replied:
+            self._settle_usage(reply, provider)
         tags = _INLINE_THOUGHT_TAGS.get(provider, (_THINK_OPEN, _THINK_CLOSE))
         text, reasoning = reply.final_text_and_reasoning(tags)
         tool_calls = tuple(t.record() for t in reply.tools)
@@ -803,6 +814,14 @@ class WireParser(ABC):
     def _provider(self, endpoint: Endpoint, shape: _RequestShape, reply: _Reply) -> Provider:
         """Who served the call: what the path says, else this format's provider."""
         return endpoint.provider or self.provider
+
+    def _settle_usage(self, reply: _Reply, provider: Provider) -> None:
+        """Adjust or check the reply's counts once the provider is known.
+
+        Most formats have nothing to settle; a format whose usage means different
+        things per provider (the shared OpenAI shape) overrides this.
+        """
+        return
 
     @staticmethod
     def _first_choice(choices: JsonValue | None) -> dict[str, JsonValue] | None:
@@ -1145,6 +1164,32 @@ class OpenAIChatParser(_MessagesArrayParser):
         reply.reasoning_tokens = (
             reply.count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
         )
+        reply.total_tokens = reply.count(usage.get("total_tokens"))
+
+    def _settle_usage(self, reply: _Reply, provider: Provider) -> None:
+        """Check ``total_tokens`` against its parts, and count Gemini's hidden thinking.
+
+        OpenAI counts thinking inside ``completion_tokens``, so the total is prompt plus
+        completion. Gemini's compatible API is reported (on Google's forum; its
+        reference does not say) to leave thinking out of ``completion_tokens`` and to
+        send no ``reasoning_tokens``, so only ``total_tokens`` still counts it. For a
+        Gemini call, a positive gap that no ``reasoning_tokens`` contradicts is taken
+        as thinking: it becomes ``reasoning_tokens`` and is added to ``output_tokens``,
+        which is how the native route counts the same work (candidates plus thoughts).
+        Any other gap is flagged ``usage_total_mismatch`` and the counts are kept as
+        sent. Without all three counts there is nothing to check.
+        """
+        prompt, output, total = reply.input_tokens, reply.output_tokens, reply.total_tokens
+        if prompt is None or output is None or total is None:
+            return
+        gap = total - prompt - output
+        if gap == 0:
+            return
+        if provider is Provider.GEMINI and gap > 0 and reply.reasoning_tokens in (None, gap):
+            reply.reasoning_tokens = gap
+            reply.output_tokens = output + gap
+            return
+        reply.anomalies.add(Anomaly.USAGE_TOTAL_MISMATCH)
 
 
 # --------------------------------------------------------------------------- Anthropic
@@ -1380,9 +1425,13 @@ class GeminiGenerateParser(WireParser):
     ``toolUsePromptTokenCount`` and ``totalTokenCount`` (documented as prompt +
     tool-use prompt + thoughts + candidates; a mismatch is flagged). Proto JSON leaves
     out fields that are zero, so once ``promptTokenCount`` is there an absent part
-    count is 0; with no ``promptTokenCount`` the whole object is treated as unknown.
-    In a stream every chunk carries running totals, so the last chunk's object is
-    used, never a sum.
+    count is 0; with no ``promptTokenCount`` the whole object is treated as unknown,
+    and a reply whose last usage is like that is flagged ``usage_missing`` (a prompt
+    is never zero tokens, so the count was dropped). In a stream every chunk carries
+    running totals, so the last chunk's object is used, never a sum.
+
+    A whole reply with no candidate 0, no ``blockReason`` and no ``error`` is a parse
+    error: nothing came back, and it must not count as a good empty reply.
 
     A candidate ``finishReason`` in :attr:`_REFUSALS` (``SAFETY``,
     ``PROHIBITED_CONTENT``, ``RECITATION``, ``BLOCKLIST``, ``SPII`` and their image
@@ -1496,7 +1545,11 @@ class GeminiGenerateParser(WireParser):
         else:
             doc = reply.parse(body)
             if isinstance(doc, dict):  # one whole reply, or an error
-                self._read_chunk(doc, reply)
+                ended = self._read_chunk(doc, reply)
+                missing = self._first_choice(doc.get("candidates")) is None
+                if missing and not ended and not reply.errors:
+                    # not an error and not a block, yet nothing came back
+                    reply.fail("response has no candidates")
                 self._finish(reply)
                 return
             if isinstance(doc, list):
@@ -1645,7 +1698,13 @@ class GeminiGenerateParser(WireParser):
 
     @staticmethod
     def _finish(reply: _Reply) -> None:
-        if not reply.usage_seen and not reply.errors:
+        """Flag a good reply whose counts are unknown: no usage, or one with no prompt.
+
+        A prompt count that was sent but is not a count already has its own flag.
+        """
+        if reply.errors or reply.input_tokens is not None:
+            return
+        if Anomaly.BAD_USAGE_COUNT not in reply.anomalies:
             reply.anomalies.add(Anomaly.USAGE_MISSING)
 
 

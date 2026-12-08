@@ -102,9 +102,11 @@ class Anomaly(StrEnum):
     #: :data:`MAX_TOKEN_COUNT`; it is recorded as unknown.
     BAD_USAGE_COUNT = "bad_usage_count"
     #: The provider should have reported usage (a whole reply, or a stream that asked
-    #: for it) and did not; the counts are unknown, not zero.
+    #: for it) and did not, or (Gemini) sent it without the prompt count the others
+    #: rest on; the counts are unknown, not zero.
     USAGE_MISSING = "usage_missing"
-    #: Gemini's ``totalTokenCount`` is not the sum of its parts.
+    #: The reported total is not the sum of its parts: Gemini's ``totalTokenCount``,
+    #: or an OpenAI-style ``total_tokens`` with a gap that is not Gemini's thinking.
     USAGE_TOTAL_MISMATCH = "usage_total_mismatch"
     #: The provider ran a tool itself (web search, code execution...). The gateway
     #: refuses these tools, so any sign of one is worth a look.
@@ -149,17 +151,21 @@ class CallTelemetry(_Frozen):
     #: OpenAI: ``prompt_tokens``; Gemini: ``promptTokenCount`` (both include cached).
     input_tokens: NonNegativeInt | None
     #: Generated tokens, thinking included. Gemini reports thinking apart
-    #: (``thoughtsTokenCount``), so it is added to ``candidatesTokenCount`` here.
+    #: (``thoughtsTokenCount``), so it is added to ``candidatesTokenCount`` here; on
+    #: its OpenAI-compatible API thinking is only in ``total_tokens``, so the gap is
+    #: added to ``completion_tokens`` (see ``OpenAIChatParser._settle_usage``).
     output_tokens: NonNegativeInt | None
     cache_read_tokens: NonNegativeInt | None
     cache_write_tokens: NonNegativeInt | None
     #: Thinking tokens, a part of ``output_tokens``: OpenAI
-    #: ``completion_tokens_details.reasoning_tokens``, Gemini ``thoughtsTokenCount``.
+    #: ``completion_tokens_details.reasoning_tokens``, Gemini ``thoughtsTokenCount``
+    #: (on the compatible API, ``total_tokens`` less prompt and completion).
     #: Anthropic and Ollama do not report them.
     reasoning_tokens: NonNegativeInt | None = None
     #: Gemini ``toolUsePromptTokenCount``: prompt tokens from tools the provider ran.
     tool_use_prompt_tokens: NonNegativeInt | None = None
-    #: Gemini ``totalTokenCount``, kept as reported.
+    #: The provider's total as reported: Gemini ``totalTokenCount``, OpenAI-style
+    #: ``usage.total_tokens``.
     total_tokens: NonNegativeInt | None = None
 
     # what was sent
@@ -482,8 +488,13 @@ class RunTelemetry(_Frozen):
     # added in version 5 (None in older summaries)
     #: Calls per :class:`Provider` (``unknown`` for an unknown endpoint).
     calls_by_provider: dict[str, NonNegativeInt] | None = None
-    #: Sum of reported thinking tokens (OpenAI and Gemini only report them).
+    #: Sum of reported thinking tokens (OpenAI and Gemini only report them). A call
+    #: that did not report them adds nothing, so read it with
+    #: :attr:`calls_with_reasoning_tokens`: 0 over no reporting calls (every Anthropic
+    #: run) means unknown, not "did not reason".
     reasoning_tokens: NonNegativeInt | None = None
+    #: Calls that reported a thinking-token count (0 included).
+    calls_with_reasoning_tokens: NonNegativeInt | None = None
     #: Calls that reasoned without a readable trace (see
     #: :attr:`CallTelemetry.hidden_reasoning`).
     calls_with_hidden_reasoning: NonNegativeInt | None = None
@@ -548,6 +559,7 @@ class RunTelemetry(_Frozen):
                 c.provider.value if c.provider else UNKNOWN for c in ordered
             ),
             reasoning_tokens=total([c.reasoning_tokens for c in ordered]),
+            calls_with_reasoning_tokens=sum(1 for c in ordered if c.reasoning_tokens is not None),
             calls_with_hidden_reasoning=sum(1 for c in ordered if c.hidden_reasoning),
             calls_refused=sum(1 for c in ordered if c.refusal is not None),
             server_tool_calls=sum(c.server_tool_calls for c in ordered),

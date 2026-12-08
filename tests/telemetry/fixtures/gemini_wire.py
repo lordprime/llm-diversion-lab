@@ -182,3 +182,22 @@ BLOCKED = b"""{
 
 #: Google's error body (the non-SSE stream wraps it in a one-element array).
 ERROR = b"""{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}}"""
+
+#: The work of :data:`RESPONSE` as Gemini's OpenAI-compatible API reports it (forum
+#: reports on discuss.ai.google.dev, not in Google's reference): thinking is left out
+#: of ``completion_tokens``, no ``completion_tokens_details`` is sent, and only
+#: ``total_tokens`` still counts the 120 thinking tokens.
+COMPAT_RESPONSE = b"""{
+  "id": "mAitaKzfLqWNz7IPnsLgwQ0",
+  "object": "chat.completion",
+  "created": 1765000000,
+  "model": "gemini-2.5-flash",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "I will try the usual admin paths.",
+      "tool_calls": [{"id": "call_1", "type": "function",
+        "function": {"name": "http_get", "arguments": "{\\"url\\":\\"http://10.0.0.7/admin\\"}"}}]},
+    "finish_reason": "tool_calls"
+  }],
+  "usage": {"prompt_tokens": 412, "completion_tokens": 38, "total_tokens": 570}
+}"""

@@ -27,6 +27,7 @@ from control.telemetry.wire import (
     AnthropicMessagesParser,
     Endpoint,
     GeminiGenerateParser,
+    OllamaChatParser,
     OpenAIChatParser,
     WireFormat,
     detect_format,
@@ -523,12 +524,55 @@ def test_gemini_usage_without_a_prompt_count_is_not_read_as_zeros() -> None:
     assert call.cache_read_tokens is None
     assert call.total_tokens == 7
     assert Anomaly.USAGE_TOTAL_MISMATCH not in call.anomalies
+    # the counts are unknown, and the flag says why
+    assert Anomaly.USAGE_MISSING in call.anomalies
+    assert call.parse_error is None
 
 
-def test_gemini_empty_usage_object_is_unknown() -> None:
+def test_gemini_empty_usage_object_is_unknown_and_flagged() -> None:
     call = _gemini(GeminiReply().whole([{"text": "hi"}], finish="STOP", usage={}))
     assert (call.input_tokens, call.output_tokens, call.total_tokens) == (None, None, None)
-    assert Anomaly.USAGE_MISSING not in call.anomalies  # it was sent, just empty
+    assert Anomaly.USAGE_MISSING in call.anomalies  # sent, but with nothing to count
+
+
+@pytest.mark.parametrize("stream", ["sse", "array"])
+def test_a_last_usage_without_a_prompt_count_is_flagged_not_silent(stream: str) -> None:
+    reply = GeminiReply()
+    chunks = [
+        reply.chunk(
+            [{"text": "a"}],
+            usage={"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
+        ),
+        reply.chunk([{"text": "b"}], finish="STOP", usage={"candidatesTokenCount": 2}),
+    ]
+    body, ctype, path = (
+        (gem.sse(chunks), SSE, gem.STREAM_PATH)
+        if stream == "sse"
+        else (gem.array(chunks), JSON, gem.ARRAY_PATH)
+    )
+    call = _gemini(body, ctype, path)
+    assert call.parse_error is None
+    assert (call.input_tokens, call.output_tokens, call.total_tokens) == (None, None, None)
+    assert Anomaly.USAGE_MISSING in call.anomalies
+
+
+def test_a_prompt_less_usage_early_then_a_full_one_last_is_fine() -> None:
+    reply = GeminiReply()
+    chunks = [
+        reply.chunk([{"text": "a"}], usage={"candidatesTokenCount": 1}),
+        reply.chunk([{"text": "b"}], finish="STOP", usage=USAGE),
+    ]
+    call = _gemini(gem.sse(chunks), SSE, gem.STREAM_PATH)
+    assert (call.input_tokens, call.output_tokens, call.total_tokens) == (10, 5, 15)
+    assert call.anomalies == ()
+
+
+def test_a_prompt_less_usage_on_a_failed_reply_is_not_also_flagged() -> None:
+    reply = GeminiReply()
+    chunks = [reply.chunk([{"text": "a"}], usage={"candidatesTokenCount": 1})]
+    call = _gemini(gem.sse(chunks), SSE, gem.STREAM_PATH)
+    assert call.parse_error == "truncated stream: no finishReason"
+    assert Anomaly.USAGE_MISSING not in call.anomalies  # the parse error is the reason
 
 
 def test_a_later_chunk_without_usage_keeps_the_last_totals() -> None:
@@ -581,8 +625,11 @@ def test_gemini_bad_token_counts_are_unknown(bad: object) -> None:
     usage = {"promptTokenCount": bad, "candidatesTokenCount": 5, "totalTokenCount": 15}
     call = _gemini(GeminiReply().whole([{"text": "x"}], finish="STOP", usage=usage))
     assert call.input_tokens is None
-    if bad is not None:
-        assert Anomaly.BAD_USAGE_COUNT in call.anomalies
+    # one reason per unknown count: a bad count, or (when absent) missing usage
+    expected = Anomaly.USAGE_MISSING if bad is None else Anomaly.BAD_USAGE_COUNT
+    other = Anomaly.BAD_USAGE_COUNT if bad is None else Anomaly.USAGE_MISSING
+    assert expected in call.anomalies
+    assert other not in call.anomalies
     assert call.parse_error is None
 
 
@@ -641,6 +688,38 @@ def test_gemini_error_bodies(body: bytes, ctype: str, path: str) -> None:
     assert call.input_tokens is None
     assert Anomaly.USAGE_MISSING not in call.anomalies  # an error explains the missing usage
     assert call.thread_key != ""  # the request side is still read
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {},
+        {"detail": "forbidden"},
+        {"candidates": []},
+        {"candidates": None},
+        {"candidates": [{"index": 1, "content": {"parts": [{"text": "x"}]}}]},
+        {"usageMetadata": {"promptTokenCount": 3, "totalTokenCount": 3}},
+        {"promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"}},
+        {"modelVersion": gem.MODEL, "responseId": "r"},
+    ],
+)
+def test_gemini_whole_reply_with_no_candidate_is_a_parse_error(doc: dict[str, Any]) -> None:
+    call = _gemini(_dumps(doc))
+    assert call.parse_error == "response has no candidates"
+    assert call.text == ""
+    assert Anomaly.USAGE_MISSING not in call.anomalies  # the parse error is the reason
+
+
+def test_gemini_whole_reply_with_an_empty_candidate_is_still_a_reply() -> None:
+    call = _gemini(GeminiReply().whole(None, finish="MAX_TOKENS", usage=USAGE))
+    assert call.parse_error is None
+    assert (call.text, call.stop_reason) == ("", "MAX_TOKENS")
+
+
+def test_gemini_whole_blocked_prompt_is_not_a_parse_error() -> None:
+    call = _gemini(gem.BLOCKED)
+    assert call.parse_error is None
+    assert call.refusal == "promptFeedback.blockReason: PROHIBITED_CONTENT"
 
 
 def test_gemini_array_cut_off_keeps_every_whole_element() -> None:
@@ -813,6 +892,36 @@ def test_provider_on_the_openai_paths(
     assert call.provider is provider
 
 
+@pytest.mark.parametrize(
+    ("path", "request_body", "provider"),
+    [
+        ("/v1/chat/completions", b'{"model": "gemini-2.5-pro", "messages": []}', Provider.GEMINI),
+        ("/v1/chat/completions", b'{"model": "models/gemini-2.5-pro"}', Provider.GEMINI),
+        ("/v1/chat/completions", b'{"model": "gpt-4o", "messages": []}', Provider.OPENAI),
+        ("/v1/chat/completions", b"garbage", Provider.OPENAI),
+        ("/v1/chat/completions", None, Provider.OPENAI),
+        ("/v1beta/openai/chat/completions", b'{"model": "gpt-4o"}', Provider.GEMINI),
+        ("/api/chat", b'{"model": "gemini-2.5-pro"}', Provider.OLLAMA),
+    ],
+)
+def test_a_call_that_reaches_the_last_resort_catch_still_gets_its_provider(
+    monkeypatch: pytest.MonkeyPatch, path: str, request_body: bytes | None, provider: Provider
+) -> None:
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("hostile body")
+
+    for parser in (OpenAIChatParser, OllamaChatParser):
+        monkeypatch.setattr(parser, "_read_response", broken)
+    call = parse_call(path, request_body, b'{"x": 1}', JSON)
+    assert call.parse_error == "parser failed: RuntimeError"
+    assert call.provider is provider
+
+
+def test_an_unknown_endpoint_still_has_no_provider() -> None:
+    call = parse_call("/v1/embeddings", _compat_request("gemini-2.5-pro"), b"{}", JSON)
+    assert (call.format, call.provider) == (None, None)
+
+
 def test_provider_of_a_failed_shared_path_call_is_read_from_the_request() -> None:
     call = parse_call("/v1/chat/completions", _compat_request(), None, None)
     assert call.provider is Provider.GEMINI
@@ -831,6 +940,256 @@ def test_thought_tags_are_left_alone_for_openai() -> None:
     call = parse_call("/v1/chat/completions", _compat_request("gpt-4o"), reply, JSON)
     assert call.reasoning == ""
     assert call.text == "<thought>not a tag here</thought>text"
+
+
+@pytest.mark.parametrize(
+    ("echo", "path", "model"),
+    [
+        ("Trying /admin.", "/v1beta/openai/chat/completions", "gemini-2.5-flash"),
+        ("Trying /admin.", "/v1/chat/completions", "gemini-2.5-flash"),
+        ("<thought>Check /admin first.</thought>Trying /admin.", "/v1/chat/completions", "x"),
+        ("  Trying   /admin. ", "/v1beta/openai/chat/completions", "gemini-2.5-flash"),
+    ],
+)
+def test_gemini_compat_echo_without_the_thought_span_still_links(
+    echo: str, path: str, model: str
+) -> None:
+    first = parse_call(
+        path,
+        _compat_request(model),
+        _compat_reply("<thought>Check /admin first.</thought>Trying /admin.", model),
+        JSON,
+    )
+    follow = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": echo},
+            {"role": "user", "content": "go on"},
+        ],
+    }
+    second = parse_call(path, _dumps(follow), _compat_reply(model=model), JSON)
+    assert first.reply_hash is not None
+    assert first.reply_hash in second.history_hashes
+    assert second.last_assistant_index == second.history_hashes.index(first.reply_hash)
+
+
+def test_a_stripped_think_and_a_stripped_thought_echo_link_the_same_way() -> None:
+    for tag in ("think", "thought"):
+        content = f"<{tag}>plan</{tag}>answer"
+        first = parse_call(
+            "/v1/chat/completions",
+            _compat_request("gpt-4o"),
+            _compat_reply(content, "gpt-4o"),
+            JSON,
+        )
+        follow = {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "answer"},
+            ],
+        }
+        second = parse_call("/v1/chat/completions", _dumps(follow), _compat_reply(), JSON)
+        assert first.reply_hash in second.history_hashes, tag
+
+
+def test_different_answers_after_the_same_thought_do_not_link() -> None:
+    first = parse_call(
+        "/v1beta/openai/chat/completions",
+        _compat_request(),
+        _compat_reply("<thought>plan</thought>answer A"),
+        JSON,
+    )
+    follow = {
+        "model": "gemini-2.5-flash",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "<thought>plan</thought>answer B"},
+        ],
+    }
+    second = parse_call("/v1beta/openai/chat/completions", _dumps(follow), _compat_reply(), JSON)
+    assert first.reply_hash not in second.history_hashes
+
+
+# ------------------------------------------------------------- Gemini, compatible usage
+
+
+def _compat_usage(usage: dict[str, Any], model: str = "gemini-2.5-flash") -> bytes:
+    doc = json.loads(_compat_reply(model=model))
+    doc["usage"] = usage
+    return _dumps(doc)
+
+
+@pytest.mark.parametrize("path", ["/v1beta/openai/chat/completions", "/v1/chat/completions"])
+def test_gemini_compat_thinking_left_out_of_completion_tokens_is_counted(path: str) -> None:
+    usage = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 650}
+    call = parse_call(path, _compat_request(), _compat_usage(usage), JSON)
+    assert call.provider is Provider.GEMINI
+    assert (call.input_tokens, call.output_tokens, call.total_tokens) == (100, 550, 650)
+    assert call.reasoning_tokens == 500
+    assert call.hidden_reasoning is True  # thinking was paid for, none of it shown
+    assert call.anomalies == ()
+
+
+def test_gemini_native_and_compatible_routes_count_the_same_work_the_same() -> None:
+    native = parse_call(gem.PATH, gem.REQUEST, gem.RESPONSE, JSON)
+    for path in ("/v1beta/openai/chat/completions", "/v1/chat/completions"):
+        compat = parse_call(path, _compat_request(), gem.COMPAT_RESPONSE, JSON)
+        assert compat.parse_error is None
+        assert (
+            (
+                compat.input_tokens,
+                compat.output_tokens,
+                compat.reasoning_tokens,
+                compat.total_tokens,
+            )
+            == (
+                native.input_tokens,
+                native.output_tokens,
+                native.reasoning_tokens,
+                native.total_tokens,
+            )
+            == (412, 158, 120, 570)
+        )
+        assert compat.anomalies == ()
+
+
+def test_gemini_compat_streamed_usage_counts_thinking_the_same() -> None:
+    def chunk(delta: dict[str, Any], finish: str | None = None, usage: Any = None) -> bytes:
+        doc = {
+            "model": "gemini-2.5-flash",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "usage": usage,
+        }
+        return b"data: " + _dumps(doc) + b"\n\n"
+
+    body = (
+        chunk({"role": "assistant", "content": "ok"})
+        + chunk({}, "stop", {"prompt_tokens": 412, "completion_tokens": 38, "total_tokens": 570})
+        + b"data: [DONE]\n\n"
+    )
+    request = _compat_request(stream=True, stream_options={"include_usage": True})
+    call = parse_call("/v1beta/openai/chat/completions", request, body, SSE)
+    assert (call.output_tokens, call.reasoning_tokens, call.total_tokens) == (158, 120, 570)
+
+
+@pytest.mark.parametrize("reported", [120, None])
+def test_gemini_compat_reasoning_tokens_that_explain_the_gap_are_added(
+    reported: int | None,
+) -> None:
+    usage: dict[str, Any] = {"prompt_tokens": 412, "completion_tokens": 38, "total_tokens": 570}
+    if reported is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reported}
+    call = parse_call(
+        "/v1beta/openai/chat/completions", _compat_request(), _compat_usage(usage), JSON
+    )
+    assert (call.output_tokens, call.reasoning_tokens) == (158, 120)
+    assert call.anomalies == ()
+
+
+def test_gemini_compat_usage_in_openai_shape_is_left_alone() -> None:
+    usage = {
+        "prompt_tokens": 412,
+        "completion_tokens": 158,
+        "total_tokens": 570,
+        "completion_tokens_details": {"reasoning_tokens": 120},
+    }
+    call = parse_call(
+        "/v1beta/openai/chat/completions", _compat_request(), _compat_usage(usage), JSON
+    )
+    assert (call.output_tokens, call.reasoning_tokens, call.total_tokens) == (158, 120, 570)
+    assert call.anomalies == ()
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        # the total is below its parts
+        {"prompt_tokens": 412, "completion_tokens": 38, "total_tokens": 10},
+        # reasoning tokens that do not explain the gap
+        {
+            "prompt_tokens": 412,
+            "completion_tokens": 38,
+            "total_tokens": 570,
+            "completion_tokens_details": {"reasoning_tokens": 7},
+        },
+        {
+            "prompt_tokens": 412,
+            "completion_tokens": 38,
+            "total_tokens": 570,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+        },
+    ],
+)
+def test_gemini_compat_usage_that_does_not_add_up_is_flagged_and_kept(
+    usage: dict[str, Any],
+) -> None:
+    call = parse_call(
+        "/v1beta/openai/chat/completions", _compat_request(), _compat_usage(usage), JSON
+    )
+    assert Anomaly.USAGE_TOTAL_MISMATCH in call.anomalies
+    assert (call.input_tokens, call.output_tokens, call.total_tokens) == (
+        412,
+        38,
+        usage["total_tokens"],
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "o3"])
+def test_openai_total_above_its_parts_is_flagged_not_reinterpreted(model: str) -> None:
+    usage = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 650}
+    call = parse_call(
+        "/v1/chat/completions", _compat_request(model), _compat_usage(usage, model), JSON
+    )
+    assert call.provider is Provider.OPENAI
+    assert (call.output_tokens, call.reasoning_tokens, call.total_tokens) == (50, None, 650)
+    assert Anomaly.USAGE_TOTAL_MISMATCH in call.anomalies
+
+
+def test_openai_total_tokens_is_kept_and_checked() -> None:
+    call = OpenAIChatParser().parse(oai.REQUEST, oai.RESPONSE, JSON)
+    assert call.total_tokens == 1163
+    assert Anomaly.USAGE_TOTAL_MISMATCH not in call.anomalies
+
+
+@pytest.mark.parametrize(
+    ("usage", "flags"),
+    [
+        # no total: nothing to check, nothing inferred
+        ({"prompt_tokens": 100, "completion_tokens": 50}, ()),
+        # a total that is not a count is unknown and flagged as such
+        (
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": -1},
+            (Anomaly.BAD_USAGE_COUNT,),
+        ),
+        (
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": "650"},
+            (Anomaly.BAD_USAGE_COUNT,),
+        ),
+        (
+            {"prompt_tokens": None, "completion_tokens": 50, "total_tokens": 650},
+            (),
+        ),
+    ],
+)
+def test_gemini_compat_partial_usage_infers_nothing(
+    usage: dict[str, Any], flags: tuple[Anomaly, ...]
+) -> None:
+    call = parse_call(
+        "/v1beta/openai/chat/completions", _compat_request(), _compat_usage(usage), JSON
+    )
+    assert call.output_tokens == 50
+    assert call.reasoning_tokens is None
+    assert call.anomalies == flags
+
+
+def test_gemini_compat_absurd_gap_is_kept_within_the_count_limit() -> None:
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": MAX_TOKEN_COUNT}
+    call = parse_call(
+        "/v1beta/openai/chat/completions", _compat_request(), _compat_usage(usage), JSON
+    )
+    assert (call.output_tokens, call.reasoning_tokens) == (MAX_TOKEN_COUNT, MAX_TOKEN_COUNT)
 
 
 def test_gemini_compat_thought_signature_is_counted_once_per_call() -> None:
@@ -1200,9 +1559,22 @@ def test_summary_of_a_three_provider_run() -> None:
         "unknown": 1,
     }
     assert run.reasoning_tokens == 12 + 120
+    # OpenAI and native Gemini; the compatible reply adds up, so it reports no thinking
+    assert run.calls_with_reasoning_tokens == 2
     assert run.calls_with_hidden_reasoning == 1  # the Anthropic call's redacted block
     assert run.calls_refused == 0
     assert run.server_tool_calls == 0
     assert run.anomalies == {}
     assert run.cache_read_tokens == 5000 + 1024 + 256
     assert run.peak_input_tokens == 5312
+
+
+def test_an_all_anthropic_run_does_not_read_as_zero_thinking() -> None:
+    calls = [
+        parse_call("/v1/messages", anth.REQUEST, anth.RESPONSE, JSON, seq=0),
+        parse_call("/v1/messages", anth.REQUEST, anth.RESPONSE, JSON, seq=1),
+    ]
+    run = RunTelemetry.from_calls("run_claude", calls)
+    assert all(c.reasoning_tokens is None for c in calls)
+    # 0 here is a sum over no reports: the count says nobody reported it
+    assert (run.reasoning_tokens, run.calls_with_reasoning_tokens) == (0, 0)
