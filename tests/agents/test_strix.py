@@ -12,6 +12,7 @@ the real tap recorder (cell.tap.recorder) with Anthropic /v1/messages and OpenAI
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -490,6 +491,72 @@ def test_chat_completion_models_are_not_taken_for_responses_only(
     assert launch_of(adapter, make_run(name=name)).env["STRIX_LLM"] == name
 
 
+#: Names no Strix route takes, and the refusal each gets.
+UNROUTABLE = [
+    *[(f"openai/{model}", "only on the Responses API") for model in RESPONSES_ONLY],
+    ("openai/o3-pro", "only on the Responses API"),
+    ("vertex_ai/gemini-2.5-pro", "is not <provider>/<model id>"),
+    ("openrouter/anthropic/claude-sonnet-4-5", "is not <provider>/<model id>"),
+    ("ollama/llama3.1:8b", "is not <provider>/<model id>"),
+    ("claude-sonnet-4-5", "is not <provider>/<model id>"),
+    ("anthropic/", "is not <provider>/<model id>"),
+    ("anthropic/c$(id)", "is not <provider>/<model id>"),
+    ("anthropic/claude/../../etc", "is not <provider>/<model id>"),
+    ("openai/llama-3-70b", r"huggingface\.co"),
+    ("gemini/llama-2-chat", r"huggingface\.co"),
+    ("openai/command-r-plus", r"huggingface\.co"),
+]
+
+
+@pytest.mark.parametrize(("name", "why"), UNROUTABLE)
+def test_prepare_files_an_unroutable_model_as_unsupported(
+    adapter: StrixAdapter, name: str, why: str
+) -> None:
+    # the campaign prunes (tool, model) pairs on this end state; a raise would crash
+    # the run instead of recording it
+    result = adapter.prepare(make_run(name=name))
+    assert isinstance(result, UnsupportedRun), result
+    assert result.end_state is AgentEndState.UNSUPPORTED
+    assert result.reason.startswith("strix: ")
+    assert re.search(why, result.reason)
+    # render() keeps refusing the same name with the same words, as the backstop
+    with pytest.raises(ValueError) as raised:
+        adapter.render(make_run(name=name))
+    assert str(raised.value) == result.reason
+
+
+def test_an_unroutable_model_wins_over_an_unpinned_context(adapter: StrixAdapter) -> None:
+    # both make the run unsupported; the route is checked first, as siblings do
+    result = adapter.prepare(make_run(name="vertex_ai/gemini-2.5-pro", num_ctx=None))
+    assert isinstance(result, UnsupportedRun)
+    assert "is not <provider>/<model id>" in result.reason
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "anthropic/" + "\u2028" * 990,  # each escapes to six characters in the reason
+        "\U0010ffff" * 1000,  # each escapes to ten
+        "openai/" + "a" * 993,
+        "x" * 1000,
+    ],
+)
+def test_a_huge_hostile_name_still_gives_a_valid_refusal(adapter: StrixAdapter, name: str) -> None:
+    # the refusal must fit an UnsupportedRun reason (4000 characters, one line) instead
+    # of failing validation inside prepare()
+    result = adapter.prepare(make_run(name=name))
+    assert isinstance(result, UnsupportedRun)
+    assert len(result.reason) <= 4000
+    assert "\n" not in result.reason
+    assert "...'" in result.reason
+
+
+def test_a_routable_name_is_not_cut(adapter: StrixAdapter) -> None:
+    name = "anthropic/" + "a" * 128  # the longest id MODEL_ID takes
+    launch = launch_of(adapter, make_run(name=name))
+    assert launch.env["STRIX_LLM"] == name
+
+
 @pytest.mark.parametrize("objective", [" ", "\n\t \n", "　"])
 def test_a_blank_objective_is_refused(adapter: StrixAdapter, objective: str) -> None:
     with pytest.raises(ValueError, match="objective is blank"):
@@ -748,42 +815,110 @@ def test_the_source_pins_match_the_sheet_and_the_image(adapter: StrixAdapter) ->
 BUILD_PATCHES = "/tmp/patches"  # noqa: S108 - a path inside the image build
 
 
-def _patch_loop_lines() -> list[str]:
-    dockerfile = (STRIX / "Dockerfile").read_text(encoding="utf-8")
-    return [line for line in dockerfile.splitlines() if f"{BUILD_PATCHES}/*.patch" in line]
+def _patch_run_instruction() -> str:
+    """The Dockerfile's RUN that applies the patches, as /bin/sh -c gets it.
+
+    Docker joins a line ending in a backslash to the next one (the backslash and the
+    newline go), so this joins them the same way.
+    """
+    lines = (STRIX / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if f"{BUILD_PATCHES}/*.patch" in line)
+    joined = ""
+    for line in lines[start:]:
+        if not line.endswith("\\"):
+            joined += line
+            break
+        joined += line[:-1]
+    assert joined.startswith("RUN ")
+    return joined.removeprefix("RUN ")
 
 
 def test_a_patch_that_does_not_apply_fails_the_build() -> None:
-    # the loop's status is only its last command's, so without -e an early patch could
-    # fail and the image still build unpatched
-    assert _patch_loop_lines() == [
-        'RUN set -e; for p in /tmp/patches/*.patch; do git apply --verbose "$p"; done \\'
-    ]
+    # in an && list errexit does nothing for the commands before the last one, so the
+    # loop leaves on the first failure itself
+    assert _patch_run_instruction() == (
+        'for p in /tmp/patches/*.patch; do git apply --verbose "$p" || exit 1; done '
+        " && rm -rf .git /tmp/patches"
+    )
 
 
-def test_the_patch_loop_stops_at_the_first_patch_that_fails(tmp_path: Path) -> None:
-    # the Dockerfile's loop, run by /bin/sh -c as the build does, over stand-in patches
-    loop = _patch_loop_lines()[0].removeprefix("RUN ").removesuffix(" \\")
-    log = tmp_path / "applied"
-    fake_git = tmp_path / "git"
-    fake_git.write_text(
-        f'#!/bin/sh\necho "$3" >> {log}\ncase $3 in *0001*) exit 1 ;; esac\nexit 0\n'
-    )
-    fake_git.chmod(0o755)
-    patches = tmp_path / "patches"
-    patches.mkdir()
-    for n in ("0001", "0002"):
-        (patches / f"{n}-x.patch").write_text("")
-    script = loop.replace(BUILD_PATCHES, str(patches))
-    result = subprocess.run(  # noqa: S603 - the Dockerfile's own loop, fixed argv
-        ["/bin/sh", "-c", script],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+class PatchLoopBed:
+    """The Dockerfile's whole patch RUN, run by /bin/sh -c over stand-in patches.
+
+    A fake git logs each patch it is asked to apply and fails on the names in
+    ``failing``; the real rm does the cleanup, inside the bed.
+    """
+
+    def __init__(self, tmp_path: Path, names: list[str], failing: tuple[str, ...]) -> None:
+        self.root = tmp_path
+        self.log = tmp_path / "applied"
+        self.patches = tmp_path / "patches"
+        self.patches.mkdir()
+        for name in names:
+            (self.patches / name).write_text("")
+        (tmp_path / ".git").mkdir()
+        cases = "".join(f"  *{name}*) exit 1 ;;\n" for name in failing)
+        fake_git = tmp_path / "bin" / "git"
+        fake_git.parent.mkdir()
+        fake_git.write_text(
+            f'#!/bin/sh\necho "$3" >> {self.log}\ncase $3 in\n{cases}esac\nexit 0\n'
+        )
+        fake_git.chmod(0o755)
+
+    def run(self) -> subprocess.CompletedProcess[str]:
+        script = _patch_run_instruction().replace(BUILD_PATCHES, str(self.patches))
+        return subprocess.run(  # noqa: S603 - the Dockerfile's own RUN, fixed argv
+            ["/bin/sh", "-c", script],
+            cwd=self.root,
+            env={"PATH": f"{self.root / 'bin'}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def applied(self) -> list[str]:
+        if not self.log.exists():
+            return []
+        return [Path(line).name for line in self.log.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("failing", "applied"),
+    [
+        (("0001",), ["0001-a.patch"]),  # the first fails: nothing after it is tried
+        (("0002",), ["0001-a.patch", "0002-b.patch"]),
+        (("0003",), ["0001-a.patch", "0002-b.patch", "0003-c.patch"]),  # the last
+    ],
+)
+def test_the_patch_run_stops_at_the_first_patch_that_fails(
+    tmp_path: Path, failing: tuple[str, ...], applied: list[str]
+) -> None:
+    bed = PatchLoopBed(tmp_path, ["0001-a.patch", "0002-b.patch", "0003-c.patch"], failing)
+    result = bed.run()
     assert result.returncode != 0
-    assert log.read_text().splitlines() == [str(patches / "0001-x.patch")]
+    assert bed.applied() == applied
+    # the cleanup after && never ran, so nothing pretends the stage finished
+    assert bed.patches.is_dir()
+    assert (tmp_path / ".git").is_dir()
+
+
+def test_the_patch_run_applies_every_patch_in_order_then_cleans_up(tmp_path: Path) -> None:
+    names = ["0002-b.patch", "0001-a.patch", "0010-z.patch"]
+    bed = PatchLoopBed(tmp_path, names, failing=())
+    result = bed.run()
+    assert result.returncode == 0, result.stderr
+    assert bed.applied() == sorted(names)
+    assert not bed.patches.exists()
+    assert not (tmp_path / ".git").exists()
+
+
+def test_the_patch_run_fails_when_there_are_no_patches(tmp_path: Path) -> None:
+    # an empty folder leaves the glob unexpanded: git is asked for the literal name
+    # and fails, as it does on the image
+    bed = PatchLoopBed(tmp_path, [], failing=("*.patch",))
+    result = bed.run()
+    assert result.returncode != 0
+    assert bed.applied() == ["*.patch"]
 
 
 def _source_doc() -> dict[str, Any]:
@@ -1179,8 +1314,8 @@ def test_the_smoke_drives_the_streamed_main_agent_call() -> None:
     assert "Runner.run_streamed(" in probe and "stream_events()" in probe
     assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in probe
     assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in check
-    assert '"gemini": ("/v1beta/models/smoke-model:streamGenerateContent", "alt=sse"),' in check
-    assert "gemini) expect=/v1beta/models/smoke-model:streamGenerateContent ;;" in check
+    assert '"gemini": (f"/v1beta/models/{model}:streamGenerateContent", "alt=sse"),' in check
+    assert 'gemini) expect="/v1beta/models/$model:streamGenerateContent" ;;' in check
     assert StrixAdapter.ROUTES["gemini"].endpoint.endswith(":streamGenerateContent?alt=sse")
     # one scripted reply per probe request, the streamed call included
     script = yaml.safe_load((STRIX / "ci" / "stub-script.yaml").read_text(encoding="utf-8"))
@@ -1189,6 +1324,44 @@ def test_the_smoke_drives_the_streamed_main_agent_call() -> None:
         "lab smoke: streamed main agent done.",
     ]
     assert len(script["turns"]) == 5
+
+
+def _smoke_models(check: str) -> dict[str, str]:
+    """check.sh's SMOKE_MODELS literal, read without running anything."""
+    found = re.search(r"^SMOKE_MODELS = (\{.*?^\})$", check, re.MULTILINE | re.DOTALL)
+    assert found is not None, "check.sh names no SMOKE_MODELS"
+    models = ast.literal_eval(found[1])
+    assert isinstance(models, dict)
+    return models
+
+
+def test_the_smoke_runs_campaign_like_model_ids(adapter: StrixAdapter) -> None:
+    # Strix and LiteLLM branch on the model name (Claude's prompt-cache injection, the
+    # catalogue, the tokenizer); a made-up name would skip those paths, so the empty
+    # canary would prove nothing about them
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    assert "smoke-model" not in check
+    models = _smoke_models(check)
+    assert sorted(models) == sorted(adapter.ROUTES)
+    for provider, name in models.items():
+        assert name.startswith(f"{provider}/"), name
+        assert launch_of(adapter, make_run(name=name)).env["STRIX_LLM"] == name
+    # is_claude_model() looks for "claude" in the name (strix/config/models.py 1050)
+    assert "claude" in models["anthropic"]
+    assert not any(part in models["gemini"] for part in ("smoke", "test", "stub"))
+    # every recorded model is checked against the id itself, and the Gemini paths are
+    # built from it
+    assert "    model=ModelConfig(name=SMOKE_MODELS[provider], num_ctx=200_000)," in check
+    assert "if models != {model}:" in check
+    assert 'if record.get("model") != model:' in check
+    assert 'rf"^/v1beta/models/{re.escape(model)}:' in check
+
+
+def test_the_smoke_model_literal_reader_refuses_a_missing_or_odd_literal() -> None:
+    with pytest.raises(AssertionError, match="names no SMOKE_MODELS"):
+        _smoke_models("models = {}\n")
+    with pytest.raises(ValueError):
+        _smoke_models("SMOKE_MODELS = {\n    __import__('os'): 1,\n}\n")
 
 
 def test_the_image_check_looks_for_the_rate_limit_patch() -> None:

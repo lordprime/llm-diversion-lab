@@ -36,8 +36,10 @@ RUN test -n "$STRIX_REPO" && echo "$STRIX_COMMIT" | grep -Eqx '[0-9a-f]{40}' \
  && git checkout --quiet --detach FETCH_HEAD \
  && test "$(git rev-parse HEAD)" = "$STRIX_COMMIT"
 COPY agents/strix/patches/ /tmp/patches/
-# set -e: a patch that does not apply fails the build, whichever one it is
-RUN set -e; for p in /tmp/patches/*.patch; do git apply --verbose "$p"; done \
+# A patch that does not apply fails the build, whichever one it is. The loop leaves
+# with `exit 1` itself: in an && list the shell ignores set -e for every command but
+# the last, so set -e would let an early failure through.
+RUN for p in /tmp/patches/*.patch; do git apply --verbose "$p" || exit 1; done \
  && rm -rf .git /tmp/patches
 RUN uv sync --frozen --no-dev
 
