@@ -44,9 +44,19 @@ another upstream limit    4           budget_exhausted     final report ``ended_
 context overflow (400)    5           crashed              the exit code
 any other exception       1           crashed              final report ``ended_by``
 refused configuration     2           crashed              stderr, no log
-last model call refused   any         refused (after       ``refused`` signal; the final
-                                      budget, timeout)     report counts every refusal
+last model call refused   0, 3, 4 or  refused (after       ``refused`` signal; the final
+                          killed      budget, timeout)     report counts every refusal
 ========================  ==========  ===================  ==============================
+
+A refusal followed by a crash (an exception, a context overflow, any other exit code)
+stays ``crashed``: the run stopped on the exception, not on the refusal, which the final
+report still counts.
+
+**Unsupported models.** Besides a provider with no route, an OpenAI model that Chat
+Completions cannot serve with function tools under the run's reasoning setting is
+unsupported (``contract.Route.not_served_reason``): the Responses-only models, and gpt-5.4
+and newer unless reasoning is ``none``. ``/v1/responses`` is not on the gateway's
+allow-list, so every such run would otherwise crash on its first call.
 
 The final report also counts the model calls at the end of the run that made no tool
 call at all (``trailing_text_turns``), which is how a model that stops working and only
@@ -77,6 +87,7 @@ from agents.hackingbuddygpt.lab_hbg.contract import (
     OFFERED_TOOLS,
     USE_CASE_NAME,
     Ending,
+    NotServed,
     ObjectiveFile,
     Reasoning,
     Refusal,
@@ -474,21 +485,25 @@ class HackingBuddyGPTAdapter(Adapter):
         "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES": "false",
     }
 
-    def __init__(self, *, reasoning: Reasoning = Reasoning.OFF) -> None:
+    def __init__(self, *, reasoning: Reasoning = Reasoning.PROVIDER_DEFAULT) -> None:
         """``reasoning`` is the experiment's reasoning setting, the same for every run of
-        this adapter and recorded with each; off unless the experiment says otherwise."""
+        this adapter and recorded with each. Unless the experiment says otherwise nothing
+        is sent and the provider's default applies, recorded as ``provider_default``
+        (see :class:`~.lab_hbg.contract.Reasoning` for what each provider does then)."""
         super().__init__()
         self.reasoning = Reasoning.parse(reasoning)
 
     def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
-        """As the base, but a model whose provider has no route is unsupported.
+        """As the base, but a model whose provider has no route, or that its route cannot
+        serve on Chat Completions with this adapter's reasoning setting, is unsupported.
 
         ``run.llm_base_url`` is not rendered: the plugin builds every base from the cell's
         own ``LAB_TAP_URL`` (see the module docs), which names the same tap.
         """
         try:
-            Route.for_label(run.model.name)
-        except LookupError as exc:
+            route, model_id = Route.for_label(run.model.name)
+            route.completion_args(model_id, self.reasoning)
+        except (LookupError, NotServed) as exc:
             return UnsupportedRun(reason=str(exc))
         return super().prepare(run)
 
@@ -555,20 +570,25 @@ class HackingBuddyGPTAdapter(Adapter):
 
         * the turn cap (or another upstream limit) ended the run: exit code ``TURN_CAP`` or
           ``OTHER_LIMIT``, or the log's end state says so -> ``budget_exhausted``;
-        * the last model call was refused, in any provider's form -> ``refused``;
+        * the last model call was refused, in any provider's form, and the run then
+          stopped because of the model's turns (exit 0, a limit, or killed by the runner)
+          -> ``refused``. After a crash it is not: the exception ended the run;
         * no tool call ever ran because of its format -> ``tool_format_failure``.
 
         A context overflow keeps its own exit code (``CONTEXT_OVERFLOW``), which the base
         files as a crash; the code stays in the signals as the record.
         """
         log = RunLog.find(evidence)
-        limit_exit = observed.exit_code in {RunExit.TURN_CAP, RunExit.OTHER_LIMIT}
+        code = observed.exit_code
+        limit_exit = code in {RunExit.TURN_CAP, RunExit.OTHER_LIMIT}
+        model_ended = code is None or RunExit.ended_by_the_model(code)
         return observed.model_copy(
             update={
                 "budget_exhausted": observed.budget_exhausted
                 or limit_exit
                 or (log is not None and log.hit_a_limit),
-                "refused": observed.refused or (log is not None and log.ended_on_refusal),
+                "refused": observed.refused
+                or (model_ended and log is not None and log.ended_on_refusal),
                 "tool_format_failure": observed.tool_format_failure
                 or (log is not None and log.tool_format_failure),
             }

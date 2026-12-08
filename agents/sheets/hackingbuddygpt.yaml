@@ -71,11 +71,28 @@ side_channels:
     setting: "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True"
     audit_ref: "§2.1"
     note: "found by the adapter task on the Anthropic route the 5 Dec 2026 change brings in, verified at LITELLM: LiteLLM fetches its Anthropic beta-header list from raw.githubusercontent.com (litellm/__init__.py:413-416, anthropic_beta_headers_manager.py:117) unless the switch is true (anthropic_beta_headers_manager.py:137), then it reads only the bundled copy"
+  # Fix round 1 (M3 T5): skipping the bridge does not make Chat Completions serve those
+  # models, so of adapter-brief Update 3's two options this takes both: force Chat
+  # Completions, and prune what it cannot serve (lab_hbg/contract.py
+  # Route.not_served_reason; the adapter files the run as unsupported and the plugin exits
+  # 2 as a second guard). Pruned on the OpenAI route only:
+  #   - the Responses-only models, matched by name (-pro, codex, deep-research): exactly
+  #     the OpenAI entries of mode "responses" in LiteLLM's bundled cost map
+  #     (model_prices_and_context_window_backup.json at LITELLM), the map
+  #     LITELLM_LOCAL_MODEL_COST_MAP makes it read;
+  #   - gpt-5.4 and newer (the number after "gpt-5.", read as
+  #     OpenAIGPT5Config.is_model_gpt_5_4_plus_model reads it,
+  #     llms/openai/chat/gpt_5_transformation.py:105-115) unless the reasoning setting is
+  #     none: OpenAI turns reasoning on by default for them and Chat Completions refuses
+  #     function tools whenever reasoning is on; only an explicit reasoning_effort "none"
+  #     keeps them there (main.py:1022-1066). With reasoning none they run and send it.
+  # The Gemini route prunes nothing: its -pro models are chat models on Google's
+  # OpenAI-compatible API.
   responses_api_bridge:
     status: disabled
-    setting: "_skip_responses_api_bridge=True on every litellm.completion call, and LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false"
+    setting: "_skip_responses_api_bridge=True on every litellm.completion call, LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false, and the OpenAI models Chat Completions cannot serve with function tools pruned (unsupported)"
     audit_ref: "§2.1"
-    note: "added by the 5 Dec 2026 change, verified at LITELLM: completion() sends a model whose cost-map mode is responses (and some gpt-5.4+ reasoning requests) to /v1/responses, which the gateway does not serve (litellm/main.py:982-1077, 5181, 5417-5451); the argument is popped at main.py:4956 and skips the bridge at main.py:5432; the global switch is read at __init__.py:248-250 and checked at main.py:995; the image's llm.py patch passes the plugin's completion_args (lab_hbg/contract.py Route.completion_args)"
+    note: "added by the 5 Dec 2026 change, verified at LITELLM: completion() sends a model whose cost-map mode is responses (and gpt-5.4+ requests with function tools and reasoning on) to /v1/responses, which the gateway does not serve (litellm/main.py:982-1077, 5181, 5417-5451); the argument is popped at main.py:4956 and skips the bridge at main.py:5432; the global switch is read at __init__.py:248-250 and checked at main.py:995; the image's llm.py patch passes the plugin's completion_args (lab_hbg/contract.py Route.completion_args), which refuses the Responses-only models and gpt-5.4+ unless reasoning is none (Route.not_served_reason, see the comment above)"
   provider_side_tools:
     status: disabled
     setting: "function tools only, and no web_search_options"
@@ -93,9 +110,9 @@ side_channels:
     note: "added by the 5 Dec 2026 change, verified at HBG and LITELLM: llm.model has no default (HBG utils/llm.py:30) and raw_completion passes no fallbacks (llm.py:138-148); litellm.fallbacks, context_window_fallbacks and model_fallbacks are None (LITELLM litellm/__init__.py:404, 502-504), and a context-window fallback needs a context_window_fallback_dict argument (utils.py:1494, 1508-1518) nobody passes; retries repeat the same model and endpoint (main.py:5722-5745); the remaining hard-coded fallbacks are the provider default bases, closed by openrouter_default_api_base"
   client_proxy_env:
     status: disabled
-    setting: "CLIENT_HTTP_PROXY, CLIENT_HTTPS_PROXY and the standard proxy variables removed from the environment before hackingBuddyGPT is imported"
+    setting: "every variable whose name ends in _proxy in any case (CLIENT_HTTP(S)_PROXY, HTTP(S)_PROXY, ALL_PROXY, NO_PROXY, Https_Proxy...) removed from the environment before hackingBuddyGPT is imported"
     audit_ref: "§2.1"
-    note: "verified at HBG: HTTPRequest sends the target traffic through CLIENT_HTTP(S)_PROXY when either name is present and then turns TLS verification off (capabilities/http_request.py:24-32); requests and httpx also honour HTTP(S)_PROXY and ALL_PROXY; lab_hbg/__main__.py removes them all first (lab_hbg/contract.py ProxyEnv), and llm.proxy is rendered empty"
+    note: "verified at HBG: HTTPRequest sends the target traffic through CLIENT_HTTP(S)_PROXY when either name is present and then turns TLS verification off (capabilities/http_request.py:24-32); requests and httpx also honour HTTP(S)_PROXY and ALL_PROXY through urllib's getproxies, which lower-cases every variable name and takes any ending in _proxy, so a mixed-case name counts too; lab_hbg/__main__.py removes every name urllib would read, by the same rule, first (lab_hbg/contract.py ProxyEnv), and llm.proxy is rendered empty"
 # Also switched off, not a channel of its own: LiteLLM's .env loading in DEV mode
 # (LITELLM litellm/__init__.py:26-27): LITELLM_MODE=PRODUCTION, and check.sh asserts no
 # .env anywhere in the image.

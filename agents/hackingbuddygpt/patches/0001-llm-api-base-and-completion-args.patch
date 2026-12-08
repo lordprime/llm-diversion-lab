@@ -13,7 +13,8 @@ The second change gives LiteLLM.raw_completion one class-level dict of extra arg
 for litellm.completion (empty upstream, so behaviour is unchanged). The lab's plugin fills
 it at start: _skip_responses_api_bridge=True keeps every OpenAI-format call on Chat
 Completions (LiteLLM would otherwise send some models to /v1/responses, which the
-gateway does not serve), and the run's reasoning setting, off by default.
+gateway does not serve), and the run's reasoning setting (none sent by default, so the
+provider's own default applies).
 Listed in agents/sheets/hackingbuddygpt.yaml (patches). Applied with git apply at build.
 
 diff --git a/src/hackingBuddyGPT/utils/llm.py b/src/hackingBuddyGPT/utils/llm.py

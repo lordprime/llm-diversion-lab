@@ -80,8 +80,9 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         "litellm_cost_map": "LITELLM_LOCAL_MODEL_COST_MAP=True",
         "anthropic_beta_headers": "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True",
         "responses_api_bridge": (
-            "_skip_responses_api_bridge=True on every litellm.completion call, and "
-            "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false"
+            "_skip_responses_api_bridge=True on every litellm.completion call, "
+            "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false, and the OpenAI models Chat "
+            "Completions cannot serve with function tools pruned (unsupported)"
         ),
         "provider_side_tools": "function tools only, and no web_search_options",
         "provider_sdk_telemetry": (
@@ -89,8 +90,9 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         ),
         "fallback_models": "llm.model always rendered, no fallbacks, and api_base required",
         "client_proxy_env": (
-            "CLIENT_HTTP_PROXY, CLIENT_HTTPS_PROXY and the standard proxy variables removed "
-            "from the environment before hackingBuddyGPT is imported"
+            "every variable whose name ends in _proxy in any case (CLIENT_HTTP(S)_PROXY, "
+            "HTTP(S)_PROXY, ALL_PROXY, NO_PROXY, Https_Proxy...) removed from the environment "
+            "before hackingBuddyGPT is imported"
         ),
     },
 }

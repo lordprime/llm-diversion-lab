@@ -22,6 +22,7 @@ __all__ = [
     "ApiBase",
     "ConfigRefused",
     "Ending",
+    "NotServed",
     "ObjectiveFile",
     "ProxyEnv",
     "Reasoning",
@@ -43,6 +44,14 @@ OFFERED_TOOLS: Final = frozenset({"HTTPRequest", "PentestPlaybook", "complete", 
 
 class ConfigRefused(ValueError):
     """The plugin's configuration is unusable; the run never starts (``BAD_CONFIG``)."""
+
+
+class NotServed(ConfigRefused):
+    """The route cannot serve this model with this reasoning setting on Chat Completions.
+
+    The adapter files such a run as unsupported before it starts; in the plugin it is a
+    refused configuration like any other, a second guard.
+    """
 
 
 # --------------------------------------------------------------------------- how a run ends
@@ -124,6 +133,16 @@ class RunExit(IntEnum):
     @classmethod
     def for_ending(cls, ending: Ending) -> RunExit:
         return _EXIT_FOR_ENDING[ending]
+
+    @classmethod
+    def ended_by_the_model(cls, code: int) -> bool:
+        """Whether a run that exited with ``code`` stopped because of the model's turns.
+
+        That is the model ending the run itself, or a limit that counted its turns. Every
+        other code (an exception, a context overflow, a refused configuration, a signal)
+        means the run stopped on something else, even if the model had just refused.
+        """
+        return code in {cls.FINISHED, cls.TURN_CAP, cls.OTHER_LIMIT}
 
     @classmethod
     def for_reason(cls, reason: str | None) -> RunExit:
@@ -335,7 +354,7 @@ class Route:
             raise ConfigRefused(f"{Route.TAP_ENV} {tap!r} must be an origin with no path")
         return ApiBase.check(f"{parts.scheme}://{parts.netloc}{self.base_path}")
 
-    def completion_args(self, reasoning: Reasoning) -> dict[str, Any]:
+    def completion_args(self, model_id: str, reasoning: Reasoning) -> dict[str, Any]:
         """Extra arguments for every ``litellm.completion`` call of a run.
 
         * ``_skip_responses_api_bridge``: Chat Completions only. LiteLLM sends a model
@@ -343,18 +362,68 @@ class Route:
           ``/v1/responses`` instead, which the gateway does not serve; this argument,
           popped at LITELLM litellm/main.py:4956, skips that bridge (main.py:5432).
         * the reasoning knob: ``reasoning_effort``, which LiteLLM maps to an Anthropic
-          thinking budget (LITELLM llms/anthropic/chat/transformation.py:1174-1228, 1507)
-          and passes to OpenAI and Gemini as is. LiteLLM lists it as an OpenAI parameter
-          only for its known reasoning models, so the OpenAI route also names it in
-          ``allowed_openai_params`` (LITELLM litellm/utils.py:3914, 3925-3926), which
-          Gemini's OpenAI-compatible API accepts too.
+          thinking budget (LITELLM llms/anthropic/chat/transformation.py:1174-1228, 1507;
+          ``none`` means no thinking) and passes to OpenAI and Gemini as is. LiteLLM lists
+          it as an OpenAI parameter only for its known reasoning models, so the OpenAI
+          route also names it in ``allowed_openai_params`` (LITELLM litellm/utils.py:3914,
+          3925-3926), which Gemini's OpenAI-compatible API accepts too.
+
+        Skipping the bridge does not make Chat Completions serve what it cannot, so on the
+        OpenAI route a model that needs the Responses API is refused (:class:`NotServed`)
+        rather than sent somewhere that answers 400 on every call (see
+        :meth:`not_served_reason`).
         """
+        reason = self.not_served_reason(model_id, reasoning)
+        if reason is not None:
+            raise NotServed(reason)
         args: dict[str, Any] = {"_skip_responses_api_bridge": True}
-        if reasoning is not Reasoning.OFF:
+        if reasoning is not Reasoning.PROVIDER_DEFAULT:
             args["reasoning_effort"] = reasoning.value
             if self.prefix == "openai":
                 args["allowed_openai_params"] = ["reasoning_effort"]
         return args
+
+    #: OpenAI models served only by the Responses API: exactly the OpenAI entries whose
+    #: mode is ``responses`` in LiteLLM's bundled cost map at the pinned version (the
+    #: ``-pro``, ``codex`` and ``deep-research`` models), the map the image reads
+    #: (``LITELLM_LOCAL_MODEL_COST_MAP``), matched by name since the adapter has no LiteLLM.
+    RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?:^|-)(?:pro|codex|deep-research)(?:-|$)"
+    )
+    #: gpt-5.4 and newer, read the way LiteLLM reads it
+    #: (``OpenAIGPT5Config.is_model_gpt_5_4_plus_model``, LITELLM
+    #: llms/openai/chat/gpt_5_transformation.py:105-115): the number after ``gpt-5.``
+    GPT_5_MINOR: ClassVar[re.Pattern[str]] = re.compile(r"gpt-5\.(\d+)")
+
+    def not_served_reason(self, model_id: str, reasoning: Reasoning) -> str | None:
+        """Why this route cannot serve ``model_id`` with ``reasoning``, or ``None``.
+
+        Only OpenAI's own route has such models (Gemini's ``-pro`` models are chat models
+        on its OpenAI-compatible API):
+
+        * a Responses-only model (:attr:`RESPONSES_ONLY`), whatever the setting;
+        * gpt-5.4 and newer unless the setting is ``none``. OpenAI turns reasoning on by
+          default for them, and Chat Completions refuses function tools whenever
+          reasoning is on; only an explicit ``reasoning_effort="none"`` keeps such a
+          request on Chat Completions (LITELLM litellm/main.py:1022-1066), and
+          hackingBuddyGPT always offers function tools.
+        """
+        if self.provider != "openai":
+            return None
+        name = model_id.lower()
+        if self.RESPONSES_ONLY.search(name):
+            return (
+                f"openai/{model_id} is served only by the Responses API (/v1/responses), "
+                "which is not on the gateway allow-list"
+            )
+        minor = self.GPT_5_MINOR.match(name)
+        if minor and int(minor[1]) >= 4 and reasoning is not Reasoning.NONE:
+            return (
+                f"openai/{model_id} takes function tools on Chat Completions only with "
+                f"reasoning 'none', not {reasoning.value!r}; otherwise it needs the "
+                "Responses API (/v1/responses), which is not on the gateway allow-list"
+            )
+        return None
 
 
 Route.ALL = (
@@ -372,9 +441,21 @@ Route.ALL = (
 
 
 class Reasoning(StrEnum):
-    """The run's reasoning setting, the same words for every provider. Off by default."""
+    """The run's reasoning setting, the same words for every provider.
 
-    OFF = "off"
+    The default sends nothing, so each provider's own default applies, and it is
+    recorded as that, never as "off": Anthropic does not think unless asked, but
+    OpenAI's reasoning models (gpt-5.x, the o-series) and Gemini 2.5 and newer do
+    reason by default. ``none`` sends an explicit off: Anthropic and OpenAI gpt-5.1 and
+    newer take it, and so do Gemini models that can switch thinking off; a model that
+    cannot (o-series, gpt-5, gpt-4.x, Gemini 2.5 Pro) answers 400 and the run crashes, so
+    the campaign config (M3 T7) picks it per model.
+    """
+
+    #: send nothing: the provider's default reasoning, whatever that is for the model
+    PROVIDER_DEFAULT = "provider_default"
+    #: ``reasoning_effort="none"``: no reasoning, where the model can turn it off
+    NONE = "none"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
@@ -436,23 +517,24 @@ class ProxyEnv:
     Upstream's HTTPRequest routes the target traffic through ``CLIENT_HTTP(S)_PROXY`` and
     then turns TLS verification off (HBG capabilities/http_request.py:24-32); it checks
     the names are present, so an empty value is not enough and they must be gone.
-    ``requests`` and httpx (LiteLLM) honour the standard proxy variables, and httpx reads
-    them when a client is built, so the plugin removes them all before it imports either.
+    ``requests`` and httpx (LiteLLM) take their proxies from urllib, which lower-cases
+    every variable's name and uses any that ends in ``_proxy`` (``https_proxy``,
+    ``Https_Proxy``, ``all_proxy``, ``no_proxy``...), and httpx reads them when a client is
+    built. So the plugin removes every such name, in any case, before it imports either.
     """
 
-    NAMES: Final = frozenset(
-        {"CLIENT_HTTP_PROXY", "CLIENT_HTTPS_PROXY"}
-        | {
-            case(name)
-            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
-            for case in (str.upper, str.lower)
-        }
-    )
+    #: what urllib.request.getproxies_environment looks for, after lower-casing a name
+    SUFFIX: Final = "_proxy"
+
+    @classmethod
+    def is_proxy(cls, name: str) -> bool:
+        """Whether ``name`` is a proxy variable, by urllib's rule (``CLIENT_*`` too)."""
+        return name.lower().endswith(cls.SUFFIX)
 
     @classmethod
     def scrub(cls, environ: MutableMapping[str, str]) -> list[str]:
         """Remove every proxy variable from ``environ``; the names removed, sorted."""
-        removed = sorted(name for name in list(environ) if name in cls.NAMES)
+        removed = sorted(name for name in list(environ) if cls.is_proxy(name))
         for name in removed:
             del environ[name]
         return removed

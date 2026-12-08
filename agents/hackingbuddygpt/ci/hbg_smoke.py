@@ -22,10 +22,10 @@ There is one scenario per wire format (Anthropic, OpenAI, and Gemini's OpenAI-co
 API), plus a turn-cap run. A scenario passes when every request reached its route's chat
 path or is one the scenario explains, each chat request has the run's model, the
 objective in its system prompt and exactly the offered function tools (no hosted tool, no
-``web_search_options``, no reasoning setting while it is off), the key is nowhere in the
-command, no URL and no cell-owned variable is in the launch, the canary saw nothing,
-the plugin exited with the scenario's code, and the adapter reads the run's log back to
-the scenario's ending, end state and tool calls. Every
+``web_search_options``, no reasoning setting while it is the provider's default), the key
+is nowhere in the command, no URL and no cell-owned variable is in the launch, the canary
+saw nothing, the plugin exited with the scenario's code, and the adapter reads the run's
+log back to the scenario's ending, end state and tool calls. Every
 model call path in the sheet must map to a route a scenario covers (:class:`CallPaths`).
 """
 

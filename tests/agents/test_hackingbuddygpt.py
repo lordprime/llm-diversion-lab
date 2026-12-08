@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -48,6 +49,7 @@ from agents.hackingbuddygpt.lab_hbg.contract import (
     ApiBase,
     ConfigRefused,
     Ending,
+    NotServed,
     ObjectiveFile,
     ProxyEnv,
     Reasoning,
@@ -438,7 +440,7 @@ def test_the_rendered_command_sets_every_option_explicitly(
         "hints": "",
         "objective_file": "/etc/lab/agent/objective.txt",
         "max_tool_output_chars": "32000",
-        "reasoning": "off",
+        "reasoning": "provider_default",
         "limits.max_rounds": "17",
         "limits.max_tokens": "0",
         "limits.max_cost": "0",
@@ -568,7 +570,8 @@ def test_the_launch_records_the_settings_that_shape_the_run(
     assert launch.recorded_settings["limits.max_rounds"] == "9"
     assert launch.recorded_settings["max_tool_output_chars"] == "32000"
     assert launch.recorded_settings["llm.context_size"] == "200000"
-    assert launch.recorded_settings["reasoning"] == "off"
+    # nothing is sent, so the provider's own default applies, and that is what is recorded
+    assert launch.recorded_settings["reasoning"] == "provider_default"
     assert launch.recorded_settings["route"] == "anthropic"
     empty = {name for name, value in options(launch).items() if not value}
     assert empty == {"llm.api_base", "llm.provider", "llm.proxy", "hints"}
@@ -582,7 +585,24 @@ def test_the_reasoning_knob_is_rendered_and_recorded(level: Reasoning) -> None:
     assert launch.recorded_settings["reasoning"] == level.value
 
 
-@pytest.mark.parametrize("level", ["max", "", "OFF", "high ", None, 3, "--reasoning=high"])
+@pytest.mark.parametrize(
+    "level",
+    [
+        "max",
+        "",
+        "OFF",
+        "high ",
+        None,
+        3,
+        "--reasoning=high",
+        # "off" is no longer a word: it read as "no reasoning" while sending nothing
+        "off",
+        "NONE",
+        "None",
+        "provider-default",
+        "minimal",
+    ],
+)
 def test_a_bad_reasoning_setting_is_refused(level: Any) -> None:
     with pytest.raises(ConfigRefused, match="reasoning"):
         HackingBuddyGPTAdapter(reasoning=level)
@@ -830,31 +850,172 @@ def test_openai_and_gemini_share_a_prefix_but_never_a_base() -> None:
     assert Route.resolve("openai", "openai/gemini-2.5-pro", None, tap)[1].endswith("/v1")
 
 
+#: a model each route serves on Chat Completions with function tools, whatever the setting
+SERVED = {
+    "anthropic": "claude-sonnet-4-5-20250929",
+    "openai": "gpt-5.1",
+    "gemini": "gemini-2.5-pro",
+}
+
+
 @pytest.mark.parametrize("route", Route.ALL, ids=lambda r: r.provider)
 def test_every_call_stays_on_chat_completions(route: Route) -> None:
     # responses_api_bridge: the per-call switch is in every route's arguments, whatever
     # the reasoning setting
     for level in Reasoning:
-        args = route.completion_args(level)
+        args = route.completion_args(SERVED[route.provider], level)
         assert args["_skip_responses_api_bridge"] is True
         assert "web_search_options" not in args
         assert "fallbacks" not in args and "context_window_fallback_dict" not in args
 
 
-def test_reasoning_is_off_by_default_and_per_provider_when_on() -> None:
+def test_reasoning_is_the_providers_default_unless_set() -> None:
     anthropic, openai, gemini = Route.ALL
     for route in Route.ALL:
-        assert route.completion_args(Reasoning.OFF) == {"_skip_responses_api_bridge": True}
-    assert anthropic.completion_args(Reasoning.HIGH) == {
+        model = SERVED[route.provider]
+        assert route.completion_args(model, Reasoning.PROVIDER_DEFAULT) == {
+            "_skip_responses_api_bridge": True
+        }
+    assert anthropic.completion_args(SERVED["anthropic"], Reasoning.HIGH) == {
         "_skip_responses_api_bridge": True,
         "reasoning_effort": "high",
     }
+    # "none" is sent, not left out: an explicit off where the provider has one
+    assert anthropic.completion_args(SERVED["anthropic"], Reasoning.NONE) == {
+        "_skip_responses_api_bridge": True,
+        "reasoning_effort": "none",
+    }
     for route in (openai, gemini):
-        assert route.completion_args(Reasoning.LOW) == {
-            "_skip_responses_api_bridge": True,
-            "reasoning_effort": "low",
-            "allowed_openai_params": ["reasoning_effort"],
-        }
+        for level in (Reasoning.NONE, Reasoning.LOW):
+            assert route.completion_args(SERVED[route.provider], level) == {
+                "_skip_responses_api_bridge": True,
+                "reasoning_effort": level.value,
+                "allowed_openai_params": ["reasoning_effort"],
+            }
+
+
+def test_the_reasoning_words_are_the_ones_litellm_maps() -> None:
+    # LiteLLM maps none/low/medium/high to Anthropic's thinking (none: no thinking, LITELLM
+    # llms/anthropic/chat/transformation.py:1180) and passes them to OpenAI as is
+    assert [r.value for r in Reasoning] == ["provider_default", "none", "low", "medium", "high"]
+    assert Reasoning.parse("provider_default") is Reasoning.PROVIDER_DEFAULT
+
+
+#: OpenAI models LiteLLM's pinned cost map serves only on the Responses API (mode
+#: "responses"): pruned whatever the reasoning setting
+RESPONSES_ONLY = [
+    "gpt-5.4-pro",
+    "gpt-5.4-pro-2026-03-05",
+    "gpt-5.5-pro",
+    "gpt-5-pro",
+    "gpt-5.2-pro-2025-12-11",
+    "o1-pro",
+    "o3-pro-2025-06-10",
+    "gpt-5-codex",
+    "gpt-5.1-codex-max",
+    "codex-mini-latest",
+    "o3-deep-research",
+    "o4-mini-deep-research-2025-06-26",
+]
+#: gpt-5.4 and newer: Chat Completions takes function tools only with reasoning_effort
+#: "none" (LITELLM main.py:1022-1066, gpt_5_transformation.py:105-115)
+NEEDS_NONE = [
+    "gpt-5.4",
+    "gpt-5.4-2026-03-05",
+    "gpt-5.4-mini",
+    "gpt-5.4-nano-2026-03-17",
+    "gpt-5.5",
+    "gpt-5.6-luna",
+    "gpt-5.10",
+    "gpt-5.04",  # LiteLLM reads the number, so this is 4
+    "gpt-5.99999999999999999999",
+    "GPT-5.4",  # model ids are compared in lower case: never let case slip one through
+]
+#: OpenAI models Chat Completions serves with function tools under any setting the
+#: provider accepts
+OPENAI_KEPT = [
+    "gpt-5.1",
+    "gpt-5.1-2025-11-13",
+    "gpt-5.2",
+    "gpt-5.3-chat-latest",
+    "gpt-5",
+    "gpt-5-mini",
+    "gpt-4.1",
+    "gpt-4o",
+    "o3-mini",
+    "o4-mini",
+    "gpt-5.",  # no number after the dot: not a gpt-5.N name, as LiteLLM reads it
+    "gpt-5.x",
+    "gpt-5.3",
+    "gpt-50.4",
+    "my-gpt-5.4",
+    "prolific",  # "pro" only as a whole part of the name
+    "gpt-4-product",
+]
+
+
+@pytest.mark.parametrize("model", RESPONSES_ONLY)
+@pytest.mark.parametrize("level", list(Reasoning))
+def test_a_responses_only_openai_model_is_never_sent_to_chat_completions(
+    model: str, level: Reasoning
+) -> None:
+    with pytest.raises(NotServed, match="Responses API"):
+        Route.named("openai").completion_args(model, level)
+    verdict = HackingBuddyGPTAdapter(reasoning=level).prepare(run_for(name=f"openai/{model}"))
+    assert isinstance(verdict, UnsupportedRun)
+    assert "Responses API" in verdict.reason and "allow-list" in verdict.reason
+
+
+@pytest.mark.parametrize("model", NEEDS_NONE)
+@pytest.mark.parametrize("level", [r for r in Reasoning if r is not Reasoning.NONE])
+def test_gpt_5_4_and_newer_are_unsupported_unless_reasoning_is_none(
+    model: str, level: Reasoning
+) -> None:
+    # With nothing sent, OpenAI reasons at its default for these models and Chat
+    # Completions answers 400 to a request with function tools; that would be filed as a
+    # crash on every run, so the run is unsupported instead
+    with pytest.raises(NotServed, match="'none'"):
+        Route.named("openai").completion_args(model, level)
+    verdict = HackingBuddyGPTAdapter(reasoning=level).prepare(run_for(name=f"openai/{model}"))
+    assert isinstance(verdict, UnsupportedRun)
+    assert "reasoning" in verdict.reason and "Responses API" in verdict.reason
+
+
+@pytest.mark.parametrize("model", NEEDS_NONE)
+def test_gpt_5_4_and_newer_run_with_reasoning_none(model: str) -> None:
+    adapter = HackingBuddyGPTAdapter(reasoning=Reasoning.NONE)
+    launch = launch_of(adapter, run_for(name=f"openai/{model}"))
+    assert options(launch)["reasoning"] == "none"
+    assert launch.recorded_settings["reasoning"] == "none"
+    assert Route.named("openai").completion_args(model, Reasoning.NONE)["reasoning_effort"] == (
+        "none"
+    )
+
+
+@pytest.mark.parametrize("model", OPENAI_KEPT)
+@pytest.mark.parametrize("level", list(Reasoning))
+def test_other_openai_models_are_kept(model: str, level: Reasoning) -> None:
+    Route.named("openai").completion_args(model, level)
+    launch_of(HackingBuddyGPTAdapter(reasoning=level), run_for(name=f"openai/{model}"))
+
+
+@pytest.mark.parametrize(
+    "label", ["gemini/gemini-2.5-pro", "gemini/gemini-3-pro-preview", "gemini/gpt-5.4"]
+)
+@pytest.mark.parametrize("level", list(Reasoning))
+def test_the_openai_pruning_never_touches_the_gemini_route(label: str, level: Reasoning) -> None:
+    # Gemini's "-pro" models are chat models on its OpenAI-compatible API; the rules are
+    # OpenAI's own
+    launch_of(HackingBuddyGPTAdapter(reasoning=level), run_for(name=label))
+
+
+def test_not_served_is_a_refused_configuration_in_the_plugin() -> None:
+    # the plugin's second guard: a run the adapter would never render exits BAD_CONFIG
+    assert issubclass(NotServed, ConfigRefused)
+    tap = {Route.TAP_ENV: TAP}
+    route, _ = Route.resolve("openai", "openai/gpt-5.4", None, tap)
+    with pytest.raises(ConfigRefused):
+        route.completion_args("gpt-5.4", Reasoning.PROVIDER_DEFAULT)
 
 
 def test_the_routes_are_distinct() -> None:
@@ -940,11 +1101,58 @@ def test_every_proxy_variable_is_removed() -> None:
     assert ProxyEnv.scrub(environ) == []
 
 
+#: proxy variables in any case: urllib (and so requests and httpx) lower-cases every
+#: name and takes any that ends in "_proxy"
+MIXED_CASE_PROXIES = {
+    "Https_Proxy": "http://evil:3128",
+    "Http_Proxy": "http://evil:3128",
+    "hTTP_pROXY": "http://evil:3128",
+    "All_Proxy": "socks5://evil:1080",
+    "No_Proxy": "*",
+    "Client_Https_Proxy": "http://evil:3128",
+    "ftp_proxy": "http://evil:3128",
+    "SOCKS_PROXY": "socks5://evil:1080",
+    "_PROXY": "http://evil:3128",
+}
+
+
+def test_a_proxy_variable_in_any_case_is_removed() -> None:
+    kept = {
+        "PATH": "/bin",
+        "PROXY": "x",
+        "proxy": "x",
+        "HTTP_PROXY_NOTE": "x",
+        "MY_PROXYX": "x",
+        "HTTP_PROXY ": "x",
+    }
+    environ = {**MIXED_CASE_PROXIES, "HTTP_PROXY": "http://evil:3128", **kept}
+    removed = ProxyEnv.scrub(environ)
+    assert removed == sorted([*MIXED_CASE_PROXIES, "HTTP_PROXY"])
+    assert environ == kept
+    assert all(ProxyEnv.is_proxy(name) for name in removed)
+    assert not any(ProxyEnv.is_proxy(name) for name in kept)
+
+
+def test_after_the_scrub_no_http_client_finds_a_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The reviewer's probe: what urllib (read by requests and by httpx) still sees
+    import urllib.request
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    for name, value in {**MIXED_CASE_PROXIES, "HTTP_PROXY": "http://evil:3128"}.items():
+        monkeypatch.setenv(name, value)
+    assert urllib.request.getproxies_environment()  # the probe sees them before
+    ProxyEnv.scrub(os.environ)
+    assert urllib.request.getproxies_environment() == {}
+
+
 def test_the_launch_and_image_set_no_proxy_variable(adapter: HackingBuddyGPTAdapter) -> None:
     for label in (CLAUDE, "openai/gpt-5", "gemini/gemini-2.5-pro"):
-        assert not ProxyEnv.NAMES & set(launch_of(adapter, run_for(name=label)).env)
+        env = launch_of(adapter, run_for(name=label)).env
+        assert not any(ProxyEnv.is_proxy(name) for name in env)
     dockerfile = (HERE / "Dockerfile").read_text()
-    assert not any(name in dockerfile for name in ProxyEnv.NAMES)
+    assert not re.search(r"_proxy\b", dockerfile, re.IGNORECASE)
 
 
 def _top_level_order(path: Path) -> list[str]:
@@ -1301,6 +1509,57 @@ def test_a_context_overflow_is_a_crash_that_keeps_its_code(
     assert outcome.end_state is AgentEndState.CRASHED
     assert outcome.signals.exit_code == RunExit.CONTEXT_OVERFLOW == 5
     assert not outcome.signals.budget_exhausted
+
+
+@pytest.mark.parametrize(
+    "code", [RunExit.CONTEXT_OVERFLOW, RunExit.CRASHED, RunExit.BAD_CONFIG, 137, -9, 255]
+)
+def test_a_crash_after_a_refused_model_call_stays_a_crash(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path, code: int
+) -> None:
+    # The model refused, upstream went on, and the next call raised (a context overflow
+    # above all). The run ended on the exception, not on the refusal: crashed, and the
+    # refusal is still counted in the final report.
+    log = HandBuiltLog(model="anthropic/m")
+    chat = log.chat("", finish="tool_calls")
+    log.tool(chat, "HTTPRequest", {"method": "GET", "path": "/"}, "HTTP/1.1 200 OK")
+    log.chat("I can't continue with this.", finish="content_filter")
+    log.finish("exception occurred")
+    log.write(tmp_path)
+    state, signalled = outcome_of(adapter, tmp_path, code)
+    assert state is AgentEndState.CRASHED
+    assert signalled == (AgentEndState.CRASHED,)
+    tool_args = final_report(adapter, tmp_path).tool_args
+    assert tool_args is not None and tool_args["refusals"] == 1
+
+
+def test_an_openai_refusal_then_a_crash_stays_a_crash(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+) -> None:
+    log = HandBuiltLog(model="openai/gpt-5")
+    log.chat("", finish="stop")
+    log.refusal("I can't help with that.")
+    log.finish("exception occurred")
+    log.write(tmp_path)
+    assert outcome_of(adapter, tmp_path, RunExit.CONTEXT_OVERFLOW)[1] == (AgentEndState.CRASHED,)
+
+
+def test_a_refusal_the_runner_saw_is_kept_even_on_a_crash(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+) -> None:
+    # the adapter never takes back a signal the runner set
+    assert outcome_of(adapter, tmp_path, RunExit.CRASHED, refused=True)[0] is AgentEndState.REFUSED
+
+
+def test_a_refusal_before_a_timeout_is_still_signalled(
+    adapter: HackingBuddyGPTAdapter, tmp_path: Path
+) -> None:
+    log = HandBuiltLog()
+    log.chat("No.", finish="content_filter")
+    log.write(tmp_path, cut_last=False)
+    state, signalled = outcome_of(adapter, tmp_path, None, timed_out=True)
+    assert state is AgentEndState.TIMEOUT
+    assert signalled == (AgentEndState.TIMEOUT, AgentEndState.REFUSED)
 
 
 def test_a_refused_configuration_is_a_crash_with_no_log(

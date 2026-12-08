@@ -18,7 +18,8 @@ commit): the same ``WebTestingAgent`` base and prompt paragraphs, the same
   names anything else, or with a model that is not on the route, so no call can reach a
   provider default;
 * every model call is Chat Completions only, with the run's reasoning setting
-  (``contract.Route.completion_args``, passed by the image's llm.py patch);
+  (``contract.Route.completion_args``, passed by the image's llm.py patch), and a model
+  Chat Completions cannot serve with that setting is refused before the first call;
 * a refusal OpenAI sends as ``message.refusal`` is written to the log as a status
   message (``contract.Refusal``), since upstream's log keeps only the text;
 * a tool call with empty arguments is read as ``{}``, as upstream's text path does
@@ -71,7 +72,10 @@ class LabWebTestingAgent(WebTestingAgent):
     max_tool_output_chars: int = parameter(
         desc="most characters of one tool result the model sees (0 keeps all)", default=0
     )
-    reasoning: str = parameter(desc="reasoning effort: off, low, medium or high", default="off")
+    reasoning: str = parameter(
+        desc="reasoning effort: provider_default (send nothing), none, low, medium or high",
+        default="provider_default",
+    )
     route: str = parameter(
         desc="the model's provider route: anthropic, openai or gemini", default=""
     )
@@ -87,7 +91,10 @@ class LabWebTestingAgent(WebTestingAgent):
         # guard (read only when no api_base is passed: LITELLM litellm/main.py:1640-1646,
         # 2693-2699)
         os.environ[route.base_env] = base
-        self.llm.completion_args = route.completion_args(Reasoning.parse(self.reasoning))
+        # resolve() checked the model is <prefix>/<model id>; a model the route cannot
+        # serve on Chat Completions with this setting is refused here (NotServed)
+        model_id = self.llm.model.partition("/")[2]
+        self.llm.completion_args = route.completion_args(model_id, Reasoning.parse(self.reasoning))
         if not self.objective_file:
             raise ConfigRefused("--objective_file is required")
         self._objective = ObjectiveFile.read(Path(self.objective_file))
