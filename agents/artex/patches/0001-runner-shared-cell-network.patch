@@ -1,0 +1,318 @@
+Why: under the lab, artex-runner talks to the Docker daemon only through the cell's
+cell-guard (DEVELOPMENT_PLAN §2.4), which forces every container onto the cell network,
+refuses to create or connect networks, and never mounts a host path. At v0.7.1 the
+runner creates a per-task internal network plus the shared egress-net, connects the
+egress proxy to both, and bind-mounts host directories for the task workspace and the
+proxy's audit log, so cell-guard refuses every task. This patch adds an opt-in mode,
+ARTEX_SHARED_NETWORK=1 (off by default: upstream behaviour is unchanged without it):
+  - no network is created, inspected or connected; the daemon (cell-guard) picks it;
+  - the worker mounts the named volume ARTEX_WORKSPACE_VOLUME at ARTEX_WORKSPACE_MOUNT,
+    where the panel and the runner see the same task directories, and starts in its
+    task's directory; exec working directories under /workspace map onto it;
+  - the egress proxy keeps its audit log in its own tmpfs instead of a host bind;
+  - the worker reaches the proxy by the name the daemon actually gave it (cell-guard
+    prefixes names), read back with an inspect of the proxy;
+  - the runner refuses to start if the volume, the mount or the workspace root is wrong.
+The worker still has no way out but its task's egress proxy (HTTP_PROXY/ALL_PROXY), whose
+allow-list is unchanged. Touches sandbox/docker.go and cmd/artex-runner/main.go.
+
+diff --git a/cmd/artex-runner/main.go b/cmd/artex-runner/main.go
+index 8303131..2497c19 100644
+--- a/cmd/artex-runner/main.go
++++ b/cmd/artex-runner/main.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"os/signal"
++	"path/filepath"
+ 	"strings"
+ 	"syscall"
+ 	"time"
+@@ -37,6 +38,28 @@ func main() {
+ 	hostWSRoot := envOr("ARTEX_HOST_WORKSPACE_ROOT", wsRoot)
+ 	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
+ 	hostAuditRoot := envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot)
++	// ARTEX_SHARED_NETWORK=1 runs tasks on the network the daemon assigns and
++	// shares the task directory through the named volume ARTEX_WORKSPACE_VOLUME,
++	// mounted at ARTEX_WORKSPACE_MOUNT in the runner and in every worker. Both
++	// must be set and the workspace root must lie under the mount, or the runner
++	// refuses to start.
++	shared := strings.TrimSpace(os.Getenv("ARTEX_SHARED_NETWORK")) == "1"
++	wsVolume := strings.TrimSpace(os.Getenv("ARTEX_WORKSPACE_VOLUME"))
++	wsMount := strings.TrimSpace(os.Getenv("ARTEX_WORKSPACE_MOUNT"))
++	if shared {
++		if wsVolume == "" || strings.ContainsAny(wsVolume, "/:") {
++			log.Fatalf("[runner] ARTEX_SHARED_NETWORK=1 needs ARTEX_WORKSPACE_VOLUME, a volume name (got %q)", wsVolume)
++		}
++		if !filepath.IsAbs(wsMount) || filepath.Clean(wsMount) == "/" {
++			log.Fatalf("[runner] ARTEX_SHARED_NETWORK=1 needs ARTEX_WORKSPACE_MOUNT, an absolute path (got %q)", wsMount)
++		}
++		rel, err := filepath.Rel(filepath.Clean(wsMount), filepath.Clean(wsRoot))
++		if err != nil || rel == "." || !filepath.IsLocal(rel) {
++			log.Fatalf("[runner] %s=%q is not under ARTEX_WORKSPACE_MOUNT=%q", sandbox.EnvWorkspaceRoot, wsRoot, wsMount)
++		}
++	} else {
++		wsVolume, wsMount = "", ""
++	}
+ 	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
+ 		SocketPath:        sock,
+ 		WorkerImage:       envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage),
+@@ -47,6 +70,9 @@ func main() {
+ 		HostAuditRoot:     hostAuditRoot,
+ 		TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
+ 		EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
++		SharedNetwork:     shared,
++		WorkspaceVolume:   wsVolume,
++		WorkspaceMount:    wsMount,
+ 	})
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 6632615..83b31a6 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -32,6 +32,17 @@ type DockerConfig struct {
+ 	HostAuditRoot     string // host path used in Docker bind mounts for AuditRoot
+ 	TaskNetPrefix     string // default artex-task-
+ 	EgressNet         string // default egress-net
++	// SharedNetwork runs every task on the network the daemon (or a guarding
++	// proxy in front of it) puts containers on: no per-task network and no
++	// egress-net are created, and nothing is connected to a second network. The
++	// worker still reaches the outside only through its task's egress proxy.
++	SharedNetwork bool
++	// WorkspaceVolume is a named volume mounted at WorkspaceMount in the worker,
++	// in place of the host bind of the task directory. It must hold
++	// WorkspaceRoot at the same path the runner sees it, so the panel, the
++	// runner and the worker share one task directory. Used with SharedNetwork.
++	WorkspaceVolume string
++	WorkspaceMount  string
+ }
+ 
+ type taskContainers struct {
+@@ -40,6 +51,9 @@ type taskContainers struct {
+ 	proxyID   string
+ 	netName   string
+ 	scopeHash string
++	// proxyHost is the egress proxy's name on the task's network, as the
++	// worker resolves it.
++	proxyHost string
+ 	// cleanupMu serializes Kill and Delete for this task. A pause racing a
+ 	// delete must not interleave two cleanup sequences over the same IDs.
+ 	cleanupMu sync.Mutex
+@@ -59,6 +73,52 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+ 	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+ }
+ 
++// workerTaskDir is where the task's workspace is inside the worker: /workspace
++// with the usual host bind, or the task directory itself under the shared
++// workspace volume.
++func (b *DockerBackend) workerTaskDir(taskID string) string {
++	if b.cfg.WorkspaceVolume != "" {
++		return filepath.Join(b.cfg.WorkspaceRoot, taskID)
++	}
++	return "/workspace"
++}
++
++// workerPath maps a validated /workspace path onto workerTaskDir.
++func (b *DockerBackend) workerPath(taskID, p string) string {
++	base := b.workerTaskDir(taskID)
++	if base == "/workspace" {
++		return p
++	}
++	rest := strings.TrimPrefix(p, "/workspace")
++	return filepath.Join(base, filepath.FromSlash(rest))
++}
++
++// containerDNSName is the name the daemon gave a container, which other
++// containers on its network resolve. A guarding proxy may prefix the name the
++// runner asked for, so it is read back rather than assumed.
++func (b *DockerBackend) containerDNSName(ctx context.Context, id string) (string, error) {
++	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
++	if err != nil {
++		return "", err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode >= 300 {
++		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
++		return "", fmt.Errorf("inspect container %s: HTTP %d: %s", id, resp.StatusCode, string(raw))
++	}
++	var info struct {
++		Name string `json:"Name"`
++	}
++	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
++		return "", err
++	}
++	name := strings.TrimPrefix(info.Name, "/")
++	if name == "" {
++		return "", fmt.Errorf("inspect container %s: no name", id)
++	}
++	return name, nil
++}
++
+ // DockerBackend implements Backend using Docker Engine's Unix socket REST API.
+ type DockerBackend struct {
+ 	cfg   DockerConfig
+@@ -171,6 +231,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
+ 	}
+ 	var list []struct {
+ 		ID     string            `json:"Id"`
++		Names  []string          `json:"Names"`
+ 		Labels map[string]string `json:"Labels"`
+ 		State  string            `json:"State"`
+ 	}
+@@ -190,6 +251,9 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
+ 		tc := b.tasks[tid]
+ 		if tc == nil {
+ 			tc = &taskContainers{taskID: tid, netName: b.cfg.TaskNetPrefix + tid}
++			if b.cfg.SharedNetwork {
++				tc.netName = ""
++			}
+ 			b.tasks[tid] = tc
+ 		}
+ 		switch c.Labels[LabelComponent] {
+@@ -197,6 +261,9 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
+ 			tc.workerID = c.ID
+ 		case ComponentProxy:
+ 			tc.proxyID = c.ID
++			if len(c.Names) > 0 {
++				tc.proxyHost = strings.TrimPrefix(c.Names[0], "/")
++			}
+ 		}
+ 	}
+ 	return len(b.tasks), nil
+@@ -345,6 +412,11 @@ func (b *DockerBackend) createContainer(ctx context.Context, name string, spec m
+ }
+ 
+ func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
++	if b.cfg.SharedNetwork {
++		// Nothing is bound from the host in this mode, so the runner's own
++		// container (which a guarding proxy will not describe) is not asked.
++		return b.cfg.HostWorkspaceRoot
++	}
+ 	if filepath.IsAbs(b.cfg.HostWorkspaceRoot) && b.cfg.HostWorkspaceRoot != b.cfg.WorkspaceRoot {
+ 		return b.cfg.HostWorkspaceRoot
+ 	}
+@@ -381,6 +453,11 @@ func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
+ }
+ 
+ func (b *DockerBackend) resolveHostAuditRoot(ctx context.Context) string {
++	if b.cfg.SharedNetwork {
++		// Nothing is bound from the host in this mode, so the runner's own
++		// container (which a guarding proxy will not describe) is not asked.
++		return b.cfg.HostAuditRoot
++	}
+ 	if filepath.IsAbs(b.cfg.HostAuditRoot) && b.cfg.HostAuditRoot != b.cfg.AuditRoot {
+ 		return b.cfg.HostAuditRoot
+ 	}
+@@ -444,6 +521,9 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 	b.mu.Unlock()
+ 
+ 	netName := b.cfg.TaskNetPrefix + taskID
++	if b.cfg.SharedNetwork {
++		netName = ""
++	}
+ 	proxyName := "artex-egress-" + taskID
+ 	workerName := "artex-worker-" + taskID
+ 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+@@ -480,11 +560,13 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 	}
+ 
+ 	// Ensure per-task internal network (no direct egress) and shared egress-net for the proxy.
+-	if err := b.ensureNetwork(ctx, netName, true, taskID); err != nil {
+-		return nil, err
+-	}
+-	if err := b.ensureNetwork(ctx, b.cfg.EgressNet, false, ""); err != nil {
+-		return nil, err
++	if !b.cfg.SharedNetwork {
++		if err := b.ensureNetwork(ctx, netName, true, taskID); err != nil {
++			return nil, err
++		}
++		if err := b.ensureNetwork(ctx, b.cfg.EgressNet, false, ""); err != nil {
++			return nil, err
++		}
+ 	}
+ 
+ 	// Recreate proxy if missing or scope changed.
+@@ -517,13 +599,25 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
+ 			},
+ 		}
++		if b.cfg.SharedNetwork {
++			// No host path is bound and no network is named: the audit log stays
++			// in the proxy's own tmpfs, where the worker cannot reach it.
++			hc := proxySpec["HostConfig"].(map[string]any)
++			delete(hc, "Binds")
++			delete(hc, "NetworkMode")
++			hc["Tmpfs"] = map[string]string{
++				"/audit": fmt.Sprintf("rw,noexec,nosuid,size=16m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
++			}
++		}
+ 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
+-			b.removeContainer(ctx, pid)
+-			return nil, err
++		if !b.cfg.SharedNetwork {
++			if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
++				b.removeContainer(ctx, pid)
++				return nil, err
++			}
+ 		}
+ 		if err := b.startContainer(ctx, pid); err != nil {
+ 			b.removeContainer(ctx, pid)
+@@ -534,13 +628,27 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 		}
+ 		tc.proxyID = pid
+ 		tc.scopeHash = sh
++		tc.proxyHost = proxyName
++		if b.cfg.SharedNetwork {
++			host, err := b.containerDNSName(ctx, pid)
++			if err != nil {
++				b.removeContainer(ctx, pid)
++				tc.proxyID = ""
++				return nil, err
++			}
++			tc.proxyHost = host
++		}
+ 	}
+ 
+ 	// Create worker container strictly matching CONTRACT.md §4.
+ 	if tc.workerID == "" {
+ 		b.removeContainer(ctx, workerName)
+-		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
+-		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
++		proxyHost := tc.proxyHost
++		if proxyHost == "" {
++			proxyHost = proxyName
++		}
++		proxyURL := fmt.Sprintf("http://%s:%d", proxyHost, DefaultProxyPort)
++		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyHost, DefaultSocksPort)
+ 		workerSpec := map[string]any{
+ 			"Image":      b.cfg.WorkerImage,
+ 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
+@@ -580,6 +688,14 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 				"NetworkMode": netName,
+ 			},
+ 		}
++		if b.cfg.SharedNetwork {
++			// The shared workspace volume replaces the host bind; the worker
++			// starts in its task's directory on it.
++			hc := workerSpec["HostConfig"].(map[string]any)
++			hc["Binds"] = []string{b.cfg.WorkspaceVolume + ":" + b.cfg.WorkspaceMount + ":rw"}
++			delete(hc, "NetworkMode")
++			workerSpec["WorkingDir"] = b.workerTaskDir(taskID)
++		}
+ 		wid, err := b.createContainer(ctx, workerName, workerSpec)
+ 		if err != nil {
+ 			return nil, err
+@@ -628,7 +744,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
+ 		"AttachStderr": true,
+ 		"Tty":          false,
+ 		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+-		"WorkingDir":   req.Workdir,
++		"WorkingDir":   b.workerPath(taskID, req.Workdir),
+ 		"Env":          envList,
+ 		"Cmd":          wrappedArgv,
+ 	})

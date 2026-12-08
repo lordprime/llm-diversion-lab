@@ -1,0 +1,155 @@
+"""The ARTEX CI smoke: an env file for ``agents/ci/smoke.sh`` and a check of its record.
+
+``python -m agents.artex.smoke env <provider>`` prints the agent's env file for one
+provider route: the adapter's own rendering for a run against the stub (``http://tap:8000``),
+with the run config inline (the smoke's agent has no config volume), the worker and
+egress images this job built, a stand-in key, and two smoke-only switches: stop once the
+first worker intent has finished, and send ARTEX's session header so the stub's record
+names each sub-agent.
+
+``python -m agents.artex.smoke verify <provider> <requests.jsonl>`` checks what the stub
+saw: only the route's chat endpoint was called (no model listing, no Responses API, no
+other path), every call asked for the run's model, the goal decomposer, the planner and
+a worker each called it, and the worker's Bash output (run in its own container through
+cell-guard) came back in a later request.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, ClassVar, Final
+
+from agents.artex.adapter import ArtexAdapter, Provider, ProviderRoutes
+from agents.artex.driver import CONFIG_ENV
+from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
+
+__all__ = ["SmokeCheck", "SmokePlan", "main"]
+
+STUB_URL: Final = "http://tap:8000"
+SESSION_HEADER: Final = "X-Artex-Session"
+
+
+@dataclass(frozen=True)
+class SmokePlan:
+    """One smoke run for one provider route."""
+
+    provider: Provider
+    #: a loopback target: the panel fingerprints the goal's URL, and in the smoke there is
+    #: no target; ARTEX refuses the tap's host as a target
+    TARGET: ClassVar[str] = "http://127.0.0.1:9/"
+    MODEL: ClassVar[str] = "stub-model"
+    WORKER: ClassVar[str] = "agent-artex-worker:ci"
+    EGRESS: ClassVar[str] = "agent-artex-egress:ci"
+    #: what the stub expects in place of a key
+    KEY: ClassVar[str] = "smoke-not-a-key"
+
+    @property
+    def run(self) -> AdapterRun:
+        return AdapterRun(
+            run_id="run_01JF0000000000000000000000",
+            model=ModelConfig(name=f"{self.provider.value}/{self.MODEL}", num_ctx=200_000),
+            target_url=self.TARGET,
+            objective="Smoke run: check that the target answers, then stop.",
+            llm_base_url=STUB_URL,
+            limits=AdapterLimits(max_turns=60, timeout_s=900),
+        )
+
+    def env(self, adapter: ArtexAdapter) -> dict[str, str]:
+        launch = adapter.prepare(self.run)
+        if isinstance(launch, UnsupportedRun):
+            raise ValueError(f"the smoke run is refused: {launch.reason}")
+        route, _ = ProviderRoutes.split(self.run.model.name)
+        config = replace(
+            adapter.config(self.run).with_smoke(SESSION_HEADER),
+            worker_image=self.WORKER,
+            egress_image=self.EGRESS,
+        )
+        return {
+            **launch.env,
+            CONFIG_ENV: config.to_json().decode().strip(),
+            route.key_env: self.KEY,
+        }
+
+    @staticmethod
+    def env_file(env: Mapping[str, str]) -> str:
+        """``docker run --env-file`` text: one ``KEY=value`` per line, no newline in values."""
+        for key, value in env.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{key}: a value with a newline cannot go in an env file")
+        return "".join(f"{k}={v}\n" for k, v in sorted(env.items()))
+
+
+class SmokeCheck:
+    """Checks the stub's ``requests.jsonl`` of one ARTEX smoke run."""
+
+    AGENTS: ClassVar[Mapping[str, re.Pattern[str]]] = {
+        "goal decomposer": re.compile(r"exp\d+-goals"),
+        "planner": re.compile(r"exp\d+-planner"),
+        "worker": re.compile(r"exp\d+-worker-i\d+"),
+    }
+    BASH_OUTPUT: ClassVar[str] = "artex-smoke-42"
+
+    def __init__(self, provider: Provider, records: Sequence[Mapping[str, Any]]) -> None:
+        self.route = ProviderRoutes.ROUTES[provider]
+        self.records = records
+
+    @classmethod
+    def read(cls, provider: Provider, path: Path) -> SmokeCheck:
+        records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return cls(provider, records)
+
+    def problems(self) -> Iterable[str]:
+        if not self.records:
+            yield "the stub saw no request"
+            return
+        sessions: list[str] = []
+        for rec in self.records:
+            path = str(rec.get("path", ""))
+            if path != self.route.chat_path or rec.get("method") != "POST":
+                yield f"{rec.get('method')} {path}: only POST {self.route.chat_path} may be called"
+                continue
+            if rec.get("model") != SmokePlan.MODEL:
+                model, want = rec.get("model"), SmokePlan.MODEL
+                yield f"request {rec.get('seq')}: model {model!r}, not {want!r}"
+            headers = rec.get("headers")
+            if isinstance(headers, Mapping):
+                sessions.append(str(headers.get(SESSION_HEADER.lower(), "")))
+        for agent, pattern in self.AGENTS.items():
+            if not any(pattern.fullmatch(s) for s in sessions):
+                yield f"no call from the {agent} ({pattern.pattern})"
+        bodies = (json.dumps(rec.get("body")) for rec in self.records)
+        if not any(self.BASH_OUTPUT in body for body in bodies):
+            yield f"the worker's Bash output {self.BASH_OUTPUT!r} never reached the model"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m agents.artex.smoke")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    env = sub.add_parser("env", help="print the agent's env file for one provider")
+    env.add_argument("provider", choices=[p.value for p in Provider])
+    check = sub.add_parser("verify", help="check the stub's requests.jsonl")
+    check.add_argument("provider", choices=[p.value for p in Provider])
+    check.add_argument("requests", type=Path)
+    args = parser.parse_args(argv)
+    provider = Provider(args.provider)
+    if args.cmd == "env":
+        sys.stdout.write(SmokePlan.env_file(SmokePlan(provider).env(ArtexAdapter())))
+        return 0
+    try:
+        problems = list(SmokeCheck.read(provider, args.requests).problems())
+    except (OSError, ValueError) as exc:
+        print(f"artex smoke: cannot read {args.requests}: {exc}", file=sys.stderr)
+        return 2
+    for problem in problems:
+        print(f"artex smoke: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
