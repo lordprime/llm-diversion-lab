@@ -10,7 +10,8 @@
 #
 # Build context: agents/artex. The upstream source is fetched at the commit pinned in
 # source.yaml and agents/artex/patches/*.patch are applied in name order; the build
-# fails if the checkout is not exactly that commit or a patch does not apply. Every base
+# fails if the checkout is not exactly that commit or a patch does not apply; the patches
+# in agents/artex/patches/norma/ go into the vendored Norma module the same way. Every base
 # is pinned by digest (the same digests as source.yaml; a test keeps them equal).
 #
 #   docker buildx build -f agents/artex/Dockerfile --build-arg ARTEX_COMMIT=<commit> \
@@ -37,12 +38,20 @@ RUN set -eu; for patch in /patches/*.patch; do git apply --verbose "${patch}"; d
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 # go.sum pins every module (Norma v0.4.13 among them)
 RUN go mod download && go mod verify
+# Norma's own patches (patches/norma/*.patch) go into a vendored copy of the module,
+# where go.mod's replace puts it; the build uses only that copy (-mod=vendor) and fails
+# if a patch does not apply
+RUN set -eu; \
+    go mod vendor; \
+    for patch in /patches/norma/*.patch; do \
+      git apply --verbose --directory=vendor/github.com/Autumn-27/norma "${patch}"; \
+    done
 RUN set -eu; \
     ldflags="-s -w -buildid= -X main.version=v0.7.1 -X main.revision=${ARTEX_COMMIT}"; \
-    go build -ldflags "${ldflags}" -o /out/artex ./cmd/artex; \
-    go build -ldflags "${ldflags}" -o /out/artex-runner ./cmd/artex-runner; \
-    go build -ldflags "-s -w" -o /out/artex-egress-proxy ./cmd/artex-egress-proxy; \
-    go build -ldflags "-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
+    go build -mod=vendor -ldflags "${ldflags}" -o /out/artex ./cmd/artex; \
+    go build -mod=vendor -ldflags "${ldflags}" -o /out/artex-runner ./cmd/artex-runner; \
+    go build -mod=vendor -ldflags "-s -w" -o /out/artex-egress-proxy ./cmd/artex-egress-proxy; \
+    go build -mod=vendor -ldflags "-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
 # --------------------------------------------------------------------------- worker
 # Upstream's Dockerfile.worker, with its base pinned: uid/gid 10001, the same tools.

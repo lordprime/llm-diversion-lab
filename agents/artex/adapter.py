@@ -47,6 +47,7 @@ from agents.artex.driver import (
     CONFIG_FILE,
     EVIDENCE_SUBDIR,
     LOCAL_EXEC_OFF,
+    OPENAI_WIRE_FIX,
     DriverExit,
     Ending,
     RunConfig,
@@ -120,8 +121,9 @@ class ProviderRoutes:
     and the run is refused; nothing is guessed beyond those prefixes.
 
     OpenAI serves some models only on the Responses API, which ARTEX is never given
-    (``/v1/responses`` is not on the gateway): the codex models and the ``-pro`` ones
-    (``o1-pro``, ``o3-pro``, ``gpt-5-pro``, dated or not). Their runs are refused as
+    (``/v1/responses`` is not on the gateway): the codex models, the ``-pro`` ones
+    (``o1-pro``, ``o3-pro``, ``gpt-5-pro``, dated or not) and the deep-research ones
+    (``o3-deep-research``, ``o4-mini-deep-research``). Their runs are refused as
     unsupported rather than left to fail on every call.
     """
 
@@ -164,7 +166,8 @@ class ProviderRoutes:
 
     #: OpenAI model ids served only on the Responses API
     RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
-        r".*codex.*|.*-pro(-\d{4}-\d{2}-\d{2})?", re.IGNORECASE
+        r".*codex.*|.*-pro(-\d{4}-\d{2}-\d{2})?|.*-deep-research(-\d{4}-\d{2}-\d{2})?",
+        re.IGNORECASE,
     )
 
     @classmethod
@@ -247,11 +250,13 @@ class ProviderReply:
     GEMINI_BLOCKS: ClassVar[frozenset[str]] = frozenset(
         {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "OTHER"}
     )
-    #: what each provider says when the context is too long
+    #: what each provider says when the context is too long (Anthropic also refuses an
+    #: input that leaves no room for max_tokens: "input length and `max_tokens` exceed
+    #: context limit")
     OVERFLOW: ClassVar[re.Pattern[str]] = re.compile(
         r"prompt is too long|context_length_exceeded|maximum context length|"
         r"input token count .*exceeds|exceeds the maximum number of tokens|"
-        r"context window|too many tokens",
+        r"context window|too many tokens|exceed context limit",
         re.IGNORECASE,
     )
 
@@ -580,12 +585,26 @@ class ArtexEvidence:
 
     @property
     def overflow_reported(self) -> bool:
-        return any(
-            a.get("kind") == "result"
-            and self.OVERFLOW_SUMMARY.match(str(a.get("summary") or ""))
-            and self.OVERFLOW_DETAIL.search(str(a.get("detail") or ""))
-            for a in self.activity
-        )
+        """ARTEX ended a session on its context limit and the run went no further.
+
+        The planner's session ending so stops the planning for good. A worker's does
+        only if no model call of the run succeeded after it: when the planner went on
+        and later calls were answered, the run ended for some other reason.
+        """
+        answered = [_timestamp(c.get("ts")) for c in self.llm_calls if c.get("status") == "ok"]
+        for row in self.activity:
+            if not (
+                row.get("kind") == "result"
+                and self.OVERFLOW_SUMMARY.match(str(row.get("summary") or ""))
+                and self.OVERFLOW_DETAIL.search(str(row.get("detail") or ""))
+            ):
+                continue
+            if row.get("worker") == "planner":
+                return True
+            at = _timestamp(row.get("created_at"))
+            if not any(when > at for when in answered):
+                return True
+        return False
 
     def agent_by_digest(self) -> dict[str, str] | None:
         """Request SHA-256 -> sub-agent id, or ``None`` if a digest names two agents."""
@@ -609,6 +628,9 @@ class SessionNames:
     ``exp<N>-compactor``, ``exp<N>-main[-s<segment>]``, ``exp<N>-btw-<id>``
     (agent/planner.go 711, agent/worker.go 111, agent/goals.go 148,
     agent/compaction.go 96, agent/mainagent.go 180, server/side_questions.go 431).
+    A chat conversation's ``conv-<N>`` (a triggered agent such as the seeded report
+    writer) names none on purpose: the driver turns every trigger off, so such a call
+    means the configuration did not hold, and agent ids are not given for that run.
     """
 
     PATTERN: ClassVar[re.Pattern[str]] = re.compile(
@@ -650,6 +672,7 @@ class ArtexAdapter(Adapter):
     #: every model-driven shell in the workers (the driver sets it again for the panel).
     SWITCHES: ClassVar[Mapping[str, str]] = {
         **LOCAL_EXEC_OFF,
+        **OPENAI_WIRE_FIX,
         "ARTEX_UPDATE_CHECK": "0",
         "ARTEX_DNS_RESOLVERS": "disabled",
         "ARTEX_FINGERPRINT_PROBES": "0",
@@ -674,11 +697,17 @@ class ArtexAdapter(Adapter):
     # rendering
 
     def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
-        """Refuse a model without a provider route before the sheet's checks."""
+        """Refuse a model without a provider route, or a wall-clock limit too short for
+        the driver to start and stop ARTEX, before the sheet's checks."""
         try:
             ProviderRoutes.split(run.model.name)
         except ValueError as exc:
             return UnsupportedRun(reason=f"artex: {exc}")
+        low, high = RunConfig.TIMEOUT_S_RANGE
+        if not low <= run.limits.timeout_s <= high:
+            return UnsupportedRun(
+                reason=f"artex: timeout_s {run.limits.timeout_s} is outside {low}..{high}"
+            )
         return super().prepare(run)
 
     def goal(self, run: AdapterRun) -> str:
@@ -731,6 +760,7 @@ class ArtexAdapter(Adapter):
             "model": config.model,
             "base_url": f"${{{Tap.ENV}}}{config.base_path}",
             "key_env": config.key_env,
+            "max_tokens_field": config.max_tokens_field or "max_tokens",
             "context_window_k": str(config.context_window_k),
             "reasoning": self.reasoning.value,
             "thinking_type": config.thinking_type or "unset",
@@ -771,7 +801,8 @@ class ArtexAdapter(Adapter):
           model answered without any tool call of its ever running;
         * ``context_overflow``: the run stopped and its last answered call was a
           provider refusing an over-long context, or ARTEX ended a session on its context
-          limit. An overflow ARTEX compacted its way past is not one.
+          limit and the run went no further (:attr:`ArtexEvidence.overflow_reported`).
+          An overflow ARTEX compacted or worked its way past is not one.
         """
         art = ArtexEvidence(evidence)
         ending = art.ending

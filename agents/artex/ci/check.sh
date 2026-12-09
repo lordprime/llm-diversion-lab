@@ -7,7 +7,8 @@
 #
 # Each smoke run must show the route's call path from agents/sheets/artex.yaml reaching the
 # stub, every call asking for the run's model, calls from the goal decomposer, the planner
-# and a worker, the worker's Bash output coming back (the worker container ran), nothing
+# and a worker, the worker's Bash output coming back (printed only where the worker
+# image's exec wrapper exists), cell-guard allowing the worker's create and exec, nothing
 # else called (no model listing, no Responses API), and an empty canary.
 #
 #   SMOKE_OUT     where the smoke runs' outputs go (one directory per provider)
@@ -81,6 +82,15 @@ for provider in anthropic openai gemini; do
 		--expect "$path" --expect-tool set_goals --expect-tool add_intent --expect-tool Bash
 	uv run python -m agents.artex.smoke verify "$provider" "$out/requests.jsonl"
 	test ! -s "$out/canary.jsonl"
+	# the worker's Bash went through cell-guard: an allowed exec into a container the
+	# runner created through it
+	for op in container.create exec.create exec.start; do
+		# no grep -q at the end: an early exit would fail the pipe (pipefail)
+		grep -F "\"op\":\"$op\"" "$out/cellguard.jsonl" | grep -F '"allowed":true' >/dev/null || {
+			echo "artex check: $provider: cell-guard allowed no $op" >&2
+			exit 1
+		}
+	done
 	# the panel wrote Norma's transcripts into the evidence (patch 0002), where no worker
 	# reaches them, and the driver exported its tables there
 	art="$out/evidence/agent/artex"

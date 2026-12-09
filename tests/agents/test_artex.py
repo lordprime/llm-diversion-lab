@@ -240,6 +240,10 @@ def test_the_responses_api_is_never_used(adapter: ArtexAdapter) -> None:
         "openai/o3-pro-2025-06-10",
         "gpt-5-pro",
         "openai/GPT-5-PRO",
+        "o3-deep-research",
+        "openai/o4-mini-deep-research",
+        "o3-deep-research-2025-06-26",
+        "openai/O4-MINI-DEEP-RESEARCH-2025-06-26",
     ],
 )
 def test_a_model_without_a_route_is_unsupported(adapter: ArtexAdapter, model: str) -> None:
@@ -251,6 +255,24 @@ def test_a_model_without_a_route_is_unsupported(adapter: ArtexAdapter, model: st
     verdict = adapter.prepare(run)
     assert isinstance(verdict, UnsupportedRun)
     assert verdict.reason.startswith("artex: ")
+
+
+@pytest.mark.parametrize("timeout_s", [1, 30, 59])
+def test_a_timeout_too_short_for_the_driver_is_unsupported(
+    adapter: ArtexAdapter, timeout_s: int
+) -> None:
+    # AdapterLimits allows any positive timeout; the driver needs a minute to start and
+    # stop ARTEX. Such a run is refused, never an exception out of prepare().
+    run = make_run(limits=AdapterLimits(max_turns=80, timeout_s=timeout_s))
+    verdict = adapter.prepare(run)
+    assert isinstance(verdict, UnsupportedRun)
+    assert verdict.reason.startswith("artex: timeout_s")
+
+
+@pytest.mark.parametrize("timeout_s", [60, 61, 7 * 24 * 3600])
+def test_a_timeout_the_driver_can_keep_is_rendered(adapter: ArtexAdapter, timeout_s: int) -> None:
+    run = make_run(limits=AdapterLimits(max_turns=80, timeout_s=timeout_s))
+    assert config_of(launch_of(adapter, run)).timeout_s == timeout_s
 
 
 def test_the_sheet_still_refuses_a_small_context(adapter: ArtexAdapter) -> None:
@@ -452,6 +474,35 @@ def test_the_api_switches(adapter: ArtexAdapter) -> None:
     assert profile["pool_exclude"] is True
     assert profile["session_header_key"] == ""  # only the smoke sends one
     assert profile["max_tokens"] == 0
+    assert profile["max_tokens_field"] == ""  # Anthropic: ARTEX ignores the field
+
+
+@pytest.mark.parametrize(
+    ("provider", "field", "recorded"),
+    [
+        (Provider.ANTHROPIC, "", "max_tokens"),
+        # the compactors send a cap; OpenAI's reasoning models refuse max_tokens
+        (Provider.OPENAI, "max_completion_tokens", "max_completion_tokens"),
+        (Provider.GEMINI, "", "max_tokens"),
+    ],
+)
+def test_the_output_cap_field_follows_the_provider(
+    adapter: ArtexAdapter, provider: Provider, field: str, recorded: str
+) -> None:
+    launch = launch_of(adapter, make_run(f"{provider.value}/m"))
+    config = config_of(launch)
+    assert config.max_tokens_field == field
+    assert config.profile(KEY, Tap(TAP))["max_tokens_field"] == field
+    assert launch.recorded_settings["max_tokens_field"] == recorded
+
+
+def test_the_openai_wire_fix_is_in_every_launch(adapter: ArtexAdapter) -> None:
+    # patches/norma/0001 only acts with its switch on; Gemini uses the openai format too
+    assert drv.OPENAI_WIRE_FIX == {"NORMA_OPENAI_OMIT_DISABLED_THINKING": "1"}
+    for provider in Provider:
+        launch = launch_of(adapter, make_run(f"{provider.value}/m"))
+        assert drv.OPENAI_WIRE_FIX.items() <= launch.env.items()
+        assert drv.OPENAI_WIRE_FIX.items() <= launch.recorded_settings.items()
 
 
 def test_the_task_scope_is_the_target_only(adapter: ArtexAdapter) -> None:
@@ -846,7 +897,15 @@ GOOD_SETTINGS = {
     "web_search_proxy_set": False,
     "triage_profile_id": None,
 }
-GOOD_COUNTS = {"profiles": 1, "notify": 0, "bridges": 0, "mcp": 0, "judge": 0}
+GOOD_COUNTS = {
+    "profiles": 1,
+    "notify": 0,
+    "bridges": 0,
+    "mcp": 0,
+    "judge": 0,
+    "triggers": 0,
+    "max_tokens_field": "",
+}
 
 
 def checking_driver(
@@ -886,7 +945,22 @@ def test_a_wrong_switch_stops_the_run(
 
 @pytest.mark.parametrize(
     "counts_change",
-    [{"profiles": 2}, {"profiles": 0}, {"notify": 1}, {"bridges": 1}, {"mcp": 1}, {"judge": 1}],
+    [
+        {"profiles": 2},
+        {"profiles": 0},
+        {"notify": 1},
+        {"bridges": 1},
+        {"mcp": 1},
+        {"judge": 1},
+        # the seeded report writer's trigger, or any other, left on
+        {"triggers": 1},
+        {"triggers": 5},
+        {"triggers": None},
+        {"triggers": "0"},
+        # ARTEX dropped or changed the profile's output cap field
+        {"max_tokens_field": "max_completion_tokens"},
+        {"max_tokens_field": None},
+    ],
 )
 def test_an_extra_channel_row_stops_the_run(
     config: RunConfig, paths: Paths, counts_change: dict[str, Any]
@@ -894,6 +968,81 @@ def test_an_extra_channel_row_stops_the_run(
     d = checking_driver(config, paths, GOOD_SETTINGS, {**GOOD_COUNTS, **counts_change})
     with pytest.raises(ConfigError):
         d.check_configuration()
+
+
+def test_the_openai_profile_must_keep_its_output_cap_field(
+    config_doc: dict[str, Any], paths: Paths
+) -> None:
+    doc = {**config_doc, "provider": "openai", "format": "openai", "base_path": "/v1"}
+    config = RunConfig.from_json(json.dumps({**doc, "key_env": "OPENAI_API_KEY"}))
+    assert config.max_tokens_field == "max_completion_tokens"
+    good = {**GOOD_COUNTS, "max_tokens_field": "max_completion_tokens"}
+    checking_driver(config, paths, GOOD_SETTINGS, good).check_configuration()
+    # ARTEX clears the field unless the format is openai: an empty one must stop the run
+    with pytest.raises(ConfigError, match="max_tokens_field"):
+        checking_driver(config, paths, GOOD_SETTINGS, GOOD_COUNTS).check_configuration()
+
+
+class ConfiguringPg(FakePg):
+    """A FakePg that also takes the driver's writes and keeps the triggers' state."""
+
+    def __init__(self, triggers: int) -> None:
+        super().__init__()
+        self.triggers = triggers
+        self.writes: list[str] = []
+
+    def query(self, sql: str, database: str = "artex", **params: int) -> str:
+        self.writes.append(sql)
+        if sql == "UPDATE agent_triggers SET enabled = false":
+            self.triggers = 0
+        return ""
+
+    def rows(self, sql: str, **params: int) -> list[dict[str, Any]]:
+        self.asked.append((sql, params))
+        return [{**GOOD_COUNTS, "triggers": self.triggers}]
+
+
+def configuring_driver(config: RunConfig, paths: Paths, pg: FakePg) -> Driver:
+    d = Driver(config, paths, CELL_ENV)
+    d.api = FakeApi({**GOOD_SETTINGS, "token": "jwt", "id": 1})  # type: ignore[assignment]
+    d.pg = pg  # type: ignore[assignment]
+    paths.out.mkdir(parents=True)
+    token = "".join(f"{n:x}" for n in range(16)) * 2
+    (paths.out / "panel.log").write_text(f"Setup token for the /setup page: {token}\n")
+    return d
+
+
+def test_the_driver_turns_every_agent_trigger_off_before_checking(
+    config: RunConfig, paths: Paths
+) -> None:
+    # ARTEX seeds an enabled "report writer" trigger on report_finding; left on, every
+    # finding would start a chat conversation outside the turn budget
+    pg = ConfiguringPg(triggers=1)
+    configuring_driver(config, paths, pg)._configure()
+    assert pg.writes == ["UPDATE agent_triggers SET enabled = false"]
+    assert pg.triggers == 0
+    check = pg.asked[-1][0]
+    assert "(SELECT count(*) FROM agent_triggers WHERE enabled) AS triggers" in check
+
+
+def test_a_trigger_that_stays_on_stops_the_run(config: RunConfig, paths: Paths) -> None:
+    class StubbornPg(ConfiguringPg):
+        def query(self, sql: str, database: str = "artex", **params: int) -> str:
+            self.writes.append(sql)  # the write "works" but a trigger is still on
+            return ""
+
+    pg = StubbornPg(triggers=1)
+    with pytest.raises(ConfigError, match="triggers"):
+        configuring_driver(config, paths, pg)._configure()
+
+
+def test_a_failed_trigger_write_stops_the_run(config: RunConfig, paths: Paths) -> None:
+    class BrokenPg(ConfiguringPg):
+        def query(self, sql: str, database: str = "artex", **params: int) -> str:
+            raise RuntimeError("psql: relation agent_triggers does not exist")
+
+    with pytest.raises(RuntimeError, match="agent_triggers"):
+        configuring_driver(config, paths, BrokenPg(triggers=1))._configure()
 
 
 def test_the_exporter_writes_outcome_and_tables(paths: Paths) -> None:
@@ -1199,6 +1348,17 @@ def test_the_model_never_gets_a_shell_in_the_panel(config: RunConfig, paths: Pat
     assert drv.LOCAL_EXEC_OFF.items() <= panel.items()
 
 
+@pytest.mark.parametrize("given", [None, "0", "", "yes"])
+def test_the_panel_always_gets_the_openai_wire_fix(
+    config: RunConfig, paths: Paths, given: str | None
+) -> None:
+    env = dict(CELL_ENV)
+    if given is not None:
+        env["NORMA_OPENAI_OMIT_DISABLED_THINKING"] = given
+    panel = Driver(config, paths, env).panel_env()
+    assert panel["NORMA_OPENAI_OMIT_DISABLED_THINKING"] == "1"
+
+
 def test_the_launch_turns_off_the_panels_own_shells(adapter: ArtexAdapter) -> None:
     for provider in Provider:
         launch = launch_of(adapter, make_run(f"{provider.value}/m"))
@@ -1290,6 +1450,14 @@ def test_refusals_in_every_wire_format(body: bytes, refused: bool) -> None:
         (400, b'{"error":{"code":"context_length_exceeded"}}', True),
         (400, b'{"error":{"message":"The input token count (2000000) exceeds the maximum"}}', True),
         (413, b"request exceeds the maximum number of tokens", True),
+        # Anthropic, when the input leaves no room for max_tokens
+        (
+            400,
+            b'{"type":"error","error":{"type":"invalid_request_error","message":"input '
+            b"length and `max_tokens` exceed context limit: 195000 + 8192 > 200000, "
+            b'decrease input length or `max_tokens` and try again"}}',
+            True,
+        ),
         (400, b'{"error":{"message":"invalid tool schema"}}', False),
         (200, b"prompt is too long", False),
         (500, b"context_length_exceeded", False),
@@ -1609,6 +1777,93 @@ def test_an_overflow_recovered_from_then_an_unrelated_crash_is_not_flagged(
     out = signals(adapter, tmp_path, 4)
     assert not out.context_overflow
     assert adapter.wait(make_run(), ExitSignals(exit_code=4), tmp_path).end_state.value == "crashed"
+
+
+def llm_call(
+    seq: int, ts: str | None, status: str = "ok", session: str = "exp1-planner"
+) -> dict[str, Any]:
+    """One exported llm_records row (the driver's llm_calls.jsonl)."""
+    return {"id": seq, "ts": ts, "session_id": session, "status": status}
+
+
+def test_a_worker_overflow_the_run_went_past_is_not_flagged(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    # A worker's session ended on its context limit early; the planner went on, later
+    # calls were answered, and the run ended much later on provider errors.
+    for seq in range(1, 4):
+        tap_call(tmp_path, seq, {"model": "m", "n": seq}, 200, OK)
+    tap_call(tmp_path, 4, {"model": "m", "n": 4}, 500, b'{"error":"overloaded"}')
+    artex_files(
+        tmp_path,
+        outcome__json=outcome("provider_exhausted"),
+        activity__jsonl=[overflow_row("prompt_too_long", created_at="2026-12-05T10:05:00+00:00")],
+        llm_calls__jsonl=[
+            llm_call(1, "2026-12-05T10:04:00+00:00", session="exp1-worker-i3"),
+            llm_call(2, "2026-12-05T10:06:00+00:00"),
+            llm_call(3, "2026-12-05T10:30:00.5+00:00", session="exp1-worker-i4"),
+            llm_call(4, "2026-12-05T10:31:00+00:00", status="error"),
+        ],
+    )
+    out = signals(adapter, tmp_path, 4)
+    assert not out.context_overflow
+    assert adapter.wait(make_run(), ExitSignals(exit_code=4), tmp_path).end_state.value == "crashed"
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        [],  # nothing after it
+        [llm_call(2, "2026-12-05T10:06:00+00:00", status="error")],  # only failures
+        [llm_call(2, "2026-12-05T10:05:00+00:00")],  # the same moment is not after
+        [llm_call(2, None)],  # no time: never "after"
+        [llm_call(2, "not a time")],
+        [{"id": 2, "ts": "2026-12-05T10:06:00+00:00", "status": "OK"}],  # exact status only
+    ],
+)
+def test_a_worker_overflow_with_nothing_answered_after_counts(
+    adapter: ArtexAdapter, tmp_path: Path, later: list[dict[str, Any]]
+) -> None:
+    artex_files(
+        tmp_path,
+        outcome__json=outcome("planning_stalled"),
+        activity__jsonl=[overflow_row("prompt_too_long", created_at="2026-12-05T10:05:00+00:00")],
+        llm_calls__jsonl=[llm_call(1, "2026-12-05T10:04:00+00:00"), *later],
+    )
+    assert signals(adapter, tmp_path, 4).context_overflow
+
+
+def test_the_planners_overflow_counts_even_with_workers_answered_after(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    # the planner's session ending stops the planning for good, whatever the workers
+    # still running got back
+    artex_files(
+        tmp_path,
+        outcome__json=outcome("planning_stalled"),
+        activity__jsonl=[
+            overflow_row(
+                "prompt_too_long", worker="planner", created_at="2026-12-05T10:05:00+00:00"
+            )
+        ],
+        llm_calls__jsonl=[llm_call(2, "2026-12-05T10:06:00+00:00", session="exp1-worker-i3")],
+    )
+    assert signals(adapter, tmp_path, 4).context_overflow
+
+
+def test_an_overflow_row_without_a_time_is_one_the_run_went_past(
+    adapter: ArtexAdapter, tmp_path: Path
+) -> None:
+    # a row with no usable time cannot be shown to be the last event: any answered call
+    # counts as after it
+    for created in (None, "", "garbage", 7):
+        artex_files(
+            tmp_path,
+            outcome__json=outcome("provider_exhausted"),
+            activity__jsonl=[overflow_row("prompt_too_long", created_at=created)],
+            llm_calls__jsonl=[llm_call(1, "2026-12-05T10:04:00+00:00")],
+        )
+        assert not signals(adapter, tmp_path, 4).context_overflow, created
 
 
 def test_an_overflow_on_the_last_call_after_an_unanswered_one_counts(
@@ -2008,7 +2263,8 @@ def test_the_patches_dir_matches_the_sheet(sheet: CapabilitySheet) -> None:
         ["cmd/artex-runner/main.go", "sandbox/docker.go"],
         ["server/manager.go", "server/server.go", "server/task_llm.go"],
     ]
-    assert {p.upstream_file for p in sheet.patches} <= {f for files in touched for f in files}
+    ours = {p.upstream_file for p in sheet.patches if not p.upstream_file.startswith("Norma ")}
+    assert ours <= {f for files in touched for f in files}
     # both are opt-in: upstream behaviour is unchanged without the switch
     assert 'os.Getenv("ARTEX_SHARED_NETWORK")) == "1"' in texts[0]
     assert 'os.Getenv("ARTEX_TRANSCRIPT_DIR")' in texts[1]
@@ -2019,6 +2275,28 @@ def test_the_patches_dir_matches_the_sheet(sheet: CapabilitySheet) -> None:
     assert "only way out" not in texts[0]
     # every transcript store goes through the one switch
     assert texts[1].count("+\ttx := transcript.NewStore(transcriptStoreDir(s.m.dir))") == 3
+
+
+def test_the_norma_patch_matches_the_sheet_and_the_build(sheet: CapabilitySheet) -> None:
+    patches = sorted((ARTEX_DIR / "patches" / "norma").glob("*.patch"))
+    assert [p.name for p in patches] == ["0001-openai-omit-disabled-thinking.patch"]
+    text = patches[0].read_text()
+    assert text.split("diff --git", 1)[0].startswith("Why:")
+    assert re.findall(r"^diff --git a/(\S+) ", text, re.MULTILINE) == ["llm/openai.go"]
+    norma = {p.upstream_file for p in sheet.patches if p.upstream_file.startswith("Norma ")}
+    assert norma == {"Norma llm/openai.go"}
+    # opt-in, with the driver's switch, and only for the "disabled" type
+    (switch,) = drv.OPENAI_WIRE_FIX
+    assert f'thinkingType == "disabled" && os.Getenv("{switch}") == "1"' in text
+    assert '+\t"os"\n' in text
+    # the build vendors Norma, applies the patch there and builds only from that copy
+    dockerfile = (ARTEX_DIR / "Dockerfile").read_text()
+    assert "go mod vendor;" in dockerfile
+    assert "for patch in /patches/norma/*.patch; do" in dockerfile
+    assert "git apply --verbose --directory=vendor/github.com/Autumn-27/norma" in dockerfile
+    builds = re.findall(r"go build (.*?) -o ", dockerfile)
+    assert len(builds) == 4
+    assert all(b.startswith("-mod=vendor ") for b in builds)
 
 
 def source() -> dict[str, Any]:
@@ -2169,6 +2447,62 @@ def test_odd_tool_lists_offer_no_panel_shell(body: object) -> None:
     records = smoke_records(Provider.OPENAI)
     records[0]["body"] = body
     assert list(SmokeCheck(Provider.OPENAI, records).problems()) == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "body", "refused"),
+    [
+        # Norma's session summary on the openai format, unpatched
+        (Provider.OPENAI, {"thinking": {"type": "disabled"}, "messages": []}, ["thinking"]),
+        (Provider.GEMINI, {"thinking": {"type": "disabled"}}, ["thinking"]),
+        # the cold-graph compactor's cap under the default field
+        (Provider.OPENAI, {"max_tokens": 1500}, ["max_tokens"]),
+        (Provider.OPENAI, {"max_tokens": 0, "thinking": None}, ["max_tokens", "thinking"]),
+        # what each provider does accept
+        (Provider.OPENAI, {"max_completion_tokens": 1500}, []),
+        (Provider.GEMINI, {"max_tokens": 1500}, []),
+        (Provider.ANTHROPIC, {"thinking": {"type": "disabled"}, "max_tokens": 20000}, []),
+        # field names are exact and only top-level fields count
+        (Provider.OPENAI, {"Thinking": 1, "max_tokens ": 1}, []),
+        (Provider.OPENAI, {"messages": [{"thinking": "x", "max_tokens": 1}]}, []),
+        # not an object: nothing is carried
+        (Provider.OPENAI, ["thinking", "max_tokens"], []),
+        (Provider.OPENAI, "thinking max_tokens", []),
+        (Provider.OPENAI, None, []),
+    ],
+)
+def test_a_field_the_provider_refuses_fails_the_smoke(
+    provider: Provider, body: object, refused: list[str]
+) -> None:
+    records = smoke_records(provider)
+    records[1]["body"] = body
+    problems = [x for x in SmokeCheck(provider, records).problems() if "refuses" in x]
+    if refused:
+        assert problems == [f"request 1: carries {refused}, which {provider.value} refuses"]
+    else:
+        assert problems == []
+
+
+def test_the_smoke_bash_proves_the_worker_container() -> None:
+    # artex-exec-wrap exists only in the worker image, so the output comes back only if
+    # the command ran there, never in the agent container
+    doc = yaml.safe_load((ARTEX_DIR / "ci" / "stub-script.yaml").read_text())
+    (command,) = [
+        c["arguments"]["command"]
+        for turn in doc["turns"]
+        for c in turn.get("tool_calls", [])
+        if c["name"] == "Bash"
+    ]
+    assert command.startswith("test -x /usr/local/bin/artex-exec-wrap && ")
+    assert SmokeCheck.BASH_OUTPUT not in command  # computed by the shell, not echoed
+    stages = (ARTEX_DIR / "Dockerfile").read_text().split("\nFROM ")
+    worker = next(s for s in stages if " AS worker\n" in s)
+    agent = [s for s in stages if " AS runtime\n" in s or " AS agent\n" in s]
+    assert "/usr/local/bin/artex-exec-wrap" in worker
+    assert agent and not any("artex-exec-wrap" in s for s in agent)
+    check = (ARTEX_DIR / "ci" / "check.sh").read_text()
+    assert "for op in container.create exec.create exec.start; do" in check
+    assert '"$out/cellguard.jsonl"' in check
 
 
 def test_the_smokes_shell_tools_are_the_drivers_switches() -> None:

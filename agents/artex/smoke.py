@@ -10,9 +10,12 @@ smoke.sh sets LAB_TAP_URL, as a real cell does.
 ``python -m agents.artex.smoke verify <provider> <requests.jsonl>`` checks what the stub
 saw: only the route's chat endpoint was called (no model listing, no Responses API, no
 other path), every call asked for the run's model, no call offered the model a tool that
-runs a shell in the panel's own process, the goal decomposer, the planner and a worker
-each called it, and the worker's Bash output (run in its own container through
-cell-guard) came back in a later request.
+runs a shell in the panel's own process, no call carried a body field the route's
+provider refuses (``thinking`` on the openai format, ``max_tokens`` on OpenAI), the goal
+decomposer, the planner and a worker each called it, and the worker's Bash output came
+back in a later request. That output is printed only where the worker image's
+``artex-exec-wrap`` exists, so it proves the command ran in the worker container (started
+through cell-guard), not in the agent container.
 """
 
 from __future__ import annotations
@@ -97,6 +100,14 @@ class SmokeCheck:
         "worker": re.compile(r"exp\d+-worker-i\d+"),
     }
     BASH_OUTPUT: ClassVar[str] = "artex-smoke-42"
+    #: top-level body fields each provider refuses: OpenAI knows no ``thinking`` and its
+    #: reasoning models refuse ``max_tokens`` (the profile uses max_completion_tokens);
+    #: Gemini's compatible base gets no ``thinking`` either (patches/norma/0001)
+    REFUSED_FIELDS: ClassVar[Mapping[Provider, frozenset[str]]] = {
+        Provider.ANTHROPIC: frozenset(),
+        Provider.OPENAI: frozenset({"thinking", "max_tokens"}),
+        Provider.GEMINI: frozenset({"thinking"}),
+    }
     #: Norma's tools that run a shell inside the panel, not in a worker (switched off by
     #: driver.LOCAL_EXEC_OFF): background tasks and the interactive shell
     LOCAL_SHELL_TOOLS: ClassVar[frozenset[str]] = frozenset(
@@ -153,9 +164,15 @@ class SmokeCheck:
             if rec.get("model") != SmokePlan.MODEL:
                 model, want = rec.get("model"), SmokePlan.MODEL
                 yield f"request {rec.get('seq')}: model {model!r}, not {want!r}"
-            local = sorted(self.tool_names(rec.get("body")) & self.LOCAL_SHELL_TOOLS)
+            body = rec.get("body")
+            local = sorted(self.tool_names(body) & self.LOCAL_SHELL_TOOLS)
             if local:
                 yield f"request {rec.get('seq')}: offers {local}, which run in the panel"
+            refused = self.REFUSED_FIELDS[self.route.provider]
+            sent = sorted(refused & set(body)) if isinstance(body, Mapping) else []
+            if sent:
+                provider = self.route.provider.value
+                yield f"request {rec.get('seq')}: carries {sent}, which {provider} refuses"
             headers = rec.get("headers")
             if isinstance(headers, Mapping):
                 sessions.append(str(headers.get(SESSION_HEADER.lower(), "")))

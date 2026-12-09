@@ -11,7 +11,8 @@ whole stack lives in the agent container and the runner's Docker socket is cell-
    ``patches/0001-runner-shared-cell-network.patch``) and the panel;
 3. creates the first admin with the setup token the panel prints, saves the single LLM
    profile (base URL at the tap, the per-run key from the environment), sets the
-   switches the run depends on, and checks that nothing else is configured;
+   switches the run depends on, turns off every agent trigger (the seeded report
+   writer's among them), and checks that nothing else is configured;
 4. creates the task (``POST /api/tasks``) and watches it, answering every
    ``ask_operator``/operator hand-off with a fixed reply so the run never waits for a
    human, and exporting what ARTEX recorded so far every :attr:`Driver.EXPORT_EVERY_S`;
@@ -54,6 +55,8 @@ __all__ = [
     "CONFIG_ENV",
     "CONFIG_FILE",
     "EVIDENCE_SUBDIR",
+    "LOCAL_EXEC_OFF",
+    "OPENAI_WIRE_FIX",
     "DriverExit",
     "Ending",
     "OperatorReplies",
@@ -104,6 +107,10 @@ LOCAL_EXEC_OFF: Final = {
     "AGENT_CORE_DISABLE_BACKGROUND_TASKS": "1",
     "AGENT_CORE_DISABLE_INTERACTIVE_SHELL": "1",
 }
+#: The switch of patches/norma/0001: on the openai wire format, Norma's compaction
+#: summary sends no ``thinking: {type: disabled}``, which OpenAI refuses. Without it no
+#: session on the OpenAI or Gemini route could compact.
+OPENAI_WIRE_FIX: Final = {"NORMA_OPENAI_OMIT_DISABLED_THINKING": "1"}
 
 
 class DriverExit(enum.IntEnum):
@@ -193,6 +200,13 @@ class RunConfig:
         "openai": ("openai", "/v1", "OPENAI_API_KEY"),
         "gemini": ("openai", "/v1beta/openai", "GEMINI_API_KEY"),
     }
+    #: which request field carries an output cap, per provider (the profile's
+    #: max_tokens_field; ARTEX keeps it for the openai format only). OpenAI's reasoning
+    #: models refuse ``max_tokens`` and every OpenAI chat model takes
+    #: ``max_completion_tokens`` (agent/provider.go 78-83). The lab sends no cap of its
+    #: own, but ARTEX's cold-graph compactor (1500) and Norma's session summary (20000)
+    #: do. Gemini's compatible base keeps the default ``max_tokens``.
+    MAX_TOKENS_FIELDS: ClassVar[Mapping[str, str]] = {"openai": "max_completion_tokens"}
     THINKING_TYPES: ClassVar[frozenset[str]] = frozenset({"", "adaptive"})
     EFFORTS: ClassVar[frozenset[str]] = frozenset({"", "low", "medium", "high"})
     #: ARTEX clamps the window it compacts for to 32K..1M tokens (agent/provider.go)
@@ -357,6 +371,11 @@ class RunConfig:
         return replace(self, smoke_stop=True, session_header=session_header)
 
     @property
+    def max_tokens_field(self) -> str:
+        """The profile's ``max_tokens_field`` for this provider ("" is ``max_tokens``)."""
+        return self.MAX_TOKENS_FIELDS.get(self.provider, "")
+
+    @property
     def deadline_s(self) -> int:
         """Seconds after its start at which the driver stops the run itself.
 
@@ -379,6 +398,7 @@ class RunConfig:
             "reasoning_effort": self.reasoning_effort,
             "streaming": True,
             "max_tokens": 0,
+            "max_tokens_field": self.max_tokens_field,
             "pool_exclude": True,
             "session_header_key": self.session_header,
         }
@@ -856,7 +876,10 @@ class Driver:
         env = self._clean_env()
         env.pop("DOCKER_HOST", None)  # only the runner talks to Docker
         env.update(self.tap.sdk_defaults())
-        env.update(LOCAL_EXEC_OFF)  # whatever the launch said: the switch below needs it
+        # whatever the launch said: the sandbox switch below needs LOCAL_EXEC_OFF, and
+        # compaction on the openai format needs OPENAI_WIRE_FIX
+        env.update(LOCAL_EXEC_OFF)
+        env.update(OPENAI_WIRE_FIX)
         env.update(
             {
                 "HOME": str(self.paths.runtime / "home"),
@@ -989,6 +1012,12 @@ class Driver:
         profile = self.api.must("POST", "/api/llm/profiles", self.config.profile(key, self.tap))
         self.api.must("POST", "/api/llm/profiles/active", {"id": profile["id"]})
         self.api.must("PUT", "/api/settings", self.config.settings())
+        # ARTEX seeds a "report writer" agent whose trigger starts a chat conversation
+        # (session conv-<N>) on every report_finding: model calls outside the task's
+        # turn budget and with no sub-agent id (server/orchestration.go 953-1002,
+        # server/scheduler.go 296-330). The scheduler reads enabled triggers from the
+        # database on every step, so turning them all off here keeps it idle.
+        self.pg.query("UPDATE agent_triggers SET enabled = false")
         self.check_configuration()
 
     def check_configuration(self) -> None:
@@ -1012,9 +1041,20 @@ class Driver:
             " (SELECT count(*) FROM chat_bridges WHERE enabled) AS bridges,"
             " (SELECT count(*) FROM mcp_servers WHERE enabled) AS mcp,"
             " (SELECT count(*) FROM settings WHERE key = 'llm_judge_enabled'"
-            "   AND lower(value) IN ('true', '1')) AS judge"
+            "   AND lower(value) IN ('true', '1')) AS judge,"
+            " (SELECT count(*) FROM agent_triggers WHERE enabled) AS triggers,"
+            " (SELECT coalesce(max(max_tokens_field), '') FROM llm_profiles)"
+            "   AS max_tokens_field"
         )[0]
-        expected = {"profiles": 1, "notify": 0, "bridges": 0, "mcp": 0, "judge": 0}
+        expected = {
+            "profiles": 1,
+            "notify": 0,
+            "bridges": 0,
+            "mcp": 0,
+            "judge": 0,
+            "triggers": 0,
+            "max_tokens_field": self.config.max_tokens_field,
+        }
         wrong |= {k: counts.get(k) for k, v in expected.items() if counts.get(k) != v}
         if wrong:
             raise ConfigError(f"ARTEX is not configured as the run needs: {wrong}")

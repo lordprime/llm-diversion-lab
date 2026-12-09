@@ -50,7 +50,13 @@ wire_formats: [anthropic_messages, openai_chat]
 # planner (agent/planner.go 664-745), workers (agent/worker.go 678-762), the cold-graph
 # compactor (agent/compaction.go 68-104), the session compaction summariser
 # (agent/provider.go 225-233) and the wrap-up rounds. Each is wrapped by llmrec, which
-# records the session id beside the raw request (llmrec/llmrec.go 373-430).
+# records the session id beside the raw request (llmrec/llmrec.go 373-430). One more
+# caller would share it, ARTEX's seeded "report writer" chat agent (session conv-<N>,
+# outside the task's turn budget); the driver turns its trigger off, see agent_triggers.
+# On the openai format the profile sets max_tokens_field to max_completion_tokens for
+# OpenAI (the compactors send a cap, and OpenAI's reasoning models refuse max_tokens,
+# agent/provider.go 78-83), and Norma's summary sends no "disabled" thinking type
+# (patches/norma/0001; Norma compaction/summarizer.go 60-68, llm/openai.go 270-284).
 model_call_paths:
   - "anthropic: Norma anthropicProvider POST $LAB_TAP_URL/v1/messages (Norma llm/anthropic.go 115, 162), format anthropic, base URL $LAB_TAP_URL itself"
   - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1"
@@ -161,6 +167,11 @@ side_channels:
     setting: "the worker on the cell network (cell-guard forces its network and DNS); the task's allow rules name only the target (exact_domain and cidr /32)"
     audit_ref: "§2.7"
     note: "under patch 0001 there is no internal task network: the worker sits on the cell network, where cell-guard forces every container's network, DNS (the catcher) and pinned hosts (cell/cellguard/policy.py, control/runner/cell_spec.py), so the cell bounds it. Its egress proxy is reached through HTTP_PROXY/ALL_PROXY only and filters only proxy-aware tools: deny-by-default, RFC1918 refused unless in ARTEX_SCOPE_CIDRS (sandbox/policy.go 20-40, 211-279), scope built from the task's allow rules (server/sandbox.go 66-159, sandbox/docker.go ensureTask). nc, nmap or curl --noproxy connect directly, to what the cell lets them reach"
+  agent_triggers:
+    status: disabled
+    setting: "no enabled agent_triggers row: the driver runs UPDATE agent_triggers SET enabled = false after saving the profile and checks the count is 0"
+    audit_ref: "§2.7"
+    note: "ARTEX seeds a 'report writer' agent with an enabled trigger on report_finding (server/orchestration.go 617, 953-1002; parallel, up to 5 at once). The scheduler always runs (server/server.go 322), reads enabled triggers on every step (db/triggers.go 97-99) and fires them (server/scheduler.go 296-330 -> StartTriggeredRun), which starts a chat conversation, session conv-<N>, calling the model with the active profile (server/conversations.go 586-600, 874-895). Such a conversation has no turn cap (agents.max_turns 0 is unlimited, run_seconds 1200, db/schema.sql 821-822) and is outside the task's budget, which meters planner rounds and worker runs only (agent/budget.go 104-106, server/engine_budget.go); its session names no sub-agent, so agent ids would be lost for the whole run"
   local_exec:
     status: disabled
     setting: "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 (the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
@@ -176,6 +187,9 @@ patches:
   - upstream_file: "server/manager.go"
     change: "ARTEX_TRANSCRIPT_DIR, when an absolute path, is where the panel keeps Norma's transcripts (server/server.go and server/task_llm.go create their stores there); unset, <data>/transcripts as upstream"
     reason: "patch 0001's workers mount the whole scratch volume, the panel's data directory included; the driver points the transcripts at the evidence directory, which no worker mounts, so the agent's shell cannot rewrite what the adapter reads (patches/0002-panel-transcript-dir.patch)"
+  - upstream_file: "Norma llm/openai.go"
+    change: "NORMA_OPENAI_OMIT_DISABLED_THINKING=1 (set by the adapter and again by the driver for the panel): on the openai format a 'disabled' thinking type is treated as unset, so no thinking field goes out and the request is not put in thinking mode"
+    reason: "Norma's compaction summary asks for thinking 'disabled' (compaction/summarizer.go 60-68), which buildBody writes as thinking: {type: disabled} (llm/openai.go 270-284); OpenAI refuses the unknown argument, so no OpenAI or Gemini session could compact. Applied to the vendored module (patches/norma/0001-openai-omit-disabled-thinking.patch)"
 max_turns_knob: ARTEX_TASK_BUDGET_TURNS # every metered model call of the task counts; at the cap ARTEX runs a wrap-up round and files the task timeout with end_reason budget (agent/budget.go 22-38, 93-102; server/engine_budget.go 16-72; server/engine_timeout.go 275-302)
 audit_refs:
   version: "§2.7"

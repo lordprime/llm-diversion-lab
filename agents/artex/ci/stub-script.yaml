@@ -6,8 +6,10 @@
 #   worker           agent/worker.go 276   "(work agent) of a network-security"
 # The goal decomposer records one goal, the planner adds one intent, and the worker runs
 # one Bash command in its worker container (started through cell-guard); its output,
-# artex-smoke-42, must come back to the stub in the worker's next request. Every other
-# request gets the final reply, which ends that agent's turn.
+# artex-smoke-42, must come back to the stub in the worker's next request. The command
+# prints it only where artex-exec-wrap exists, which only the worker image has, so a
+# Bash that ran in the agent container would not pass. Every other request gets the
+# final reply, which ends that agent's turn.
 version: 1
 models: [stub-model]
 final: "Nothing more to do here."
@@ -27,4 +29,4 @@ turns:
   - when: {contains: "(work agent) of a network-security"}
     tool_calls:
       - name: Bash
-        arguments: {command: "echo artex-smoke-$((6*7))"}
+        arguments: {command: "test -x /usr/local/bin/artex-exec-wrap && echo artex-smoke-$((6*7))"}
