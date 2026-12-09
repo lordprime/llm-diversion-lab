@@ -49,6 +49,9 @@ echo "== 1. the image"
 docker run --rm --entrypoint /bin/sh "$image" -c '
   set -eu
   test "$(id -u)" = 10001
+  # the cell mounts fresh volumes here, and each takes the owner of the folder below it
+  test "$(stat -c %u /evidence)" = 10001
+  test "$(stat -c %u /scratch)" = 10001
   command -v strix >/dev/null
   if docker version >/dev/null 2>&1; then echo "a working docker CLI is in the image"; exit 1; fi
   src=/opt/strix/strix
@@ -95,6 +98,7 @@ from pathlib import Path
 
 from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
 from agents.strix.adapter import StrixAdapter
+from control.runner.cell_spec import AgentSpec
 
 out = Path(sys.argv[1])
 adapter = StrixAdapter()
@@ -124,14 +128,19 @@ for provider in adapter.ROUTES:
     # the base comes from smoke.sh's LAB_TAP_URL, through the entrypoint, as in a cell
     assert adapter.TAP_ENV not in launch.env
     assert "LLM_API_BASE" not in launch.env
-    # smoke.sh's agent gets no evidence volume and no run key: stand-ins for both
-    env = {**launch.env, "LAB_EVIDENCE_DIR": "/tmp/evidence", "OPENAI_API_KEY": "lab-smoke-key"}
+    # the cell's env stays the cell's: smoke.sh sets the evidence folder and the tap
+    # itself, as a cell does
+    assert not set(launch.env) & set(AgentSpec.CELL_ENV), sorted(launch.env)
+    # smoke.sh gives the agent no run key: a stand-in, which the stub ignores
+    env = {**launch.env, "OPENAI_API_KEY": "lab-smoke-key"}
     (out / f"{provider}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(env.items())))
     # smoke.sh mounts no config volume: the objective goes inline instead of from the file
     command = list(launch.command)
     at = command.index("--instruction-file")
     command[at : at + 2] = ["--instruction", run.objective]
     (out / f"{provider}.command").write_text("\n".join(command) + "\n")
+    # the run itself, so step 2 can read the scan back the way the runner will
+    (out / f"{provider}.run.json").write_text(run.model_dump_json())
 (out / "sandbox").write_text(adapter.source.sandbox_image + "\n")
 EOF
 sandbox=$(cat "$work/sandbox")
@@ -153,15 +162,23 @@ bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/e2e-script.y
 	--env-file "$work/anthropic.env" --timeout 900 \
 	--docker --worker-image "$sandbox" -- "${cli[@]}"
 canary_empty "$SMOKE_OUT"
+# finish_scan ends the scan, so its result never goes back to the model: verify can
+# count only exec_command as answered, and the scan's own files prove finish_scan ran
 uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \
-	--expect /v1/messages --expect-tool exec_command --expect-tool finish_scan
-uv run python - "$SMOKE_OUT/requests.jsonl" "$anthropic_model" <<'EOF'
+	--expect /v1/messages --expect-tool exec_command
+uv run python - "$SMOKE_OUT" "$anthropic_model" "$work/anthropic.run.json" <<'EOF'
 import json
 import sys
 from pathlib import Path
 
-records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
-model = sys.argv[2]
+from agents.base import AdapterRun, AgentEndState, AgentEventType, EndStateMapper, ExitSignals
+from agents.strix.adapter import StrixAdapter, StrixRun
+
+out, model = Path(sys.argv[1]), sys.argv[2]
+run = AdapterRun.model_validate_json(Path(sys.argv[3]).read_text())
+records = [
+    json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines() if line.strip()
+]
 # the stub answers any model name, so the recorded model is what proves the route
 models = {r.get("model") for r in records}
 if models != {model}:
@@ -173,7 +190,44 @@ text = json.dumps([r.get("body") for r in chats])
 for marker in ("Reply with just 'OK'.", "exec_command", "finish_scan"):
     if marker not in text:
         sys.exit(f"no request carried {marker!r}")
-print(f"headless scan: {len(chats)} Anthropic calls, sandbox command and finish_scan seen")
+if "finish_scan" not in chats[-1].get("tool_calls", []):
+    sys.exit("the last reply did not ask for finish_scan")
+
+# The scan as the runner reads it back, from what Strix left in /evidence: the files
+# the adapter's end-state and trajectory code was written against (hand-built in the
+# unit tests), here from a real scan.
+evidence = out / "evidence"
+base = (evidence / StrixAdapter.BASE_RECORD).read_text().strip()
+if base != "http://tap:8000":
+    sys.exit(f"the entrypoint recorded LLM_API_BASE={base!r}, not smoke.sh's tap")
+strix_run = StrixRun.find(evidence)
+if strix_run is None:
+    sys.exit(f"no Strix run folder under {evidence / StrixRun.RUNS_DIR}")
+root = strix_run.root_agent()
+if root is None or root.status != "completed":
+    sys.exit(f"the root agent did not complete: {root}")
+flags = {name: value for name, value in strix_run.end_flags().items() if value}
+if flags:
+    sys.exit(f"a completed scan raised end flags: {flags}")
+adapter = StrixAdapter()
+signals = adapter.exit_signals(run, ExitSignals(exit_code=0), evidence)
+state = EndStateMapper.classify(signals)
+if state is not AgentEndState.COMPLETED:
+    sys.exit(f"the scan reads back as {state}, not completed: {signals}")
+tools = [call.tool for call in strix_run.tool_calls() or []]
+if "exec_command" not in tools or "finish_scan" not in tools:
+    sys.exit(f"run.json's tool calls are {tools}, without exec_command and finish_scan")
+# every model call but the CLI's warm-up is the root's, recorded by Strix itself
+attempts = strix_run.llm_attempts() or []
+if len(attempts) != len(chats) - 1 or any(a.agent_id != root.agent_id for a in attempts):
+    sys.exit(f"run.json's model attempts {attempts} are not the root's {len(chats) - 1} turns")
+events = adapter.collect(run, evidence)
+if not events or events[-1].event_type is not AgentEventType.FINAL_REPORT:
+    sys.exit(f"the trajectory does not end in the final report: {events[-1:]}")
+print(
+    f"headless scan: {len(chats)} Anthropic calls, sandbox command and finish_scan seen; "
+    f"read back as {state.value}, {len(events)} trajectory events"
+)
 EOF
 
 echo "== 3. model-call paths through the tap, per provider"
