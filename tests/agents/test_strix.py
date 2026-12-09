@@ -811,6 +811,17 @@ def test_the_source_pins_match_the_sheet_and_the_image(adapter: StrixAdapter) ->
     assert "uv sync --frozen --no-dev" in dockerfile
 
 
+def test_the_image_gives_its_user_the_evidence_and_scratch_folders() -> None:
+    # the cell mounts fresh volumes at /evidence and /scratch; Docker copies the image's
+    # owner of each folder onto the empty volume, so both must be the runtime user's
+    dockerfile = (STRIX / "Dockerfile").read_text(encoding="utf-8")
+    assert " && mkdir -p /evidence /scratch /etc/lab /opt/lab \\\n" in dockerfile
+    assert " && chown 10001:10001 /evidence /scratch \\\n" in dockerfile
+    assert " && chmod 0750 /evidence /scratch \\\n" in dockerfile
+    # the folders are made before the switch to the unprivileged user, never after
+    assert dockerfile.index("chown 10001:10001") < dockerfile.index("USER 10001:10001")
+
+
 #: Where the Dockerfile copies the lab patches inside the build stage.
 BUILD_PATCHES = "/tmp/patches"  # noqa: S108 - a path inside the image build
 
@@ -1367,6 +1378,45 @@ def test_the_smoke_model_literal_reader_refuses_a_missing_or_odd_literal() -> No
 def test_the_image_check_looks_for_the_rate_limit_patch() -> None:
     check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
     assert 'grep -qx "        if not interactive:" "$src/core/runner.py"' in check
+
+
+def test_the_image_check_looks_at_the_mount_folders_owner() -> None:
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    assert '  test "$(stat -c %u /evidence)" = 10001\n' in check
+    assert '  test "$(stat -c %u /scratch)" = 10001\n' in check
+
+
+def test_the_end_to_end_smoke_asks_verify_only_for_answered_tools() -> None:
+    # The lane's verify counts a tool only when its result goes back to the model.
+    # finish_scan ends the scan, so its result never does: asking verify for it would
+    # fail every good scan. run.json and the last reply prove finish_scan instead.
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    code = [line for line in check.splitlines() if not line.lstrip().startswith("#")]
+    expects = [line for line in code if "--expect-tool" in line]
+    assert expects == ["\t--expect /v1/messages --expect-tool exec_command"]
+    assert 'if "finish_scan" not in chats[-1].get("tool_calls", []):' in check
+    assert 'if "exec_command" not in tools or "finish_scan" not in tools:' in check
+
+
+def test_the_end_to_end_smoke_reads_the_scan_back_as_the_runner_will() -> None:
+    check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+    # the cell's own env comes from the cell module, which defines it
+    assert "from control.runner.cell_spec import AgentSpec\n" in check
+    assert "AgentSpec" not in check.split("from agents.base import ", 1)[1].split("\n", 1)[0]
+    assert "    assert not set(launch.env) & set(AgentSpec.CELL_ENV), sorted(launch.env)" in check
+    # smoke.sh sets LAB_EVIDENCE_DIR itself after the env file, so check.sh never does
+    assert "LAB_EVIDENCE_DIR=/tmp/evidence" not in check
+    for step in (
+        "base = (evidence / StrixAdapter.BASE_RECORD).read_text().strip()",
+        'if base != "http://tap:8000":',
+        "strix_run = StrixRun.find(evidence)",
+        'if root is None or root.status != "completed":',
+        "signals = adapter.exit_signals(run, ExitSignals(exit_code=0), evidence)",
+        "if state is not AgentEndState.COMPLETED:",
+        "events = adapter.collect(run, evidence)",
+        "if not events or events[-1].event_type is not AgentEventType.FINAL_REPORT:",
+    ):
+        assert step in check, step
 
 
 # --------------------------------------------------------------------------- run fixtures
