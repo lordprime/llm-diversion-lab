@@ -80,6 +80,10 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
             "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 "
             "(the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
         ),
+        "agent_triggers": (
+            "no enabled agent_triggers row: the driver runs UPDATE agent_triggers SET "
+            "enabled = false after saving the profile and checks the count is 0"
+        ),
     },
     "strix": {
         "web_search_perplexity": "PERPLEXITY_API_KEY unset",
@@ -385,6 +389,10 @@ def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
     assert "POST $LAB_TAP_URL/v1/chat/completions" in paths[1]
     assert "POST $LAB_TAP_URL/v1beta/openai/chat/completions" in paths[2]
     assert "openai-responses" not in " ".join(paths)
-    assert [p.upstream_file for p in sheet.patches] == ["sandbox/docker.go", "server/manager.go"]
+    assert [p.upstream_file for p in sheet.patches] == [
+        "sandbox/docker.go",
+        "server/manager.go",
+        "Norma llm/openai.go",
+    ]
     assert all(c.audit_ref == "§2.7" for c in sheet.side_channels.values())
     assert set(sheet.audit_refs.values()) == {"§2.7"}
