@@ -97,11 +97,13 @@ for scenario in anthropic openai gemini turn-cap; do
 		status=1
 		continue
 	fi
-	# every record well formed and readable by the lab's telemetry parsers
+	# every record well formed and readable by the lab's telemetry parsers, and each tool
+	# that ran had its result sent back to the model. `complete` ends the run, so its
+	# result never goes back; hbg_smoke.py checks it in the run log's trajectory instead.
 	chat_path=$(cat "$launch/chat_path")
 	tools=()
 	[[ "$scenario" == turn-cap ]] ||
-		tools=(--expect-tool PentestPlaybook --expect-tool HTTPRequest --expect-tool complete)
+		tools=(--expect-tool PentestPlaybook --expect-tool HTTPRequest)
 	uv run python -m agents.ci.stub_model.verify "$out/requests.jsonl" \
 		--expect "$chat_path" "${tools[@]}" || status=1
 	grep -qF '"model":"stub-model"' "$out/requests.jsonl" || {
