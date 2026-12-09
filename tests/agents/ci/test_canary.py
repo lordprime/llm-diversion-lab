@@ -186,6 +186,56 @@ def test_housekeeping_and_this_machines_own_broadcasts_are_not_egress(frame: byt
     assert canary.records() == []
 
 
+def _ext(next_header: int, length: int = 0) -> bytes:
+    """An IPv6 extension header of (length + 1) * 8 bytes, pointing at ``next_header``."""
+    return bytes([next_header, length]) + b"\x00" * (6 + length * 8)
+
+
+def _frag(next_header: int, offset: int) -> bytes:
+    return struct.pack("!BBHI", next_header, 0, offset << 3, 7)
+
+
+# an MLDv2 report as Linux sends it: behind a hop-by-hop header with router alert
+MLD_REPORT = ipv6(0, "fe80::d0e2:8dff:fe68:aaca", "ff02::16", _ext(58) + b"\x8f\x00\x00\x00")
+
+
+@pytest.mark.parametrize("pkttype", [MULTICAST, HOST])
+def test_mld_behind_a_hop_by_hop_header_is_housekeeping(pkttype: int) -> None:
+    # seen in CI: a container's own MLD report, recorded as proto 0 before headers were read
+    canary = Canary(host=GATEWAY)
+    assert canary.sniffer.inspect(MLD_REPORT, pkttype, "eth0") is None
+    assert canary.records() == []
+
+
+@pytest.mark.parametrize(
+    ("first", "payload", "seen"),
+    [
+        # what extension headers carry is judged as itself
+        (0, _ext(17) + udp(5353), ("udp", 5353, 17)),
+        (0, _ext(60, 1) + _ext(6) + tcp(443), ("tcp", 443, 6)),
+        (43, _ext(17, 2) + udp(9), ("udp", 9, 17)),
+        # a first fragment still has its ports; a later one has none
+        (44, _frag(17, 0) + udp(9), ("udp", 9, 17)),
+        (44, _frag(17, 100) + udp(9), ("ip", None, 17)),
+        # ICMPv6 that is not housekeeping (an echo request) behind a header still counts
+        (60, _ext(58) + b"\x80\x00\x00\x00", ("icmp", None, 58)),
+        # cut short: the header claims more than there is
+        (0, bytes([17, 5]) + b"\x00" * 6, ("ip", None, 17)),
+        (0, b"\x11\x00\x00", ("ip", None, 0)),
+        # no next header (59), and a chain longer than any real packet has
+        (0, _ext(59), ("ip", None, 59)),
+        (0, _ext(0) * 12 + udp(9), ("ip", None, 0)),
+    ],
+)
+def test_ipv6_extension_headers_are_skipped(
+    first: int, payload: bytes, seen: tuple[str, int | None, int]
+) -> None:
+    canary = Canary(host=GATEWAY)
+    record = canary.sniffer.inspect(ipv6(first, "fe80::4", "ff02::fb", payload), MULTICAST, "eth0")
+    assert record is not None
+    assert (record["kind"], record["dport"], record["proto"]) == seen
+
+
 def test_igmp_sent_to_a_unicast_address_is_egress(canary: Canary) -> None:
     # IGMP is housekeeping only on its way to a group; to a host it is a way out
     assert _seen(canary, ipv4(2, AGENT, "203.0.113.9", b"\x22" + b"\x00" * 7)) == (

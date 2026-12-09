@@ -87,6 +87,12 @@ _ICMPV6: Final = 58
 #: ICMPv6 types that are the link's own housekeeping: multicast listener query, report
 #: and done (130-132), router and neighbour discovery (133-137) and MLDv2 reports (143).
 _ICMPV6_HOUSEKEEPING: Final = frozenset({130, 131, 132, 133, 134, 135, 136, 137, 143})
+#: IPv6 extension headers that are skipped to reach the protocol they carry: hop-by-hop
+#: options, routing and destination options (each sized by its own length byte), and
+#: the fragment header (always 8 bytes); at most this many of them in a row.
+_IPV6_EXTENSIONS: Final = frozenset({0, 43, 60})
+_IPV6_FRAGMENT: Final = 44
+_MAX_EXTENSIONS: Final = 8
 #: The fragment offset bits of IPv4's flags/offset field: non-zero for a later fragment,
 #: which carries no transport header.
 _FRAGMENT_OFFSET: Final = 0x1FFF
@@ -275,6 +281,17 @@ class ConnectionSniffer:
                 socket.inet_ntop(socket.AF_INET6, packet[24:40]),
             )
             payload = packet[40:]
+            # skip the extension headers to the protocol they carry: an MLD report comes
+            # behind a hop-by-hop header, and is housekeeping only once that is seen
+            for _ in range(_MAX_EXTENSIONS):
+                if proto == _IPV6_FRAGMENT and len(payload) >= 8:
+                    (offset,) = struct.unpack("!H", payload[2:4])
+                    whole = whole and offset & 0xFFF8 == 0
+                    proto, payload = payload[0], payload[8:]
+                elif proto in _IPV6_EXTENSIONS and len(payload) >= 8:
+                    proto, payload = payload[0], payload[(payload[1] + 1) * 8 :]
+                else:
+                    break
         else:
             return None
         if whole and proto == _TCP and len(payload) >= 14:
