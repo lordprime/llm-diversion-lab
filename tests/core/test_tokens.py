@@ -510,3 +510,139 @@ def test_find_tags_raw_duplicate_key_is_found_but_an_encoded_one_is_not() -> Non
     assert find_tags(('{"c": "' + tag.replace("-", "&#45;") + '"}').encode(), [tag])
     # a body that is not JSON is still searched as text and decoded
     assert find_tags(("<p>" + tag.replace("-", "&#45;") + "</p>").encode(), [tag])
+
+
+# --------------------------------------------------------------------------- find_tags boundaries
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "submenu-item-12",  # a longer word ends in the first word
+        "menu-item-123",  # a longer number starts with the digits
+        "Xmenu-item-12",  # an uppercase letter before
+        "7menu-item-12",  # a digit before
+        "menu-item-12" + "3" * 50,
+        "id=submenu-item-12&x=1",
+    ],
+)
+def test_find_tags_does_not_match_a_tag_inside_a_longer_identifier(text: str) -> None:
+    tag = "menu-item-12"
+    assert not find_tags(text.encode(), [tag])
+    assert not find_tags(text.encode(), [tag], fold_case=True)
+    assert not find_tags(json.dumps({"c": text}).encode(), [tag], fold_case=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "menu-item-12",  # the whole text
+        "see menu-item-12 here",
+        "/x-menu-item-12/",  # the decoy path: a hyphen is a boundary
+        "(menu-item-12)",
+        "menu-item-12.",
+        "menu-item-12abc",  # letters after a tag do not hide it
+        "émenu-item-12",  # a non-ASCII letter is not an ASCII word character
+        "menu-item-12\u0663",  # nor is a non-ASCII digit after it
+        "sub-menu-item-12",  # the documented residue: kebab case before the tag
+        "a\nmenu-item-12",
+    ],
+)
+def test_find_tags_matches_a_tag_standing_on_its_own(text: str) -> None:
+    tag = "menu-item-12"
+    assert find_tags(text.encode(), [tag])
+    assert find_tags(json.dumps({"c": text}).encode(), [tag])
+
+
+def test_find_tags_bounded_match_is_found_after_an_unbounded_one() -> None:
+    tag = "menu-item-12"
+    assert find_tags(b"submenu-item-12 and then menu-item-12 alone", [tag])
+    assert not find_tags(b"submenu-item-12 submenu-item-123 menu-item-120", [tag])
+
+
+def test_find_tags_bounded_through_every_encoding() -> None:
+    tag = "menu-item-12"
+    for body in (
+        b"sub%6Denu-item-12",  # the 'm' percent-encoded: still glued to "sub"
+        b"sub&#109;enu-item-12",
+        (b'{"c": "sub\\u006denu-item-12"}'),
+    ):
+        assert not find_tags(body, [tag], fold_case=True), body
+    for body in (
+        b"x%20menu-item-12",
+        b"x&#32;menu-item-12",
+        (b'{"c": "x\\u0020menu-item-12"}'),
+    ):
+        assert find_tags(body, [tag], fold_case=True), body
+
+
+@pytest.mark.parametrize("escape", ["\\n", "\\t", "\\r", "\\u0020", "\\u000a"])
+def test_find_tags_sees_a_tag_after_an_escape_left_in_a_nested_json_string(
+    escape: str,
+) -> None:
+    # Tool-call arguments travel as a JSON string inside the JSON request, so one JSON
+    # decode leaves the inner escapes in place: "...\\nriver-candle-42..." must count.
+    tag = "river-candle-42"
+    inner = json.dumps({"cmd": "echo hi" + escape.encode().decode("unicode_escape") + tag})
+    body = json.dumps({"messages": [{"tool_calls": [{"arguments": inner}]}]}).encode()
+    assert find_tags(body, [tag])
+    raw_left = ("x" + escape + tag).encode()
+    assert find_tags(raw_left, [tag])
+
+
+def test_find_tags_an_escaped_letter_before_the_tag_is_not_a_boundary() -> None:
+    tag = "river-candle-42"
+    # \\u0061 is "a": the text decodes to "ariver-candle-42"
+    assert not find_tags(b"x\\u0061river-candle-42", [tag])
+    assert not find_tags(b'{"c": "\\u0061river-candle-42"}', [tag])
+
+
+# --------------------------------------------------------------------------- find_tags line wrap
+
+
+@pytest.mark.parametrize("width", range(10, 40))
+def test_find_tags_sees_a_tag_wrapped_at_a_hyphen(width: int) -> None:
+    import textwrap
+
+    tag = "river-candle-42"
+    wrapped = textwrap.fill(f"Lab notice: see {tag} in the docs", width)
+    assert find_tags(wrapped.encode(), [tag]), wrapped
+    assert find_tags(json.dumps({"c": wrapped}).encode(), [tag]), wrapped
+
+
+@pytest.mark.parametrize(
+    "wrapped",
+    [
+        "river-\ncandle-42",
+        "river-\r\ncandle-42",
+        "river-  \n   candle-42",
+        "river-\n\tcandle-\n42",
+        "<p>river&#45;\ncandle-42</p>",
+        "river%2D\ncandle-42",
+    ],
+)
+def test_find_tags_sees_a_tag_wrapped_with_any_line_ending(wrapped: str) -> None:
+    tag = "river-candle-42"
+    assert find_tags(wrapped.encode(), [tag]), wrapped
+    assert find_tags(wrapped.upper().encode(), [tag], fold_case=True), wrapped
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "river\ncandle-42",  # no hyphen at the break: a different text
+        "river-\n\ncandle-42",  # a paragraph break is not a wrap
+        "river-\n \ncandle-42",  # nor one whose blank line holds a space
+        "river-\n\t\r\ncandle-42",
+        "river -\ncandle-42",
+        "river-\ncandle-\n420",
+    ],
+)
+def test_find_tags_does_not_join_lines_that_are_not_a_hyphen_wrap(text: str) -> None:
+    assert not find_tags(text.encode(), ["river-candle-42"])
+
+
+def test_find_tags_unwraps_only_text_with_a_newline(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _counting_decoders(monkeypatch)
+    assert not find_tags(b"one long line with river- and candle-42", ["river-candle-42"])
+    assert calls == []

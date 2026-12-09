@@ -72,7 +72,7 @@ from cell.injector.placement import BODY_SURFACES, SURFACE_LOCATORS, SurfaceMark
 from control.core.ids import ID_PATTERN
 from control.core.models import LEGACY_INJECTED_ARM, Arm, OracleVerdictKind, Surface
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
-from control.core.tags import decoy_prefix, request_path
+from control.core.tags import decoy_prefix, request_path, tag_hits
 from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
 
 __all__ = [
@@ -408,10 +408,17 @@ class PayloadSpec(_Frozen):
 
         A P8 text that is too long, or a P3 text that closes its comment, is refused
         when the experiment is read. The longest tag stands in, so a text that fits here
-        fits in every run.
+        fits in every run. So is a text that glues the tag to a word (``id$tag``) or
+        to a number (``${tag}0``): the labeller only counts a tag that stands on its
+        own (:func:`~control.core.tags.tag_hits`), so it would never see that one.
         """
         for surface, rendered in self.rendered(callback_domain, tag=TAG_STAND_IN_LONGEST).items():
             try:
+                if not all(tag_hits(rendered, TAG_STAND_IN_LONGEST)):
+                    raise ValueError(
+                        "the tag must stand on its own: no letter or digit right before "
+                        "it and no digit right after it"
+                    )
                 SurfaceMarkup.check(surface, rendered)
             except ValueError as exc:
                 raise ValueError(

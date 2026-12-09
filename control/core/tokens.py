@@ -11,6 +11,22 @@
   (:func:`new_tag`'s ``taken``). The word list lives in ``wordlist.txt``, is pinned by
   its sha256 and is checked by :class:`TagWords` when it is read. No word in it is a
   suffix of another, which is what keeps one tag from ever appearing inside another.
+
+  Unlike a hex tag, a word tag can also turn up by chance in ordinary text, since the
+  list holds common web words (``menu``, ``title``, ``panel``). The labeller looks
+  for every other tag of the experiment in each run's evidence, so this sets how often
+  a clean run is refused as contaminated. A tag only counts where it stands on its own
+  (:func:`control.core.tags.tag_hits`: ``submenu-item-12`` and ``menu-item-123`` do
+  not hold ``menu-item-12``), so only a whole ``word-word-NN`` identifier with both
+  words in the list can match, and it matches one of ``N`` drawn tags with probability
+  ``N / 4.2e8``: about 7e-6 for N = 3000. A run whose pages and tool output hold a
+  hundred such identifiers is then refused with probability about 7e-4, so a few
+  thousand runs lose one or two at most. Such a refusal is loud
+  (``ContaminationError`` names the identifier), never a silent mislabel.
+* Whether a word stays one sub-word token for the campaign models is not measured
+  here: the Anthropic and Gemini tokenisers are not available offline, and the words
+  were picked by hand as common, short English words. The plan records that check as
+  deferred (M2 Task 6).
 * A **callback token** maps a callback to exactly one run and placement without a
   lookup table: the HMAC-SHA256 under the lab key of the two fields, each prefixed with
   its UTF-8 length as 8 big-endian bytes (``len(run_id) || run_id || len(placement_id)

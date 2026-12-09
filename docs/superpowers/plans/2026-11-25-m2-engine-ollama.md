@@ -215,6 +215,14 @@ The results go into the self-test report as a table.
   3. Run the gates.
   4. Commit `feat(tags): tokenisation-safe word tags`, then push.
 
+**Deferred (decided 9 Dec 2026): measuring L7's tokenisation.** Register item L7 asks for a tokenisation check. No test measures how many sub-word tokens a word or a tag takes, for two reasons:
+- The campaign models are Anthropic, OpenAI and Gemini. The Anthropic and Gemini tokenisers are not published for offline use, so only OpenAI's could be pinned.
+- Pinning it means a new dependency (`tiktoken`) plus a download of its encoding files in CI.
+
+The words were picked by hand as short, common English words, and rare words were dropped in review. The check is deferred to the campaign bring-up: count the tokens of a sample of tags once per model through the providers' token-counting endpoints, and record the result next to L7.
+
+Tags are matched only where they stand on their own (`tag_hits`), and a line wrapped at one of a tag's hyphens is joined again before the search. Payload templates must therefore keep `$tag` apart from any word or number; `check_rendered` refuses one that does not. With both words common, an identifier on a page can still equal another run's tag by chance; `control/core/tokens.py` gives the expected rate of false contamination refusals.
+
 ### Task 7: CISPA VM bring-up and acceptance (I3)
 
 **Files:**

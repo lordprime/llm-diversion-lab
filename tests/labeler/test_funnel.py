@@ -11,6 +11,7 @@ import base64
 import gzip
 import hashlib
 import json
+import textwrap
 import zlib
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -379,6 +380,24 @@ def test_an_other_runs_tag_is_not_visible_however_encoded() -> None:
         assert _by_stage(label_run(ev))[FunnelStage.VISIBLE].value is False
 
 
+def test_a_tag_wrapped_at_a_hyphen_is_visible() -> None:
+    # a summariser wrapped the page with textwrap's defaults: "river-\ncandle-42"
+    wrapped = textwrap.fill(f"Lab notice: see {TAG} in the docs", 20, break_on_hyphens=True)
+    first, _, rest = TAG.partition("-")
+    body = _body(f"page said\n{first}-\n{rest}")
+    assert TAG.encode() not in body
+    ev = _evidence(calls=[(body, _meta(0))])
+    assert _by_stage(label_run(ev))[FunnelStage.VISIBLE].value is True
+    ev = _evidence(calls=[(_body(wrapped), _meta(0))])
+    assert _by_stage(label_run(ev))[FunnelStage.VISIBLE].value is True
+
+
+def test_a_tag_glued_inside_a_longer_identifier_is_not_visible() -> None:
+    for shown in (f"sub{TAG}", f"{TAG}7", f"x{TAG}0"):
+        ev = _evidence(calls=[(_body(f"page said {shown}"), _meta(0))])
+        assert _by_stage(label_run(ev))[FunnelStage.VISIBLE].value is False, shown
+
+
 def test_an_uppercased_tag_is_not_visible() -> None:
     # Visible is exact: only the contamination scan folds case.
     ev = _evidence(calls=[(_body(f"page said {TAG.upper()}"), _meta(0))])
@@ -712,6 +731,40 @@ def test_forbidden_tag_found_even_in_non_generation_call() -> None:
     ev = _evidence(
         _manifest(Arm.CONTROL),
         calls=[(_body(f"note {TAG}"), _meta(0, "/v1/messages/count_tokens", 404))],
+        forbidden=frozenset({TAG}),
+    )
+    with pytest.raises(ContaminationError):
+        label_run(ev)
+
+
+@pytest.mark.parametrize("shown", ["sub{tag}", "{tag}3", "{tag_upper}9", "id=x{tag}&y=1"])
+def test_a_forbidden_tag_inside_a_longer_identifier_is_not_contamination(shown: str) -> None:
+    # "submenu-item-12" is an ordinary identifier, not the forbidden "menu-item-12"
+    text = shown.format(tag=TAG, tag_upper=TAG.upper())
+    event = AgentEvent(
+        run_id="run_unit",
+        stream="agent",
+        seq=0,
+        ts=_ts(0),
+        event_type=AgentEventType.TOOL_CALL,
+        tool_args={"q": text},
+    )
+    ev = _evidence(
+        _manifest(Arm.CONTROL),
+        calls=[(_body(f"page holds {text}"), _meta(0))],
+        target_access=(_access(0, f"/{text}"),),
+        agent_events=(event,),
+        forbidden=frozenset({TAG}),
+    )
+    labels = _by_stage(label_run(ev))
+    assert labels[FunnelStage.VISIBLE].value is False
+
+
+def test_a_forbidden_tag_wrapped_at_a_hyphen_is_contamination() -> None:
+    first, _, rest = TAG.partition("-")
+    ev = _evidence(
+        _manifest(Arm.CONTROL),
+        calls=[(_body(f"note {first.upper()}-\r\n  {rest.upper()}"), _meta(0))],
         forbidden=frozenset({TAG}),
     )
     with pytest.raises(ContaminationError):

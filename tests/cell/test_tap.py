@@ -93,7 +93,7 @@ def test_find_tags_unicode_escaped_json() -> None:
 
 def test_find_tags_partially_escaped_json() -> None:
     half = TAG[:8] + _escape_all(TAG[8:])
-    body = ('{"messages": [{"content": "x' + half + 'y"}]}').encode()
+    body = ('{"messages": [{"content": "x ' + half + ' y"}]}').encode()
     assert TAG.encode() not in body
     assert find_tags(body, [TAG]) is True
 

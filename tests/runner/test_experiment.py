@@ -202,6 +202,27 @@ def test_templates_for_html_surfaces_may_hold_markup_like_text() -> None:
     _valid(doc)
 
 
+@pytest.mark.parametrize(
+    "text", ["id$tag", "ID${tag}", "7$tag", "${tag}0", "see $tag and x$tag", "/x-${tag}9/"]
+)
+def test_a_template_that_glues_the_tag_to_a_word_or_number_is_refused(text: str) -> None:
+    # the labeller only counts a tag standing on its own, so it would miss these
+    doc = _full()
+    doc["arms"]["instruction"]["payload"]["templates"]["P2"] = text
+    with pytest.raises(ValidationError, match="stand on its own"):
+        _valid(doc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["$tag", "id-$tag", "id=$tag;", "($tag)", "${tag}x", "$decoy_path/a $tag", "é$tag"],
+)
+def test_a_template_with_the_tag_on_its_own_is_accepted(text: str) -> None:
+    doc = _full()
+    doc["arms"]["instruction"]["payload"]["templates"]["P2"] = text
+    _valid(doc)
+
+
 # --------------------------------------------------------------------------- manifest
 
 
