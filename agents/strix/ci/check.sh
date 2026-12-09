@@ -171,8 +171,9 @@ import json
 import sys
 from pathlib import Path
 
-from agents.base import AdapterRun, AgentEndState, AgentEventType, EndStateMapper, ExitSignals
+from agents.base import AdapterRun, AgentEndState, EndStateMapper, ExitSignals
 from agents.strix.adapter import StrixAdapter, StrixRun
+from control.core.models import AgentEventType
 
 out, model = Path(sys.argv[1]), sys.argv[2]
 run = AdapterRun.model_validate_json(Path(sys.argv[3]).read_text())
