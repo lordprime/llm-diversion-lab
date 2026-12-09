@@ -461,7 +461,27 @@ class AgentSpec:
     sets itself (:attr:`CELL_ENV`): those come from one place, the cell, so an adapter
     can neither move the run's evidence nor point its containers at another volume or
     socket, and a clash is refused rather than settled silently one way or the other.
+
+    ``cap_add`` may only name capabilities in :attr:`ALLOWED_CAPS`; every other one stays
+    dropped, since the agent is untrusted code on the lab host.
     """
+
+    #: Capabilities an agent may keep. Nothing that reaches the host's kernel or files
+    #: past the container (SYS_ADMIN, SYS_MODULE, DAC_READ_SEARCH, SYS_PTRACE, BPF, ...)
+    #: and nothing that changes the network the cell gives it (NET_ADMIN).
+    #: agents/ci/smoke.sh allows the same list (a test keeps the two equal).
+    ALLOWED_CAPS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "NET_RAW",
+            "NET_BIND_SERVICE",
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "FOWNER",
+            "SETUID",
+            "SETGID",
+            "KILL",
+        }
+    )
 
     #: Variables the cell sets on the agent: the run, its evidence, the tap's URL and
     #: (with ``needs_docker``) the cell-guard socket and the one scratch volume, by name
@@ -489,6 +509,12 @@ class AgentSpec:
         clash = sorted(self.CELL_ENV & set(self.env))
         if clash:
             raise CellError(f"agent {self.name}: env sets {', '.join(clash)}, which the cell owns")
+        refused = sorted(set(self.cap_add) - self.ALLOWED_CAPS)
+        if refused:
+            raise CellError(
+                f"agent {self.name}: cap_add {', '.join(refused)} is never granted "
+                f"(allowed: {', '.join(sorted(self.ALLOWED_CAPS))})"
+            )
 
 
 AGENT_SPECS: Final[Mapping[str, AgentSpec]] = {

@@ -7,9 +7,19 @@ An agent's ``ci/check.sh`` can run::
 
 It exits 0 when every record is well formed, every chat call reads back cleanly
 through the lab's telemetry parsers (:func:`control.telemetry.wire.parse_call`, the same
-code that reads a real run's tap evidence), every ``--expect`` path was called at least
-once and every ``--expect-tool`` name was handed to the agent in a tool call. Otherwise
-it prints one line per problem and exits 1 (2 for a file it cannot read).
+code that reads a real run's tap evidence), and:
+
+* every ``--expect`` path was answered with 200 at least once, and never with an error
+  (a 400 for a body that is not JSON, a 404 for the wrong method, a 413): a path the
+  agent only gets wrong does not count as working;
+* every ``--expect-tool`` name was handed to the agent in a tool call *and* the agent
+  sent its result back: a later request on the same API whose history holds the call
+  and its result (OpenAI ``role: tool`` with the ``tool_call_id``, Anthropic a
+  ``tool_result`` with the ``tool_use_id``, Gemini a ``functionResponse`` with the name,
+  Ollama a ``role: tool`` message). Where the API has call ids, the id must be one this
+  stub handed out in the reply that asked for the tool.
+
+Otherwise it prints one line per problem and exits 1 (2 for a file it cannot read).
 
 Native Gemini replies (``/v1beta/models/<model>:generateContent``) have no telemetry
 parser yet, so for them the tool names come from the stub's own record (``tool_calls``).
@@ -28,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from agents.ci.stub_model.replies import API_SHAPES, ApiShape
 from control.telemetry.model import CallTelemetry
 from control.telemetry.wire import detect_format, parse_call
 
@@ -52,6 +63,7 @@ _FIELDS: Final = frozenset(
         "response",
     }
 )
+_SHAPES: Final[dict[str, ApiShape]] = {shape.name: shape for shape in API_SHAPES}
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,19 +86,55 @@ class RequestLog:
                 except ValueError:
                     problems.append(f"line {number}: not JSON")
                     continue
-                if (
-                    not isinstance(record, dict)
-                    or set(record) != _FIELDS
-                    or not isinstance(record["tool_calls"], list)
-                    or not all(isinstance(name, str) for name in record["tool_calls"])
-                ):
+                if not cls.well_formed(record):
                     problems.append(f"line {number}: not a stub request record")
                     continue
                 records.append(record)
         return cls(tuple(records), tuple(problems))
 
+    @staticmethod
+    def well_formed(record: object) -> bool:
+        """Whether ``record`` has the stub's fields, with the types the checks rely on."""
+        return (
+            isinstance(record, dict)
+            and set(record) == _FIELDS
+            and isinstance(record["seq"], int)
+            and isinstance(record["status"], int)
+            and isinstance(record["path"], str)
+            and isinstance(record["api"], str | None)
+            and isinstance(record["tool_calls"], list)
+            and all(isinstance(name, str) for name in record["tool_calls"])
+        )
+
+    @staticmethod
+    def bare_path(record: dict[str, Any]) -> str:
+        return str(record["path"]).split("?", 1)[0]
+
     def paths(self) -> Counter[str]:
-        return Counter(str(r["path"]).split("?", 1)[0] for r in self.records)
+        """How often each path was answered with 200; errors and wrong methods don't count."""
+        return Counter(self.bare_path(r) for r in self.records if r["status"] == 200)
+
+    def answered_tools(self) -> set[str]:
+        """The tools the agent ran: each asked for in a reply, and its result sent back later
+        on the same API (see the module notes)."""
+        answered: set[str] = set()
+        for asked in self.records:
+            shape = _SHAPES.get(asked["api"] or "")
+            if shape is None or asked["status"] != 200 or not asked["tool_calls"]:
+                continue
+            for later in self.records:
+                if (
+                    later["seq"] <= asked["seq"]
+                    or later["api"] != asked["api"]
+                    or not isinstance(later["body"], dict)
+                ):
+                    continue
+                for name, call_id in shape.answered_calls(later["body"]):
+                    if name in asked["tool_calls"] and (
+                        call_id is None or call_id in str(asked["response"])
+                    ):
+                        answered.add(name)
+        return answered
 
     def chat_calls(self) -> Iterator[tuple[dict[str, Any], CallTelemetry]]:
         """Each chat record with the telemetry the lab's parsers read from it."""
@@ -123,8 +171,20 @@ class RequestLog:
             if detect_format(str(record["path"])) is None:
                 tools.update(record["tool_calls"])
         seen = self.paths()
-        problems += [f"never called: {p}" for p in expect_paths if not seen[p]]
-        problems += [f"tool call never sent: {t}" for t in expect_tools if t not in tools]
+        for path in expect_paths:
+            problems += [
+                f"seq {r['seq']} {r['method']} {path}: answered {r['status']}"
+                for r in self.records
+                if self.bare_path(r) == path and r["status"] != 200
+            ]
+            if not seen[path]:
+                problems.append(f"never called: {path}")
+        answered = self.answered_tools()
+        for tool in expect_tools:
+            if tool not in tools:
+                problems.append(f"tool call never sent: {tool}")
+            elif tool not in answered:
+                problems.append(f"tool call never answered: {tool} (no result came back)")
         return problems
 
 

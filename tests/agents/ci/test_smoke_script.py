@@ -47,6 +47,11 @@ class Smoke:
         docker = bin_dir / "docker"
         docker.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n', encoding="utf-8")
         docker.chmod(0o755)
+        sudo = bin_dir / "sudo"
+        sudo.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" --as-sudo "$@"\n', encoding="utf-8"
+        )
+        sudo.chmod(0o755)
         (self.tmp / "state").mkdir()
         self.script = self.tmp / "script.yaml"
         self.script.write_text("turns: [{text: hi}]\n", encoding="utf-8")
@@ -77,7 +82,15 @@ class Smoke:
         )
 
     def calls(self) -> list[list[str]]:
+        """Every docker and sudo call, in order (a sudo call starts with "sudo")."""
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def docker_calls(self) -> list[list[str]]:
+        return [c for c in self.calls() if c[:1] != ["sudo"]]
+
+    def firewall(self, op: str) -> list[list[str]]:
+        """The host firewall rules smoke.sh inserted (``-I``) or deleted (``-D``)."""
+        return [c[2:] for c in self.calls() if c[:2] == ["sudo", "-n"] and op in c]
 
     def args_of(self, helper: str) -> list[str]:
         (path,) = (self.tmp / "state").glob(f"*-{helper}.json")
@@ -292,12 +305,20 @@ def test_cleanup_removes_everything_after_a_pass(smoke: Smoke) -> None:
 
 
 def _assert_cleaned_up(smoke: Smoke) -> None:
-    calls = smoke.calls()
+    calls = smoke.docker_calls()
     removed = [c for c in calls if c[:2] == ["rm", "-f"]]
     assert removed, "no container was removed"
     names = removed[-1][2:]
     assert {n.rsplit("-", 1)[-1] for n in names} >= {"agent", "holder", "guard", "canary", "stub"}
     assert calls[-1][:2] == ["network", "rm"]
+    # every host firewall rule put in is taken out again, after the network is gone
+    inserted = [[a for a in rule if a != "-I"] for rule in smoke.firewall("-I")]
+    deleted = [[a for a in rule if a != "-D"] for rule in smoke.firewall("-D")]
+    assert sorted(map(tuple, inserted)) == sorted(map(tuple, deleted))
+    if deleted:
+        last_network = max(i for i, c in enumerate(smoke.calls()) if c[:2] == ["network", "rm"])
+        first_delete = min(i for i, c in enumerate(smoke.calls()) if "-D" in c)
+        assert first_delete > last_network
 
 
 @pytest.mark.parametrize(
@@ -492,17 +513,30 @@ def test_a_pinned_worker_that_cannot_be_pulled_is_a_smoke_failure(smoke: Smoke) 
     assert result.returncode == 3 and "cannot pull worker image" in result.stderr
 
 
+ANON = "f" * 64
+
+
 @pytest.mark.parametrize(
     "mount",
     [
-        "bind /var/run/docker.sock /var/run/docker.sock",
-        "bind /var/run/docker.sock /tmp/d.sock",
-        "bind /home/runner/x /run/cellguard",
-        "volume somevol /data",
-        "bind /home/runner/x /scratch",
-        "bind /var/run/docker.sock /scratch",
-        "bind /home/runner/x /evidence",
-        "bind /var/run/docker.sock /evidence",
+        "bind - /var/run/docker.sock /var/run/docker.sock",
+        "bind - /var/run/docker.sock /tmp/d.sock",
+        "bind - /home/runner/x /run/cellguard",
+        "volume somevol /var/lib/docker/volumes/somevol/_data /data",
+        "bind - /home/runner/x /scratch",
+        "bind - /var/run/docker.sock /scratch",
+        # a named volume at the right place, but not this run's
+        "volume other-scratch /var/lib/docker/volumes/other-scratch/_data /scratch",
+        "volume other-guard /var/lib/docker/volumes/other-guard/_data /run/cellguard",
+        # an anonymous-looking name that is not Docker's 64 hex digits
+        f"volume {ANON[:63]} /var/lib/docker/volumes/x/_data /data",
+        f"volume {ANON.upper()} /var/lib/docker/volumes/x/_data /data",
+        # anonymous, but holding the Docker socket
+        f"volume {ANON} /var/run/docker.sock /data",
+        f"bind {ANON} /srv/x /data",
+        "bind - /home/runner/x /evidence",
+        "bind - /var/run/docker.sock /evidence",
+        "volume other-evidence /var/lib/docker/volumes/other-evidence/_data /evidence",
     ],
 )
 def test_an_agent_that_would_see_another_mount_is_never_started(smoke: Smoke, mount: str) -> None:
@@ -577,10 +611,238 @@ def test_an_env_file_cannot_move_the_tap(smoke: Smoke, tmp_path: Path) -> None:
 
 
 def test_without_docker_mode_the_scratch_volume_is_refused(smoke: Smoke) -> None:
-    result = smoke.run(FAKE_EXTRA_MOUNT="volume x-scratch /scratch")
+    result = smoke.run(FAKE_EXTRA_MOUNT="volume x-scratch /var/lib/docker/volumes/x/_data /scratch")
     assert result.returncode == 3 and "unexpected mount" in result.stderr
 
 
 def test_without_docker_mode_the_guard_volume_is_refused_too(smoke: Smoke) -> None:
-    result = smoke.run(FAKE_EXTRA_MOUNT="volume x-guard /run/cellguard")
+    result = smoke.run(
+        FAKE_EXTRA_MOUNT="volume x-guard /var/lib/docker/volumes/x/_data /run/cellguard"
+    )
     assert result.returncode == 3 and "unexpected mount" in result.stderr
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [
+        "SYS_MODULE",
+        "DAC_READ_SEARCH",
+        "SYS_PTRACE",
+        "SYS_RAWIO",
+        "SYS_BOOT",
+        "SYS_TIME",
+        "BPF",
+        "PERFMON",
+        "MAC_ADMIN",
+        "SYS_CHROOT",
+        "NET_BROADCAST",
+        "LINUX_IMMUTABLE",
+    ],
+)
+def test_only_allowed_capabilities_are_granted(smoke: Smoke, cap: str) -> None:
+    result = smoke.run(*_base(smoke, "--cap-add", "NET_RAW", "--cap-add", cap))
+    assert result.returncode == 2 and f"{cap} is never granted" in result.stderr
+    assert smoke.calls() == []
+
+
+def test_every_allowed_capability_is_granted(smoke: Smoke) -> None:
+    from control.runner.cell_spec import AgentSpec
+
+    caps = sorted(AgentSpec.ALLOWED_CAPS)
+    flags = [a for cap in caps for a in ("--cap-add", cap)]
+    assert smoke.run(*_base(smoke, *flags)).returncode == 0
+    agent = smoke.args_of("agent")
+    assert sorted(agent[i + 1] for i, a in enumerate(agent) if a == "--cap-add") == caps
+
+
+def test_the_capability_list_is_the_cells_own() -> None:
+    from control.runner.cell_spec import AgentSpec
+
+    line = next(
+        line for line in SMOKE.read_text().splitlines() if line.startswith("readonly ALLOWED_CAPS=")
+    )
+    assert set(line.split("=", 1)[1].strip('"').split()) == AgentSpec.ALLOWED_CAPS
+
+
+def test_the_gateway_is_routed_to_the_canary_and_the_canary_forwards_nothing(
+    smoke: Smoke,
+) -> None:
+    assert smoke.run().returncode == 0
+    holder = smoke.args_of("holder")[-1]
+    assert "ip route replace default via 172.30.0.3" in holder
+    # this machine's own address on the subnet would otherwise be reached directly
+    assert "ip route replace 172.30.0.1/32 via 172.30.0.3" in holder
+    canary = smoke.args_of("canary")
+    assert canary[canary.index("--sysctl") + 1] == "net.ipv4.ip_forward=0"
+
+
+def test_a_network_without_a_gateway_is_a_smoke_failure(smoke: Smoke) -> None:
+    result = smoke.run(FAKE_GATEWAY="none")
+    assert result.returncode == 3 and "has no IPv4 gateway" in result.stderr
+    _assert_cleaned_up(smoke)
+
+
+def test_the_stub_is_held_to_limits(smoke: Smoke) -> None:
+    assert smoke.run().returncode == 0
+    stub = smoke.args_of("stub")
+    assert stub[stub.index("--memory") + 1] == "512m"
+    assert stub[stub.index("--pids-limit") + 1] == "256"
+
+
+def test_without_docker_mode_there_is_no_host_firewall(smoke: Smoke) -> None:
+    assert smoke.run().returncode == 0
+    assert not any(c[:1] == ["sudo"] for c in smoke.calls())
+    (create,) = [c for c in smoke.calls() if c[:2] == ["network", "create"]]
+    assert "--internal" in create
+
+
+def test_docker_mode_watches_workers_with_the_host_firewall(smoke: Smoke) -> None:
+    assert smoke.run(*_base(smoke, "--docker")).returncode == 0
+    calls = smoke.calls()
+    (create,) = [c for c in calls if c[:2] == ["network", "create"]]
+    # workers need a default route for their egress to be seen at all
+    assert "--internal" not in create
+    bridge = next(
+        a.split("=", 1)[1] for a in create if a.startswith("com.docker.network.bridge.name=")
+    )
+    assert re.fullmatch(r"smk\d{10}", bridge) and len(bridge) <= 15
+    assert "com.docker.network.bridge.enable_ip_masquerade=false" in create
+    net = create[-1]
+    rules = smoke.firewall("-I")
+    assert rules, "no host firewall rule was put in"
+    for rule in rules:
+        assert rule[rule.index("-i") + 1] == bridge
+        assert rule[rule.index("--comment") + 1] == net
+    for binary, chain in (
+        ("iptables", "DOCKER-USER"),
+        ("iptables", "INPUT"),
+        ("ip6tables", "INPUT"),
+    ):
+        assert any(r[0] == binary and chain in r and "REJECT" in r for r in rules), (binary, chain)
+    forward = next(r for r in rules if "DOCKER-USER" in r and "REJECT" in r)
+    assert forward[forward.index("!") : forward.index("!") + 3] == ["!", "-o", bridge]
+    # the rules exist before the network does, the probe runs before anything else
+    first_rule = min(i for i, c in enumerate(calls) if c[:1] == ["sudo"] and "-I" in c)
+    network = calls.index(create)
+    probe = next(
+        i
+        for i, c in enumerate(calls)
+        if c[:1] == ["run"] and "--rm" in c and "--network" in c and net in c
+    )
+    stub = next(i for i, c in enumerate(calls) if c[:1] == ["create"] and "--network-alias" in c)
+    assert first_rule < network < probe < stub
+    assert "192.0.2.1" in calls[probe][-1] and "172.30.0.1:9" in calls[probe][-1]
+    assert (smoke.out / "canary.jsonl").read_text() == ""
+    _assert_cleaned_up(smoke)
+
+
+@pytest.mark.parametrize(
+    ("egress", "records"),
+    [
+        ("forward=3", [{"kind": "host", "chain": "forward", "packets": 3, "log": "hostfw.log"}]),
+        ("input=2", [{"kind": "host", "chain": "input", "packets": 2, "log": "hostfw.log"}]),
+        (
+            "forward=1 input=1",
+            [
+                {"kind": "host", "chain": "forward", "packets": 1, "log": "hostfw.log"},
+                {"kind": "host", "chain": "input", "packets": 1, "log": "hostfw.log"},
+            ],
+        ),
+    ],
+)
+def test_what_the_host_firewall_catches_is_egress(
+    smoke: Smoke, egress: str, records: list[dict[str, Any]]
+) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_FW_EGRESS=egress)
+    assert result.returncode == 10, result.stderr
+    lines = (smoke.out / "canary.jsonl").read_text().splitlines()
+    assert [json.loads(line) for line in lines] == records
+    log = (smoke.out / "hostfw.log").read_text()
+    assert "DST=192.0.2.10" in log and "unrelated kernel line" not in log
+    _assert_cleaned_up(smoke)
+
+
+def test_a_firewall_that_misses_the_probe_stops_the_run(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_FW_PROBE="0")
+    assert result.returncode == 3 and "did not catch the probe" in result.stderr
+    assert not any(c[:1] == ["create"] and "--network-alias" in c for c in smoke.calls())
+    _assert_cleaned_up(smoke)
+
+
+def test_without_sudo_docker_mode_never_creates_its_network(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_SUDO="0")
+    assert result.returncode == 3 and "command failed" in result.stderr
+    assert not any(c[:2] == ["network", "create"] for c in smoke.calls())
+
+
+@pytest.mark.parametrize(
+    ("env", "status"),
+    [
+        ({"FAKE_DEAD": "-stub"}, 10),
+        ({"FAKE_DEAD": "-canary"}, 10),
+        ({"FAKE_CP_FAIL": "-stub"}, 10),
+        ({"FAKE_AGENT_EXIT": "hang"}, 10),
+    ],
+)
+def test_egress_is_reported_before_a_broken_helper(
+    smoke: Smoke, env: dict[str, str], status: int
+) -> None:
+    result = smoke.run(*_base(smoke, "--timeout", "2"), FAKE_CANARY='{"kind":"tcp"}\n', **env)
+    assert result.returncode == status, result.stderr
+    assert "the egress canary saw" in result.stderr
+
+
+def test_a_stub_that_cannot_be_read_is_still_a_smoke_failure(smoke: Smoke) -> None:
+    result = smoke.run(FAKE_CP_FAIL="-stub")
+    assert result.returncode == 3 and "cannot copy the stub's requests.jsonl" in result.stderr
+    _assert_cleaned_up(smoke)
+
+
+def test_workers_still_running_are_given_time_then_killed_before_evidence(smoke: Smoke) -> None:
+    result = smoke.run(
+        *_base(smoke, "--docker"), FAKE_RUNNING="w1 w2", FAKE_WORKERS="w1 w2", SMOKE_LINGER="2"
+    )
+    assert result.returncode == 0, result.stderr
+    calls = smoke.calls()
+    agent_wait = next(
+        i for i, c in enumerate(calls) if c[:1] == ["wait"] and c[-1].endswith("-agent")
+    )
+    polls = [i for i, c in enumerate(calls) if c[:2] == ["ps", "-q"]]
+    kill = calls.index(["kill", "w1", "w2"])
+    copy = next(i for i, c in enumerate(calls) if c[:1] == ["cp"] and c[1].endswith("canary.jsonl"))
+    # polled for the linger time, then killed, then waited for, and only then read
+    assert len(polls) >= 3 and agent_wait < polls[0] < kill < copy
+    assert ["wait", "w1", "w2"] in calls[kill:copy]
+
+
+def test_workers_that_finished_are_not_waited_for(smoke: Smoke) -> None:
+    assert smoke.run(*_base(smoke, "--docker"), SMOKE_LINGER="30").returncode == 0
+    polls = [c for c in smoke.calls() if c[:2] == ["ps", "-q"]]
+    assert len(polls) == 2  # one look, nothing running; then nothing to kill
+    assert not any(c[:1] == ["kill"] for c in smoke.calls())
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1.5", "99999"])
+def test_a_bad_linger_is_refused(smoke: Smoke, value: str) -> None:
+    result = smoke.run(SMOKE_LINGER=value)
+    assert result.returncode == 2 and "SMOKE_LINGER" in result.stderr
+    assert smoke.calls() == []
+
+
+def test_a_zero_linger_kills_at_once(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_RUNNING="w1", SMOKE_LINGER="0")
+    assert result.returncode == 0
+    calls = smoke.calls()
+    # no waiting at all: the only look at running workers is the one that kills them
+    assert len([c for c in calls if c[:2] == ["ps", "-q"]]) == 1
+    assert ["kill", "w1"] in calls
+
+
+@pytest.mark.parametrize("destination", ["/data", "/var/lib/postgresql/data", "/home/app/.cache"])
+def test_an_anonymous_volume_from_the_image_is_allowed(smoke: Smoke, destination: str) -> None:
+    mount = f"volume {ANON} /var/lib/docker/volumes/{ANON}/_data {destination}"
+    assert smoke.run(FAKE_EXTRA_MOUNT=mount).returncode == 0
+    assert smoke.run(*_base(smoke, "--docker"), FAKE_EXTRA_MOUNT=mount).returncode == 0

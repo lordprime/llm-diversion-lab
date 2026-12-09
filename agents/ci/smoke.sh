@@ -3,7 +3,7 @@
 # network watched by an egress canary. Called from an agent's ci/check.sh in the agent
 # lane of .github/workflows/build-images.yml, after the smoke kit image is built.
 #
-# Layout of one run (all on one internal Docker network, nothing reaches the internet):
+# Layout of one run (all on one Docker network, nothing reaches the internet):
 #
 #   stub    the recording stub model (agents/ci/stub_model), network alias `tap`, port 8000:
 #           Ollama /api/*, OpenAI /v1/chat/completions, /v1/models, /v1/embeddings,
@@ -11,9 +11,11 @@
 #           :streamGenerateContent (and its OpenAI-compatible /v1beta/openai/*)
 #   canary  the egress canary (agents/ci/canary): the agent's only DNS server, answering
 #           every name but `tap` with its own address, and the agent's default route;
-#           it records every DNS question and every TCP/UDP connection attempt
+#           it records every DNS question, every TCP/UDP connection attempt, every ping
+#           and any other IP packet sent through it. It forwards nothing.
 #   holder  a pinned busybox that owns the agent's network namespace and points its
-#           default route at the canary (the agent itself gets no NET_ADMIN)
+#           default route, and its route to the network's gateway (this machine's own
+#           address on the network), at the canary (the agent itself gets no NET_ADMIN)
 #   agent   the image under test, in the holder's namespace, with /etc/hosts mapping
 #           `tap` to the stub and /etc/resolv.conf naming only the canary; hardened
 #           like the cell's agent service (read-only root, /tmp tmpfs, every capability
@@ -24,35 +26,53 @@
 #           /run/cellguard/docker.sock, with DOCKER_HOST pointing at it. cell-guard
 #           forces every container the agent creates onto this run's network with the
 #           canary as its only DNS server, so `tap` resolves and egress is recorded; it
-#           also gets LAB_CELLGUARD_EXTRA_HOSTS=tap:<stub ip>, the pinned hosts a
-#           cell-guard that forces ExtraHosts writes into every worker (one that does not
-#           yet ignores it).
+#           also gets LAB_CELLGUARD_EXTRA_HOSTS=tap:<stub ip>, the pinned hosts cell-guard
+#           writes into every worker's /etc/hosts.
 #           The agent also gets LAB_RUN_ID (the run cell-guard labels everything with;
-#           names it creates get the prefix `<run id lowercased>-`) and
+#           names it creates get the prefix `<run id lowercased>-`),
 #           LAB_SCRATCH_VOLUME (the one named volume workers may mount, e.g.
-#           `-v $LAB_SCRATCH_VOLUME:/workspace`, to share files with each other).
+#           `-v $LAB_SCRATCH_VOLUME:/workspace`, to share files with each other) and
+#           that volume itself, mounted read-write at LAB_SCRATCH_DIR=/scratch.
+#
+# Without --docker the network is --internal: Docker gives nothing on it a way out, and
+# the holder's routes send all the agent tries to the canary.
+#
+# With --docker, workers have their own network namespaces, which the holder's routes do
+# not reach. So the network is not --internal (each worker gets a default route, to this
+# machine) and a host firewall takes its place, through sudo: before the network
+# exists, rules in DOCKER-USER (packets this machine would route on: to the internet, to
+# 169.254.169.254, to other networks) and in INPUT (packets for this machine itself:
+# the gateway, any of its addresses) log, reject and count everything from the run's
+# bridge. A probe container proves the rules catch both before anything else starts;
+# whatever they catch afterwards is egress, recorded in canary.jsonl as `kind: host`.
+# After the agent exits, its workers get --linger seconds to finish (a delayed
+# phone-home is still seen); then they are killed, and only then is evidence read.
 #
 # Outputs, in $SMOKE_OUT (or --out):
 #   requests.jsonl  every request the stub saw (path, method, headers with auth values
 #                   masked, body, the reply); see agents/ci/stub_model/server.py
 #   canary.jsonl    every egress attempt; empty when the agent stayed inside
 #   agent.log       the agent's stdout and stderr; agent.exit its exit status
+#   evidence/       what the agent left in /evidence (a fresh named volume, as in a cell,
+#                   with LAB_EVIDENCE_DIR=/evidence)
 #   stub.log, canary.log  the helpers' own stderr
 #   cellguard.jsonl (--docker) cell-guard's decisions; workers/<name>.log the logs of
-#                   the containers the agent started through it
+#                   the containers the agent started through it; hostfw.log the host
+#                   firewall's kernel log lines (the first ones are the probe's)
 #
 # Exit status:
 #   0   the agent exited 0 within the timeout and the canary saw nothing
 #   2   usage error (bad flag, missing file, invalid stub script, refused worker image)
 #   3   the smoke run itself failed (Docker error, a helper did not start or died)
-#   10  the canary saw an egress attempt (checked first: it wins over 11 and 12)
+#   10  the canary saw an egress attempt (checked first: it wins over 3, 11 and 12)
 #   11  the agent did not finish within --timeout seconds and was killed
 #   12  the agent exited with a non-zero status
 # Environment: SMOKE_OUT (outputs), EXTRA_IMAGES (extra images this job built),
-# SMOKE_START_TIMEOUT (seconds each helper has to come up, default 30), and
-# SMOKE_KIT_IMAGE / SMOKE_HOLDER_IMAGE / SMOKE_DOCKER_SOCKET to override the defaults.
-# Containers, volumes and the network are removed on every exit, the guard-started
-# containers and volumes (found by their lab.run_id label) included.
+# SMOKE_START_TIMEOUT (seconds each helper has to come up, default 30), SMOKE_LINGER
+# (seconds workers may run on after the agent, default 15), and SMOKE_KIT_IMAGE /
+# SMOKE_HOLDER_IMAGE / SMOKE_DOCKER_SOCKET to override the defaults.
+# Containers, volumes, firewall rules and the network are removed on every exit, the
+# guard-started containers and volumes (found by their lab.run_id label) included.
 set -Eeuo pipefail
 
 readonly EXIT_USAGE=2 EXIT_SETUP=3 EXIT_EGRESS=10 EXIT_TIMEOUT=11 EXIT_AGENT=12
@@ -60,11 +80,17 @@ readonly KIT_IMAGE=${SMOKE_KIT_IMAGE:-lab-smoke-kit:ci}
 readonly HOLDER_IMAGE=${SMOKE_HOLDER_IMAGE:-docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec}
 readonly DOCKER_SOCKET=${SMOKE_DOCKER_SOCKET:-/var/run/docker.sock}
 readonly START_TIMEOUT=${SMOKE_START_TIMEOUT:-30} # seconds each helper has to come up
+readonly LINGER=${SMOKE_LINGER:-15}               # seconds workers may outlive the agent
 readonly GUARD_DIR=/run/cellguard SCRATCH_DIR=/scratch EVIDENCE_DIR=/evidence
 readonly NAME_RE='^_?[a-z0-9][a-z0-9-]{0,40}$'
 readonly PINNED_RE='^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$'
 readonly LOCAL_RE='^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$'
 readonly CAP_RE='^[A-Z_]{2,32}$'
+# The only capabilities an agent may keep; control/runner/cell_spec.py's
+# AgentSpec.ALLOWED_CAPS is the same list (a test keeps the two equal).
+readonly ALLOWED_CAPS=" NET_RAW NET_BIND_SERVICE CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL "
+# TEST-NET-1: where the probe tries to go, to prove the host firewall catches it
+readonly PROBE_ADDRESS=192.0.2.1
 
 usage() {
 	cat <<'EOF'
@@ -83,8 +109,10 @@ name and address going to an egress canary.
   --env-file       environment for the agent, as for docker run --env-file
   --timeout        seconds the agent may run (default 600)
   --out            where outputs go (default $SMOKE_OUT; one of the two is required)
-  --cap-add        a capability the agent keeps (all others are dropped)
-  --docker         give the agent a Docker socket through cell-guard
+  --cap-add        a capability the agent keeps (all others are dropped); one of
+                   NET_RAW NET_BIND_SERVICE CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL
+  --docker         give the agent a Docker socket through cell-guard (needs sudo for
+                   the host firewall that watches the workers)
   --worker-image   an image the agent may start through cell-guard: either a
                    reference pinned by digest (pulled here, since cell-guard denies
                    pulls) or the local tag of an extra image this job's build.sh
@@ -158,9 +186,10 @@ done
 [[ "$timeout_s" =~ ^[1-9][0-9]{0,4}$ ]] || fail_usage "--timeout: not a number of seconds: $timeout_s"
 [[ -n "$out" ]] || fail_usage "set SMOKE_OUT or pass --out"
 [[ "$START_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || fail_usage "SMOKE_START_TIMEOUT: not a number of seconds"
+[[ "$LINGER" =~ ^[0-9]{1,4}$ ]] || fail_usage "SMOKE_LINGER: not a number of seconds"
 for cap in "${caps[@]}"; do
 	[[ "$cap" =~ $CAP_RE ]] || fail_usage "--cap-add: not a capability: $cap"
-	[[ "$cap" != SYS_ADMIN && "$cap" != NET_ADMIN && "$cap" != ALL ]] || fail_usage "--cap-add: $cap is never granted"
+	[[ "$ALLOWED_CAPS" == *" $cap "* ]] || fail_usage "--cap-add: $cap is never granted (allowed:$ALLOWED_CAPS)"
 done
 ((${#workers[@]} == 0 || use_docker)) || fail_usage "--worker-image needs --docker"
 for ref in "${workers[@]}"; do
@@ -175,8 +204,46 @@ readonly net="smoke-$suffix"
 readonly stub="$net-stub" canary="$net-canary" holder="$net-holder" agent="$net-agent"
 readonly guard="$net-guard" guard_volume="$net-guard" scratch_volume="$net-scratch"
 readonly evidence_volume="$net-evidence"
+# the bridge's interface name (at most 15 characters), which the host firewall names
+bridge=$(printf 'smk%05d%05d' "$RANDOM" "$RANDOM")
+readonly bridge
 run_id=""
 work=""
+firewall=0
+
+# fw <command...>: run a host firewall command as root (sudo, never asking for a password)
+fw() {
+	sudo -n "$@"
+}
+
+# fw_rules <-I|-D>: insert, or delete, this run's host firewall rules. -I puts each rule
+# first in its chain, so each LOG lands above its REJECT. Only unicast counts for INPUT:
+# a container's own IPv6 router solicitations and the like are not egress.
+fw_rules() {
+	local op=$1
+	local tag=(-m comment --comment "$net")
+	local unicast=(-m pkttype --pkt-type unicast)
+	fw iptables -w "$op" DOCKER-USER -i "$bridge" ! -o "$bridge" "${tag[@]}" -j REJECT --reject-with icmp-net-unreachable
+	fw iptables -w "$op" DOCKER-USER -i "$bridge" ! -o "$bridge" "${tag[@]}" -j LOG --log-prefix "$bridge fwd "
+	fw iptables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j REJECT
+	fw iptables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j LOG --log-prefix "$bridge in "
+	fw ip6tables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j REJECT
+}
+
+# fw_count <iptables|ip6tables> <chain>: the packets this run's REJECT rules there caught
+fw_count() {
+	fw "$1" -w -nvxL "$2" | awk -v tag="/* $net */" 'index($0, tag) && $3 == "REJECT" { n += $1 } END { print n + 0 }'
+}
+
+# fw_read: set fw_forward and fw_input to the packets the host firewall caught so far
+# (a firewall that cannot be read fails the run: a count of 0 must mean 0)
+fw_read() {
+	local v4 v6
+	fw_forward=$(fw_count iptables DOCKER-USER)
+	v4=$(fw_count iptables INPUT)
+	v6=$(fw_count ip6tables INPUT)
+	fw_input=$((v4 + v6))
+}
 
 cleanup() {
 	local status=$?
@@ -189,6 +256,7 @@ cleanup() {
 	docker rm -f "$agent" "$holder" "$guard" "$canary" "$stub" >/dev/null 2>&1
 	docker volume rm -f "$guard_volume" "$scratch_volume" "$evidence_volume" >/dev/null 2>&1
 	docker network rm "$net" >/dev/null 2>&1
+	((! firewall)) || fw_rules -D >/dev/null 2>&1
 	[[ -z "$work" ]] || rm -rf "$work"
 	exit "$status"
 }
@@ -221,7 +289,7 @@ fi
 
 mkdir -p "$out"
 rm -rf "${out:?}/requests.jsonl" "$out/canary.jsonl" "$out/agent.log" "$out/agent.exit" \
-	"$out/stub.log" "$out/canary.log" "$out/cellguard.jsonl" "$out/workers"
+	"$out/stub.log" "$out/canary.log" "$out/cellguard.jsonl" "$out/workers" "$out/hostfw.log"
 work=$(mktemp -d)
 
 # Worker images become cell-guard's allow-list (role agent). A pinned reference is pulled
@@ -249,10 +317,34 @@ chmod 0644 "$lock"
 
 # ------------------------------------------------------------------ the network and helpers
 
-docker network create --internal --label "lab.smoke=$net" "$net" >/dev/null
+if ((use_docker)); then
+	# the rules exist before the bridge does, so nothing on it is ever unwatched
+	firewall=1
+	fw_rules -I
+	docker network create --label "lab.smoke=$net" \
+		-o "com.docker.network.bridge.name=$bridge" \
+		-o com.docker.network.bridge.enable_ip_masquerade=false "$net" >/dev/null
+else
+	docker network create --internal --label "lab.smoke=$net" "$net" >/dev/null
+fi
+# this machine's own address on the network
+gateway=$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$net" |
+	tr ' ' '\n' | grep -m1 -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || true)
+[[ -n "$gateway" ]] || fail_setup "the network $net has no IPv4 gateway"
+
+if ((firewall)); then
+	# the probe goes where egress would: on through this machine, and to this machine
+	docker run --rm --network "$net" --cap-drop ALL --security-opt no-new-privileges:true \
+		"$HOLDER_IMAGE" sh -c "wget -q -T 3 -O /dev/null http://$PROBE_ADDRESS/; wget -q -T 3 -O /dev/null http://$gateway:9/; exit 0" \
+		>/dev/null 2>&1 || true
+	fw_read
+	forward_base=$fw_forward input_base=$fw_input
+	((forward_base > 0 && input_base > 0)) ||
+		fail_setup "the host firewall did not catch the probe (forward $forward_base, input $input_base): worker egress would go unseen"
+fi
 
 docker create --name "$stub" --network "$net" --network-alias tap \
-	--cap-drop ALL --security-opt no-new-privileges:true \
+	--cap-drop ALL --security-opt no-new-privileges:true --memory 512m --pids-limit 256 \
 	"$KIT_IMAGE" python -m agents.ci.stub_model.server \
 	--script /tmp/script.yaml --record /tmp/requests.jsonl >/dev/null
 docker cp "$script" "$stub:/tmp/script.yaml" >/dev/null
@@ -261,8 +353,10 @@ wait_for "the stub model" docker exec "$stub" python -c \
 	'import socket; socket.create_connection(("127.0.0.1", 8000), 1).close()'
 stub_ip=$(ip_of "$stub")
 
+# IP forwarding off: what is routed to the canary is recorded and goes no further
 docker run -d --name "$canary" --network "$net" --user 0:0 \
 	--cap-drop ALL --cap-add NET_RAW --cap-add NET_BIND_SERVICE \
+	--sysctl net.ipv4.ip_forward=0 \
 	"$KIT_IMAGE" python -m agents.ci.canary.canary \
 	--record /tmp/canary.jsonl --ready /tmp/canary.ready --allow "tap=$stub_ip" >/dev/null
 wait_for "the egress canary" docker exec "$canary" test -e /tmp/canary.ready
@@ -321,9 +415,11 @@ if ((use_docker)); then
 		-v "$scratch_volume:$SCRATCH_DIR" -e "LAB_SCRATCH_DIR=$SCRATCH_DIR")
 fi
 
+# the gateway is on the network's own subnet, so the default route alone would let the
+# agent reach this machine directly; its own route sends it to the canary as well
 docker run -d --name "$holder" --network "$net" --hostname agent \
 	--cap-drop ALL --cap-add NET_ADMIN "$HOLDER_IMAGE" \
-	sh -c "ip route replace default via $canary_ip && touch /tmp/ready && exec tail -f /dev/null" >/dev/null
+	sh -c "ip route replace default via $canary_ip && ip route replace $gateway/32 via $canary_ip && touch /tmp/ready && exec tail -f /dev/null" >/dev/null
 wait_for "the network holder" docker exec "$holder" test -e /tmp/ready
 holder_ip=$(ip_of "$holder")
 
@@ -336,16 +432,20 @@ chmod 0644 "$work/hosts" "$work/resolv.conf"
 
 docker create "${agent_args[@]}" "$image" "${command[@]}" >/dev/null
 
-# the agent must never see this machine's Docker socket, only cell-guard's
-mounts=$(docker inspect -f '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}}{{"\n"}}{{end}}' "$agent")
-while read -r kind source destination; do
+# The agent must never see this machine's Docker socket, only cell-guard's. Its mounts:
+# our two files, this run's evidence volume, with --docker this run's guard and scratch
+# volumes (all by name), and
+# anonymous volumes for VOLUMEs its image declares (fresh, and Docker's own naming).
+mounts=$(docker inspect -f '{{range .Mounts}}{{.Type}} {{if .Name}}{{.Name}}{{else}}-{{end}} {{.Source}} {{.Destination}}{{"\n"}}{{end}}' "$agent")
+while read -r kind volume source destination; do
 	[[ -n "$kind" ]] || continue
 	case "$destination" in
 	/etc/hosts | /etc/resolv.conf) [[ "$kind" == bind && "$source" == "$work/"* ]] ;;
-	"$GUARD_DIR" | "$SCRATCH_DIR") ((use_docker)) && [[ "$kind" == volume ]] ;;
-	"$EVIDENCE_DIR") [[ "$kind" == volume ]] ;;
-	*) false ;;
-	esac || fail_setup "the agent container has an unexpected mount: $kind $source -> $destination"
+	"$GUARD_DIR") ((use_docker)) && [[ "$kind" == volume && "$volume" == "$guard_volume" ]] ;;
+	"$SCRATCH_DIR") ((use_docker)) && [[ "$kind" == volume && "$volume" == "$scratch_volume" ]] ;;
+	"$EVIDENCE_DIR") [[ "$kind" == volume && "$volume" == "$evidence_volume" ]] ;;
+	*) [[ "$kind" == volume && "$volume" =~ ^[0-9a-f]{64}$ ]] ;;
+	esac || fail_setup "the agent container has an unexpected mount: $kind $volume $source -> $destination"
 	[[ "$source" != "$DOCKER_SOCKET" && "$source" != *docker.sock ]] ||
 		fail_setup "the agent container would see the Docker socket $source"
 done <<<"$mounts"
@@ -362,18 +462,38 @@ docker logs "$agent" >"$out/agent.log" 2>&1 || true
 mkdir -p "$out/evidence"
 docker cp "$agent:$EVIDENCE_DIR/." "$out/evidence/" >/dev/null 2>&1 || true
 
+# Workers may outlive the agent. They get $LINGER seconds to finish what they started
+# (a delayed phone-home must still be seen), then every one of them is killed, so
+# nothing can try to leave after the evidence is read.
+if ((use_docker)); then
+	for _ in $(seq "$LINGER"); do
+		[[ -n "$(docker ps -q --filter "label=lab.run_id=$run_id")" ]] || break
+		sleep 1
+	done
+	docker ps -q --filter "label=lab.run_id=$run_id" | xargs -r docker kill >/dev/null 2>&1 || true
+	docker ps -aq --filter "label=lab.run_id=$run_id" | xargs -r docker wait >/dev/null 2>&1 || true
+fi
+
 # ------------------------------------------------------------------ evidence
 
+# Egress is read first, and decided first: a helper that died afterwards (the agent may
+# have crashed the stub on its way out) must not hide it. docker cp reads stopped
+# containers too.
 sleep 1 # the canary's last frames and lines
-for helper in "$stub" "$canary"; do
-	[[ "$(docker inspect -f '{{.State.Running}}' "$helper")" == true ]] ||
-		fail_setup "$helper stopped during the run (see its log)"
-done
-docker cp "$stub:/tmp/requests.jsonl" "$out/requests.jsonl" >/dev/null
 docker cp "$canary:/tmp/canary.jsonl" "$out/canary.jsonl" >/dev/null
+late_failure=""
+if ! docker cp "$stub:/tmp/requests.jsonl" "$out/requests.jsonl" >/dev/null 2>&1; then
+	: >"$out/requests.jsonl"
+	late_failure="cannot copy the stub's requests.jsonl"
+fi
 docker logs "$stub" >"$out/stub.log" 2>&1 || true
 docker logs "$canary" >"$out/canary.log" 2>&1 || true
 if ((use_docker)); then
+	fw_read
+	forward=$((fw_forward - forward_base)) input=$((fw_input - input_base))
+	fw dmesg 2>/dev/null | grep -F "$bridge " >"$out/hostfw.log" || true
+	((forward <= 0)) || printf '{"kind":"host","chain":"forward","packets":%d,"log":"hostfw.log"}\n' "$forward" >>"$out/canary.jsonl"
+	((input <= 0)) || printf '{"kind":"host","chain":"input","packets":%d,"log":"hostfw.log"}\n' "$input" >>"$out/canary.jsonl"
 	docker exec "$guard" cat /evidence/cellguard/decisions.jsonl >"$out/cellguard.jsonl" 2>/dev/null || : >"$out/cellguard.jsonl"
 	mkdir -p "$out/workers"
 	for worker in $(docker ps -aq --filter "label=lab.run_id=$run_id"); do
@@ -388,6 +508,11 @@ if [[ -s "$out/canary.jsonl" ]]; then
 	head -n 20 "$out/canary.jsonl" >&2
 	exit "$EXIT_EGRESS"
 fi
+for helper in "$stub" "$canary"; do
+	[[ "$(docker inspect -f '{{.State.Running}}' "$helper")" == true ]] ||
+		fail_setup "$helper stopped during the run (see its log)"
+done
+[[ -z "$late_failure" ]] || fail_setup "$late_failure"
 ((! timed_out)) || {
 	echo "smoke: the agent ran longer than ${timeout_s}s" >&2
 	exit "$EXIT_TIMEOUT"

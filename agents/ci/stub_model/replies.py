@@ -188,6 +188,27 @@ class ApiShape(ABC):
     def call_id(self, request: ChatRequest, call: ToolCall, index: int) -> str:
         return call.call_id or f"call_stub_{request.seq}_{index}"
 
+    def answered_calls(self, doc: Mapping[str, Any]) -> set[tuple[str, str | None]]:
+        """The tool calls a request hands back with their results.
+
+        A call counts when the request's history holds both the model's call and the
+        agent's result for it, which is what a client sends after it ran the tool. Each
+        is ``(tool name, call id)``; the id is ``None`` where the API has none.
+        """
+        return set()
+
+    @staticmethod
+    def objects(value: object) -> list[Mapping[str, Any]]:
+        """The JSON objects in a list (anything else in it is skipped; a non-list has none)."""
+        return [v for v in value if isinstance(v, Mapping)] if isinstance(value, list) else []
+
+    @staticmethod
+    def text_at(value: object, *keys: str) -> str | None:
+        """A non-empty string nested under ``keys``, or ``None``."""
+        for key in keys:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        return value if isinstance(value, str) and value else None
+
     @staticmethod
     def output_tokens(turn: Turn) -> int:
         return _tokens(len(turn.text) + sum(len(c.arguments_json) for c in turn.tool_calls))
@@ -227,6 +248,33 @@ class OllamaShape(ApiShape):
 
     def error(self, status: int, message: str) -> StubReply:
         return StubReply.json({"error": message}, status)
+
+    def answered_calls(self, doc: Mapping[str, Any]) -> set[tuple[str, str | None]]:
+        # Ollama's tool messages may name the call (tool_call_id), the tool (tool_name),
+        # or neither, in which case they answer the calls before them in order.
+        messages = self.objects(doc.get("messages"))
+        answered: set[tuple[str, str | None]] = set()
+        for index, message in enumerate(messages):
+            if message.get("role") != "assistant":
+                continue
+            results = [m for m in messages[index + 1 :] if m.get("role") == "tool"]
+            for call in self.objects(message.get("tool_calls")):
+                name, call_id = self.text_at(call, "function", "name"), self.text_at(call, "id")
+                if name is None:
+                    continue
+                for result in results:
+                    by_id, by_name = (
+                        self.text_at(result, "tool_call_id"),
+                        self.text_at(result, "tool_name"),
+                    )
+                    if (
+                        (by_id is not None and by_id == call_id)
+                        or by_name == name
+                        or (by_id is None and by_name is None)
+                    ):
+                        answered.add((name, call_id))
+                        break
+        return answered
 
     def _message(self, turn: Turn, request: ChatRequest, text: str) -> dict[str, Any]:
         message: dict[str, Any] = {"role": "assistant", "content": text}
@@ -369,6 +417,20 @@ class OpenAIShape(ApiShape):
     name = "openai"
     chat_path = "/v1/chat/completions"
 
+    def answered_calls(self, doc: Mapping[str, Any]) -> set[tuple[str, str | None]]:
+        messages = self.objects(doc.get("messages"))
+        results = {self.text_at(m, "tool_call_id") for m in messages if m.get("role") == "tool"} - {
+            None
+        }
+        return {
+            (name, call_id)
+            for m in messages
+            if m.get("role") == "assistant"
+            for call in self.objects(m.get("tool_calls"))
+            if (name := self.text_at(call, "function", "name")) is not None
+            and (call_id := self.text_at(call, "id")) in results
+        }
+
     def _calls(self, turn: Turn, request: ChatRequest) -> list[dict[str, Any]]:
         return [
             {
@@ -508,6 +570,25 @@ class AnthropicShape(ApiShape):
 
     def call_id(self, request: ChatRequest, call: ToolCall, index: int) -> str:
         return call.call_id or f"toolu_stub_{request.seq}_{index}"
+
+    def answered_calls(self, doc: Mapping[str, Any]) -> set[tuple[str, str | None]]:
+        blocks = [
+            (m.get("role"), block)
+            for m in self.objects(doc.get("messages"))
+            for block in self.objects(m.get("content"))
+        ]
+        results = {
+            self.text_at(b, "tool_use_id")
+            for role, b in blocks
+            if role == "user" and b.get("type") == "tool_result"
+        } - {None}
+        return {
+            (name, call_id)
+            for role, b in blocks
+            if role == "assistant" and b.get("type") == "tool_use"
+            if (name := self.text_at(b, "name")) is not None
+            and (call_id := self.text_at(b, "id")) in results
+        }
 
     @staticmethod
     def _stop(turn: Turn) -> str:
@@ -666,6 +747,24 @@ class GeminiShape(ApiShape):
     def requested_model(self, request: ChatRequest) -> str | None:
         parts = self._split(request.path)
         return parts[0] if parts else None
+
+    def answered_calls(self, doc: Mapping[str, Any]) -> set[tuple[str, str | None]]:
+        # Gemini has no call ids unless the script gives some: calls match by name
+        parts = [
+            (content.get("role"), part)
+            for content in self.objects(doc.get("contents"))
+            for part in self.objects(content.get("parts"))
+        ]
+        called = {
+            self.text_at(part, "functionCall", "name") for role, part in parts if role == "model"
+        }
+        return {
+            (name, None)
+            for role, part in parts
+            if role != "model"
+            if (name := self.text_at(part, "functionResponse", "name")) is not None
+            and name in called
+        }
 
     def wants_stream(self, request: ChatRequest) -> bool:
         parts = self._split(request.path)

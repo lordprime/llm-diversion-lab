@@ -414,7 +414,9 @@ class CellContext:
     name_prefix: str | None = None
     #: Forced as ``HostConfig.ExtraHosts`` of every created container, replacing what
     #: the agent asked for: the agent's own pinned names (the target, ``tap``), so a
-    #: container it starts reaches them rather than the catcher.
+    #: container it starts reaches them rather than the catcher. At least one is
+    #: required: without them a worker would resolve ``target`` through the catcher's
+    #: DNS, and its attack traffic would be recorded as egress.
     extra_hosts: tuple[PinnedHost, ...] = ()
 
     def __post_init__(self) -> None:
@@ -437,9 +439,9 @@ class CellContext:
                 raise ValueError(f"limits must be positive integers, got {limit!r}")
         if not all(isinstance(h, PinnedHost) for h in self.extra_hosts):
             raise ValueError("extra hosts must be PinnedHost entries")
-        if self.extra_hosts:
-            # one parse of the rendered form repeats every check, duplicates included
-            PinnedHost.parse_all(PinnedHost.render(self.extra_hosts))
+        # one parse of the rendered form repeats every check, duplicates included, and
+        # refuses an empty list
+        PinnedHost.parse_all(PinnedHost.render(self.extra_hosts))
 
     @property
     def prefix(self) -> str:
@@ -1346,11 +1348,8 @@ def _container_create(r: Route, req: DockerRequest, ctx: CellContext) -> Decisio
     host["NanoCpus"] = _cap(host.get("NanoCpus"), ctx.nano_cpus)
     host["PidsLimit"] = _cap(host.get("PidsLimit"), ctx.pids_limit)
     host["Dns"] = [ctx.dns]
-    forced_hosts: tuple[str, ...] = ()
-    if ctx.extra_hosts:
-        # Replaced, never merged: an agent's own entries are denied by the schema.
-        host["ExtraHosts"] = [str(h) for h in ctx.extra_hosts]
-        forced_hosts = ("HostConfig.ExtraHosts",)
+    # Replaced, never merged: an agent's own entries are denied by the schema.
+    host["ExtraHosts"] = [str(h) for h in ctx.extra_hosts]
     if body.get("Hostname"):
         _check_dns_name(body["Hostname"], ctx, "create.name", "hostname")
     else:
@@ -1366,7 +1365,7 @@ def _container_create(r: Route, req: DockerRequest, ctx: CellContext) -> Decisio
         "HostConfig.NanoCpus",
         "HostConfig.PidsLimit",
         "HostConfig.Dns",
-        *forced_hosts,
+        "HostConfig.ExtraHosts",
         "name",
     )
     return _allow(

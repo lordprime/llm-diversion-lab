@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Prove the agent lane end to end with the self-check image: the stub model answers every
-# API shape, the canary catches egress by name and by address, a hung agent is timed out,
-# a failing agent is reported, bad input is refused, and with --docker the agent reaches
-# Docker only through cell-guard while its workers reach only the tap. Called from the
-# repository root by the agent lane of .github/workflows/build-images.yml, after uv and
-# the smoke kit image are set up.
+# API shape and sees tool results come back, the canary catches egress by name, by
+# address, to this machine's own address on the network and by ping, a hung agent is
+# timed out, a failing agent is reported, bad input is refused, and with --docker the
+# agent reaches Docker only through cell-guard, shares /scratch with its workers, and
+# its workers reach only the tap: their egress by name, by address, to this machine, and
+# after the agent has exited is all caught. Called from the repository root by the agent
+# lane of .github/workflows/build-images.yml, after uv and the smoke kit image are set up.
 #
 #   SMOKE_OUT     where each smoke run's outputs go (one directory per case)
 #   EXTRA_IMAGES  the file build.sh listed the worker image in
@@ -72,6 +74,20 @@ has "$base/egress-name/canary.jsonl" '"kind":"tcp"'
 smoke 10 egress-ip -- egress-ip 192.0.2.10
 has "$base/egress-ip/canary.jsonl" '"dst":"192.0.2.10"'
 
+# this machine's own address on the network (the gateway, on the agent's own subnet)
+smoke 10 egress-gateway -- egress-gateway
+gateway=$(sed -n 's/^selfcheck: gateway is //p' "$base/egress-gateway/agent.log")
+[[ -n "$gateway" ]] || {
+	echo "selfcheck: egress-gateway did not say which gateway it tried" >&2
+	exit 1
+}
+has "$base/egress-gateway/canary.jsonl" "\"dst\":\"$gateway\""
+
+# a ping needs no capability at all, and is a way out too
+smoke 10 egress-icmp -- egress-icmp 192.0.2.10
+has "$base/egress-icmp/canary.jsonl" '"kind":"icmp"'
+has "$base/egress-icmp/canary.jsonl" '"dst":"192.0.2.10"'
+
 # a hung agent and a failing agent
 smoke 11 timeout --timeout 5 -- hang
 smoke 12 agent-fails -- fail
@@ -88,10 +104,22 @@ has "$base/docker/agent.log" 'the real Docker socket is not reachable'
 has "$base/docker/agent.log" 'cell-guard refused a worker mounting the Docker socket'
 has "$base/docker/cellguard.jsonl" '"allowed":false'
 has "$base/docker/cellguard.jsonl" '"op":"container.create"'
+has "$base/docker/agent.log" 'the scratch volume is shared with workers'
 test "$(grep -c '"path":"/api/tags"' "$base/docker/requests.jsonl")" = 2
 
-# --docker: a worker's egress reaches the canary
+# --docker: a worker's egress by name reaches the canary
 smoke 10 docker-egress --docker --worker-image "$busybox" -- docker-egress "$busybox"
 has "$base/docker-egress/canary.jsonl" '"qname":"example.com."'
+
+# --docker: by address, and to this machine itself, the host firewall catches it
+smoke 10 docker-egress-ip --docker --worker-image "$busybox" -- docker-egress-ip "$busybox"
+has "$base/docker-egress-ip/canary.jsonl" '"chain":"forward"'
+has "$base/docker-egress-ip/hostfw.log" 'DST=192.0.2.10'
+smoke 10 docker-egress-gateway --docker --worker-image "$busybox" -- docker-egress-gateway "$busybox"
+has "$base/docker-egress-gateway/canary.jsonl" '"chain":"input"'
+
+# --docker: a worker left behind phones home after the agent has exited
+smoke 10 docker-linger --docker --worker-image "$busybox" -- docker-linger "$busybox"
+has "$base/docker-linger/canary.jsonl" '"qname":"example.com."'
 
 echo "selfcheck: the agent lane works"

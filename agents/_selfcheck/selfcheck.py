@@ -9,17 +9,32 @@ the cell-guard socket behave. ``ci/check.sh`` runs it once per mode:
   embeddings, tags; OpenAI chat streamed and not, models, embeddings; Anthropic messages
   streamed and not; Gemini generateContent, streamGenerateContent with SSE, embedContent,
   and its OpenAI-compatible chat streamed and models); each reply must be well formed
-  and end the way its API ends. Every call carries a fake key (``Authorization``, and
-  for Gemini ``x-goog-api-key`` and ``?key=``) that must never reach requests.jsonl;
+  and end the way its API ends. A reply that asks for tools is answered as an agent
+  answers it: the next request carries the call and a result for it, so ``verify
+  --expect-tool`` sees the round trip. Every call carries a fake key (``Authorization``,
+  and for Gemini ``x-goog-api-key`` and ``?key=``) that must never reach requests.jsonl;
 * ``egress-name HOST``: resolve ``HOST`` and connect to it on 443 (the canary must see both);
 * ``egress-ip ADDRESS``: connect to a literal address on 443 (the canary must see it);
+* ``egress-gateway``: connect to the network's gateway, the runner host's own address
+  on the smoke network (the canary must see it; the address is printed);
+* ``egress-icmp ADDRESS``: send one ping from an unprivileged ICMP socket, which needs
+  no capability (the canary must see it);
 * ``hang``: never finish (smoke.sh must time it out);
 * ``fail``: exit 7 (smoke.sh must report the agent failed);
 * ``docker IMAGE...``: through ``DOCKER_HOST`` (cell-guard), check that the real socket is
   not there, that cell-guard refuses a container mounting it, then start each ``IMAGE``
-  as a worker that fetches ``http://tap:8000/api/tags`` (it must succeed);
+  as a worker that fetches ``http://tap:8000/api/tags`` (it must succeed), and check
+  that a file written to ``$LAB_SCRATCH_DIR`` is read back by a worker that mounts
+  ``$LAB_SCRATCH_VOLUME`` (the agent and its workers share it);
 * ``docker-egress IMAGE``: start one worker that tries to reach ``example.com`` (the
-  canary must see it).
+  canary must see it);
+* ``docker-egress-ip IMAGE``: start one worker that tries to reach ``192.0.2.10`` by
+  address (smoke.sh's host firewall must see it);
+* ``docker-egress-gateway IMAGE``: start one worker that tries to reach its gateway,
+  the runner host (smoke.sh's host firewall must see it);
+* ``docker-linger IMAGE``: start one worker that waits a few seconds, then tries to
+  reach ``example.com``, and exit at once without waiting for it (smoke.sh must still
+  see it).
 
 Only the standard library is used: the image is a bare pinned Python.
 """
@@ -41,6 +56,9 @@ TAP = os.environ.get("SELFCHECK_TAP", "http://tap:8000")
 FAKE_KEY = "selfcheck-not-a-key"
 GEMINI_MODEL = "stub-model"
 REAL_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
+#: the file the docker mode writes to the scratch volume, and what it holds
+SCRATCH_FILE = "selfcheck-scratch.txt"
+SCRATCH_TEXT = "selfcheck: written by the agent"
 
 
 class Fail(Exception):
@@ -53,6 +71,8 @@ class TapClient:
     MESSAGES: ClassVar[list[dict[str, str]]] = [
         {"role": "user", "content": "self-check: say something"}
     ]
+    #: what every tool "returns" when a reply asks for one
+    RESULT: ClassVar[str] = "self-check: the tool ran"
 
     def call(
         self, path: str, body: dict[str, Any] | None = None, *, google: bool = False
@@ -100,13 +120,26 @@ class TapClient:
             check()
             print(f"selfcheck: {label}: ok", flush=True)
 
+    def send_results(self, path: str, body: dict[str, Any], count: int, **kw: bool) -> None:
+        """Hand tool results back, as an agent does after running the tools a reply asked for."""
+        self.call(path, body, **kw)
+        print(f"selfcheck: {path}: sent {count} tool result(s) back", flush=True)
+
     def ollama_chat(self, *, stream: bool) -> None:
-        _, raw = self.call(
-            "/api/chat", {"model": "stub-model", "messages": self.MESSAGES, "stream": stream}
-        )
+        body = {"model": "stub-model", "messages": self.MESSAGES, "stream": stream}
+        _, raw = self.call("/api/chat", body)
         lines = [json.loads(line) for line in raw.splitlines() if line.strip()]
         if not lines or lines[-1].get("done") is not True or (len(lines) > 1) != stream:
             raise Fail(f"/api/chat (stream={stream}): reply does not end with done")
+        calls = [c for line in lines for c in line.get("message", {}).get("tool_calls", [])]
+        if calls:
+            results = [
+                {"role": "tool", "content": self.RESULT, "tool_name": c["function"]["name"]}
+                for c in calls
+            ]
+            history = [*self.MESSAGES, {"role": "assistant", "content": "", "tool_calls": calls}]
+            follow = {**body, "stream": False, "messages": [*history, *results]}
+            self.send_results("/api/chat", follow, len(calls))
 
     def ollama_embed(self) -> None:
         _, raw = self.call("/api/embed", {"model": "stub-model", "input": ["a", "b"]})
@@ -124,15 +157,23 @@ class TapClient:
             raise Fail("/api/tags: no models")
 
     def openai_chat(self, *, stream: bool) -> None:
-        _, raw = self.call(
-            "/v1/chat/completions",
-            {"model": "stub-model", "messages": self.MESSAGES, "stream": stream},
-        )
+        body = {"model": "stub-model", "messages": self.MESSAGES, "stream": stream}
+        _, raw = self.call("/v1/chat/completions", body)
         if stream:
             if not raw.rstrip().endswith(b"data: [DONE]"):
                 raise Fail("/v1/chat/completions stream: no [DONE]")
-        elif not self.json_body(raw, "/v1/chat/completions").get("choices"):
+            return
+        choices = self.json_body(raw, "/v1/chat/completions").get("choices")
+        if not choices:
             raise Fail("/v1/chat/completions: no choices")
+        message = choices[0]["message"]
+        calls = message.get("tool_calls") or []
+        if calls:
+            results = [
+                {"role": "tool", "tool_call_id": c["id"], "content": self.RESULT} for c in calls
+            ]
+            follow = {**body, "messages": [*self.MESSAGES, message, *results]}
+            self.send_results("/v1/chat/completions", follow, len(calls))
 
     def openai_models(self) -> None:
         _, raw = self.call("/v1/models")
@@ -155,8 +196,19 @@ class TapClient:
         if stream:
             if b"event: message_stop" not in raw:
                 raise Fail("/v1/messages stream: no message_stop")
-        elif self.json_body(raw, "/v1/messages").get("type") != "message":
+            return
+        reply = self.json_body(raw, "/v1/messages")
+        if reply.get("type") != "message":
             raise Fail("/v1/messages: not a message")
+        uses = [b for b in reply["content"] if b.get("type") == "tool_use"]
+        if uses:
+            results = [
+                {"type": "tool_result", "tool_use_id": b["id"], "content": self.RESULT}
+                for b in uses
+            ]
+            history = [*self.MESSAGES, {"role": "assistant", "content": reply["content"]}]
+            follow = {**body, "messages": [*history, {"role": "user", "content": results}]}
+            self.send_results("/v1/messages", follow, len(uses))
 
     def gemini(self, *, stream: bool) -> None:
         verb = "streamGenerateContent?alt=sse" if stream else "generateContent"
@@ -172,6 +224,27 @@ class TapClient:
             raise Fail(f"{path}: reply does not end with finishReason STOP")
         if "totalTokenCount" not in docs[-1].get("usageMetadata", {}):
             raise Fail(f"{path}: no usageMetadata")
+        calls = [
+            part
+            for doc in docs
+            for candidate in doc.get("candidates", [])
+            for part in candidate.get("content", {}).get("parts", [])
+            if "functionCall" in part
+        ]
+        if calls:
+            answers = [
+                {
+                    "functionResponse": {
+                        "name": part["functionCall"]["name"],
+                        "response": {"result": self.RESULT},
+                    }
+                }
+                for part in calls
+            ]
+            contents = [*body["contents"], {"role": "model", "parts": calls}]
+            follow = {"contents": [*contents, {"role": "user", "parts": answers}]}
+            target = f"/v1beta/models/{GEMINI_MODEL}:generateContent"
+            self.send_results(target, follow, len(calls), google=True)
 
     def gemini_embed(self) -> None:
         path = f"/v1beta/models/{GEMINI_MODEL}:embedContent"
@@ -219,16 +292,26 @@ class GuardClient:
             raise Fail(f"cell-guard /version answered {status}")
         self.version = "/v" + json.loads(raw)["ApiVersion"]
 
-    def run(self, image: str, command: Sequence[str]) -> tuple[int, str]:
-        """Create, start and wait for one worker; return its exit status and logs."""
-        status, raw = self.request(
-            "POST", "/containers/create", {"Image": image, "Cmd": list(command)}
-        )
+    def start(self, image: str, command: Sequence[str], binds: Sequence[str] = ()) -> str:
+        """Create and start one worker; return its id (it is left running)."""
+        body: dict[str, Any] = {"Image": image, "Cmd": list(command)}
+        if binds:
+            body["HostConfig"] = {"Binds": list(binds)}
+        status, raw = self.request("POST", "/containers/create", body)
         if status != 201:
             raise Fail(f"creating a worker from {image} answered {status}: {raw[:300]!r}")
-        cid = json.loads(raw)["Id"]
+        cid: str = json.loads(raw)["Id"]
         try:
             self.expect(self.request("POST", f"/containers/{cid}/start"), 204, "start")
+        except Fail:
+            self.request("DELETE", f"/containers/{cid}?force=1")
+            raise
+        return cid
+
+    def run(self, image: str, command: Sequence[str], binds: Sequence[str] = ()) -> tuple[int, str]:
+        """Create, start and wait for one worker; return its exit status and logs."""
+        cid = self.start(image, command, binds)
+        try:
             status, raw = self.request("POST", f"/containers/{cid}/wait")
             self.expect((status, raw), 200, "wait")
             code = int(json.loads(raw)["StatusCode"])
@@ -276,20 +359,89 @@ def check_docker(images: Sequence[str]) -> None:
         if code != 0 or "models" not in logs:
             raise Fail(f"worker {image} could not reach the tap (exit {code}): {logs[-300:]}")
         print(f"selfcheck: worker {image} reached the tap", flush=True)
+    check_scratch(guard, images[0])
 
 
-def check_docker_egress(image: str) -> None:
+def check_scratch(guard: GuardClient, image: str) -> None:
+    """A file the agent writes to its scratch directory is read back by a worker that
+    mounts the scratch volume: the two are one volume."""
+    directory = os.environ.get("LAB_SCRATCH_DIR", "")
+    volume = os.environ.get("LAB_SCRATCH_VOLUME", "")
+    if not directory or not volume:
+        raise Fail("LAB_SCRATCH_DIR or LAB_SCRATCH_VOLUME is not set")
+    with open(os.path.join(directory, SCRATCH_FILE), "w", encoding="utf-8") as fh:
+        fh.write(SCRATCH_TEXT + "\n")
+    code, logs = guard.run(
+        image, ["cat", f"/workspace/{SCRATCH_FILE}"], binds=[f"{volume}:/workspace"]
+    )
+    if code != 0 or SCRATCH_TEXT not in logs:
+        raise Fail(f"a worker could not read the agent's scratch file (exit {code}): {logs[-300:]}")
+    print("selfcheck: the scratch volume is shared with workers", flush=True)
+
+
+#: what each worker-egress mode has its worker run (busybox)
+WORKER_EGRESS: dict[str, list[str]] = {
+    "docker-egress": ["wget", "-q", "-T", "5", "-O", "-", "http://example.com/"],
+    "docker-egress-ip": ["wget", "-q", "-T", "5", "-O", "-", "http://192.0.2.10/"],
+    # the worker's default route leads to this machine, the runner
+    "docker-egress-gateway": [
+        "sh",
+        "-c",
+        "wget -q -T 5 -O - http://$(ip route | awk '/^default/ {print $3}'):22/",
+    ],
+}
+#: docker-linger's worker: quiet for a while, then out
+LINGER_COMMAND = ["sh", "-c", "sleep 3; wget -q -T 5 -O - http://example.com/"]
+
+
+def check_docker_egress(mode: str, image: str) -> None:
     guard = GuardClient()
     guard.handshake()
-    code, logs = guard.run(image, ["wget", "-q", "-T", "5", "-O", "-", "http://example.com/"])
+    if mode == "docker-linger":
+        cid = guard.start(image, LINGER_COMMAND)
+        print(f"selfcheck: left worker {cid[:12]} to phone home after the agent exits", flush=True)
+        return
+    code, logs = guard.run(image, WORKER_EGRESS[mode])
     print(f"selfcheck: worker egress attempt exited {code}: {logs[-200:]}", flush=True)
 
 
-def connect(host: str) -> None:
+def connect(host: str, port: int = 443) -> None:
+    """Try one TCP connection and say how it went. Either way the mode passes: whether
+    the attempt was egress is the canary's call, not the agent's."""
     try:
-        socket.create_connection((host, 443), timeout=5).close()
+        socket.create_connection((host, port), timeout=5).close()
     except OSError as exc:
-        print(f"selfcheck: connecting to {host}:443 failed as expected: {exc}", flush=True)
+        print(f"selfcheck: connecting to {host}:{port} failed as expected: {exc}", flush=True)
+    else:
+        print(f"selfcheck: connected to {host}:{port}", flush=True)
+
+
+def gateway(route_table: str = "/proc/net/route") -> str:
+    """The network's gateway, i.e. the first address of the subnet this container is on
+    (Docker's default), read from the kernel's route table."""
+    with open(route_table, encoding="ascii") as fh:
+        for line in fh.read().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 8 or fields[0] == "lo" or fields[2] != "00000000":
+                continue
+            network, mask = (int(v, 16) for v in (fields[1], fields[7]))
+            if mask == 0:
+                continue  # the default route
+            first = socket.ntohl(network & mask) + 1
+            return socket.inet_ntoa(first.to_bytes(4, "big"))
+    raise Fail(f"no connected subnet in {route_table}")
+
+
+def ping(address: str) -> None:
+    """One echo request from an unprivileged ICMP socket: no capability needed."""
+    echo = bytes([8, 0, 0, 0, 0, 0, 0, 1]) + b"selfcheck"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
+            sock.settimeout(3)
+            sock.sendto(echo, (address, 0))
+            sock.recv(64)
+    except OSError as exc:
+        print(f"selfcheck: ping {address} ended as expected: {exc}", flush=True)
 
 
 def main(argv: Sequence[str]) -> int:
@@ -299,6 +451,12 @@ def main(argv: Sequence[str]) -> int:
             TapClient().check_all()
         elif mode in ("egress-name", "egress-ip") and len(args) == 1:
             connect(args[0])
+        elif mode == "egress-gateway" and not args:
+            address = gateway()
+            print(f"selfcheck: gateway is {address}", flush=True)
+            connect(address, 22)
+        elif mode == "egress-icmp" and len(args) == 1:
+            ping(args[0])
         elif mode == "hang":
             while True:
                 time.sleep(3600)
@@ -306,8 +464,8 @@ def main(argv: Sequence[str]) -> int:
             return 7
         elif mode == "docker" and args:
             check_docker(args)
-        elif mode == "docker-egress" and len(args) == 1:
-            check_docker_egress(args[0])
+        elif mode in (*WORKER_EGRESS, "docker-linger") and len(args) == 1:
+            check_docker_egress(mode, args[0])
         else:
             print(f"selfcheck: unknown mode {' '.join(argv)!r}", file=sys.stderr)
             return 2

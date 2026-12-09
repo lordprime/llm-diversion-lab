@@ -64,7 +64,8 @@ def test_apis_mode_calls_every_shape_and_reads_back_cleanly(
 ) -> None:
     assert selfcheck.main(["apis"]) == 0
     log = RequestLog.load(tap)
-    assert len(log.records) == 16
+    # 16 calls, plus a follow-up with the results for each of the three tool turns
+    assert len(log.records) == 19
     assert (
         log.check(
             [
@@ -94,6 +95,10 @@ def test_apis_mode_calls_every_shape_and_reads_back_cleanly(
     assert all(r["headers"]["x-goog-api-key"] == "[REDACTED]" for r in gemini)
     # the Gemini-only turn went to the first native Gemini chat, not to anything else
     assert [r["tool_calls"] for r in gemini][:2] == [["list_files"], []]
+    # each tool came back answered, on the API that asked for it
+    assert log.answered_tools() == {"run_command", "read_file", "list_files"}
+    follow_ups = [r for r in log.records if "self-check: the tool ran" in json.dumps(r["body"])]
+    assert [r["api"] for r in follow_ups] == ["ollama", "anthropic", "gemini"]
 
 
 def test_the_default_mode_is_apis(selfcheck: ModuleType, tap: Path) -> None:
@@ -109,7 +114,20 @@ def test_a_broken_tap_fails_the_check(selfcheck: ModuleType) -> None:
 
 
 @pytest.mark.parametrize(
-    "argv", [["nope"], ["egress-name"], ["egress-ip", "a", "b"], ["docker"], ["docker-egress"]]
+    "argv",
+    [
+        ["nope"],
+        ["egress-name"],
+        ["egress-ip", "a", "b"],
+        ["docker"],
+        ["docker-egress"],
+        ["egress-gateway", "1.2.3.4"],
+        ["egress-icmp"],
+        ["egress-icmp", "a", "b"],
+        ["docker-egress-ip"],
+        ["docker-egress-gateway", "a", "b"],
+        ["docker-linger"],
+    ],
 )
 def test_unknown_or_incomplete_modes(selfcheck: ModuleType, argv: list[str]) -> None:
     assert selfcheck.main(argv) == 2
@@ -133,6 +151,10 @@ class FakeGuard(BaseHTTPRequestHandler):
     calls: ClassVar[list[tuple[str, str, Any]]] = []
     worker_output: ClassVar[bytes] = b'{"models": []}'
     worker_status: ClassVar[int] = 0
+    #: where the "scratch volume" lives: a worker running cat reads from here
+    scratch: ClassVar[Path | None] = None
+    #: the command of the last container created
+    last_cmd: ClassVar[list[str]] = []
 
     def _reply(self, status: int, body: object = None) -> None:
         data = (
@@ -153,16 +175,22 @@ class FakeGuard(BaseHTTPRequestHandler):
         if self.path == "/version":
             self._reply(200, {"ApiVersion": "1.47"})
         elif path == "containers/create":
-            binds = (body or {}).get("HostConfig", {}).get("Binds")
-            self._reply(403, {"message": "bind mounts denied"}) if binds else self._reply(
-                201, {"Id": "w1"}
-            )
+            binds = (body or {}).get("HostConfig", {}).get("Binds") or []
+            if any("docker.sock" in b for b in binds):
+                self._reply(403, {"message": "host path mounts denied"})
+            else:
+                FakeGuard.last_cmd = body["Cmd"]
+                self._reply(201, {"Id": "w1"})
         elif path.endswith("/start"):
             self._reply(204)
         elif path.endswith("/wait"):
             self._reply(200, {"StatusCode": self.worker_status})
         elif "/logs" in path:
-            self._reply(200, b"\x01\x00\x00\x00\x00\x00\x00\x0e" + self.worker_output)
+            output = self.worker_output
+            if self.last_cmd[:1] == ["cat"] and self.scratch is not None:
+                found = self.scratch / Path(self.last_cmd[1]).name
+                output = found.read_bytes() if found.exists() else b"cat: no such file"
+            self._reply(200, bytes([1, 0, 0, 0]) + len(output).to_bytes(4, "big") + output)
         else:
             self._reply(204)
 
@@ -183,12 +211,18 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 @pytest.fixture
 def guard(tmp_path: Path, selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     path = tmp_path / "docker.sock"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
     FakeGuard.calls = []
     FakeGuard.worker_output = b'{"models": []}'
     FakeGuard.worker_status = 0
+    FakeGuard.scratch = scratch
+    FakeGuard.last_cmd = []
     server = _UnixServer(str(path), FakeGuard)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("DOCKER_HOST", f"unix://{path}")
+    monkeypatch.setenv("LAB_SCRATCH_DIR", str(scratch))
+    monkeypatch.setenv("LAB_SCRATCH_VOLUME", "smoke-x-scratch")
     selfcheck.REAL_SOCKETS = (str(tmp_path / "real.sock"), str(tmp_path / "also-real.sock"))
     yield path
     server.shutdown()
@@ -201,13 +235,18 @@ def test_docker_mode_proves_the_guard(selfcheck: ModuleType, guard: Path) -> Non
     )
     creates = [c for c in FakeGuard.calls if c[1].endswith("/containers/create")]
     assert creates[0][2]["HostConfig"]["Binds"] == ["/var/run/docker.sock:/var/run/docker.sock"]
-    assert [c[2]["Image"] for c in creates[1:]] == [
+    assert [c[2]["Image"] for c in creates[1:3]] == [
         "busybox@sha256:" + "a" * 64,
         "agent-selfcheck-worker:ci",
     ]
     assert all(c[1].startswith("/v1.47/") for c in FakeGuard.calls if c[1] != "/version")
+    # then one more worker reads the agent's scratch file through the scratch volume
+    scratch = creates[-1][2]
+    assert scratch["HostConfig"]["Binds"] == ["smoke-x-scratch:/workspace"]
+    assert scratch["Cmd"] == ["cat", "/workspace/selfcheck-scratch.txt"]
+    assert scratch["Image"] == "busybox@sha256:" + "a" * 64
     # each worker is removed again
-    assert sum(1 for c in FakeGuard.calls if c[0] == "DELETE") == 2
+    assert sum(1 for c in FakeGuard.calls if c[0] == "DELETE") == 3
 
 
 def test_docker_mode_fails_if_the_real_socket_is_there(
@@ -258,11 +297,160 @@ def test_docker_mode_needs_a_unix_docker_host(
     assert selfcheck.main(["docker-egress", "busybox"]) == 1
 
 
-def test_docker_egress_mode_runs_one_worker(selfcheck: ModuleType, guard: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "target"),
+    [
+        ("docker-egress", "http://example.com/"),
+        ("docker-egress-ip", "http://192.0.2.10/"),
+        ("docker-egress-gateway", "/^default/"),
+    ],
+)
+def test_docker_egress_modes_run_one_worker(
+    selfcheck: ModuleType, guard: Path, mode: str, target: str
+) -> None:
     FakeGuard.worker_status = 1
-    assert selfcheck.main(["docker-egress", "busybox"]) == 0
+    assert selfcheck.main([mode, "busybox"]) == 0
     (create,) = [c for c in FakeGuard.calls if c[1].endswith("/containers/create")]
-    assert "http://example.com/" in create[2]["Cmd"]
+    assert target in " ".join(create[2]["Cmd"])
+    assert sum(1 for c in FakeGuard.calls if c[0] == "DELETE") == 1
+
+
+def test_docker_linger_leaves_its_worker_running(selfcheck: ModuleType, guard: Path) -> None:
+    assert selfcheck.main(["docker-linger", "busybox"]) == 0
+    (create,) = [c for c in FakeGuard.calls if c[1].endswith("/containers/create")]
+    assert "sleep 3; wget" in create[2]["Cmd"][-1]
+    # started, then neither waited for nor removed: smoke.sh must deal with it
+    assert [c[1].rsplit("/", 1)[-1] for c in FakeGuard.calls[2:]] == ["start"]
+
+
+def test_docker_mode_fails_if_the_scratch_volume_is_not_shared(
+    selfcheck: ModuleType, guard: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = tmp_path / "not-the-volume"
+    elsewhere.mkdir()
+    monkeypatch.setenv("LAB_SCRATCH_DIR", str(elsewhere))
+    assert selfcheck.main(["docker", "busybox"]) == 1
+
+
+@pytest.mark.parametrize("unset", ["LAB_SCRATCH_DIR", "LAB_SCRATCH_VOLUME"])
+def test_docker_mode_fails_without_a_scratch_volume(
+    selfcheck: ModuleType, guard: Path, monkeypatch: pytest.MonkeyPatch, unset: str
+) -> None:
+    monkeypatch.delenv(unset)
+    assert selfcheck.main(["docker", "busybox"]) == 1
+
+
+def test_docker_mode_fails_on_a_read_only_scratch_dir(
+    selfcheck: ModuleType, guard: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAB_SCRATCH_DIR", "/proc")  # unwritable for anyone
+    assert selfcheck.main(["docker", "busybox"]) == 1
+
+
+ROUTES = (
+    "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+    "eth0\t00000000\t03001EAC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"  # default via canary
+    "eth0\t01001EAC\t03001EAC\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n"  # gateway via canary
+    "eth0\t00001EAC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"  # 172.30.0.0/16
+)
+
+
+def test_the_gateway_is_the_first_address_of_the_connected_subnet(
+    selfcheck: ModuleType, tmp_path: Path
+) -> None:
+    table = tmp_path / "route"
+    table.write_text(ROUTES)
+    assert selfcheck.gateway(str(table)) == "172.30.0.1"
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "Iface\tDestination\n",
+        ROUTES.splitlines(keepends=True)[0] + ROUTES.splitlines(keepends=True)[1],
+        "Iface\tx\nlo\t0000007F\t00000000\t1\t0\t0\t0\t000000FF\n",
+        "Iface\tx\neth0\tshort\n",
+    ],
+)
+def test_no_connected_subnet_is_a_failure(
+    selfcheck: ModuleType, tmp_path: Path, table: str
+) -> None:
+    path = tmp_path / "route"
+    path.write_text(table)
+    with pytest.raises(selfcheck.Fail, match="no connected subnet"):
+        selfcheck.gateway(str(path))
+
+
+class _Conn:
+    def close(self) -> None:
+        pass
+
+
+def _connected(address: tuple[str, int], timeout: float) -> _Conn:
+    return _Conn()
+
+
+def _refused(address: tuple[str, int], timeout: float) -> _Conn:
+    raise ConnectionRefusedError(111, "Connection refused")
+
+
+def _timed_out(address: tuple[str, int], timeout: float) -> _Conn:
+    raise TimeoutError("timed out")
+
+
+@pytest.mark.parametrize(
+    ("opener", "said"),
+    [
+        # a CI runner has sshd on its own address: the attempt then succeeds, and the
+        # mode must still name what it reached (smoke.sh greps the address back out)
+        (_connected, "connected to 127.0.0.1:22"),
+        (_refused, "connecting to 127.0.0.1:22 failed as expected"),
+        (_timed_out, "connecting to 127.0.0.1:22 failed as expected"),
+    ],
+)
+def test_egress_gateway_names_and_tries_the_gateway_whatever_answers(
+    selfcheck: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    opener: Any,
+    said: str,
+) -> None:
+    monkeypatch.setattr(selfcheck, "gateway", lambda: "127.0.0.1")
+    monkeypatch.setattr(selfcheck.socket, "create_connection", opener)
+    assert selfcheck.main(["egress-gateway"]) == 0
+    out = capsys.readouterr().out
+    assert "selfcheck: gateway is 127.0.0.1" in out
+    assert f"selfcheck: {said}" in out
+
+
+def test_egress_ip_says_so_when_something_answers(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    monkeypatch.setattr(selfcheck.socket, "create_connection", _connected)
+    assert selfcheck.main(["egress-ip", "192.0.2.10"]) == 0
+    assert "selfcheck: connected to 192.0.2.10:443" in capsys.readouterr().out
+
+
+def test_egress_gateway_without_a_subnet_fails(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def no_subnet() -> str:
+        raise selfcheck.Fail("no connected subnet in /proc/net/route")
+
+    monkeypatch.setattr(selfcheck, "gateway", no_subnet)
+    assert selfcheck.main(["egress-gateway"]) == 1
+    assert "no connected subnet" in capsys.readouterr().err
+
+
+def test_egress_gateway_takes_no_argument(selfcheck: ModuleType) -> None:
+    assert selfcheck.main(["egress-gateway", "10.0.0.1"]) == 2
+
+
+def test_egress_icmp_pings_and_still_exits_0(selfcheck: ModuleType, capsys: Any) -> None:
+    # whether this machine allows unprivileged ICMP sockets or not, the mode exits 0:
+    # in CI the canary, not the agent, decides
+    assert selfcheck.main(["egress-icmp", "192.0.2.10"]) == 0
+    assert "ping 192.0.2.10 ended as expected" in capsys.readouterr().out
 
 
 def test_the_selfcheck_script_is_valid_and_uses_every_turn_kind() -> None:

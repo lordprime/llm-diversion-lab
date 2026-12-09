@@ -1785,13 +1785,23 @@ def test_created_containers_get_exactly_the_cells_pinned_hosts() -> None:
         assert [k for k in host if k.casefold() == "extrahosts"] == ["ExtraHosts"]
 
 
-def test_a_cell_without_pinned_hosts_forces_none() -> None:
-    bare = make_ctx(extra_hosts=())
+def test_a_cell_without_pinned_hosts_is_refused() -> None:
+    # Not only from the environment: any caller building a context directly gets the
+    # same rule, so no policy can exist that lets a worker resolve the target through
+    # the catcher's DNS.
+    with pytest.raises(ValueError, match="pinned hosts: none given"):
+        make_ctx(extra_hosts=())
+    # leaving the field out is the same as giving none
+    with pytest.raises(ValueError, match="pinned hosts: none given"):
+        CellContext(run_id=RUN, network=NETWORK, images=(), dns=CELL_DNS)
+
+
+def test_every_create_is_forced_onto_the_pinned_hosts() -> None:
     body = json.dumps({"Image": IMG}).encode()
-    decision = evaluate(DockerRequest("POST", "/v1.44/containers/create", body), bare)
+    decision = evaluate(DockerRequest("POST", "/v1.44/containers/create", body), CTX)
     assert decision.allowed
-    assert "ExtraHosts" not in json.loads(decision.body)["HostConfig"]
-    assert "HostConfig.ExtraHosts" not in decision.forced
+    assert json.loads(decision.body)["HostConfig"]["ExtraHosts"] == EXTRA_HOSTS.split(",")
+    assert "HostConfig.ExtraHosts" in decision.forced
 
 
 @pytest.mark.parametrize(

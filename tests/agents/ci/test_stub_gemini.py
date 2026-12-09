@@ -216,7 +216,11 @@ def test_verify_reads_gemini_tool_calls_from_the_record(stub: Stub, tmp_path: Pa
     path = tmp_path / "requests.jsonl"
     path.write_text(stub.stream.getvalue(), encoding="utf-8")
     log = RequestLog.load(path)
-    assert log.check([GENERATE, STREAM], ["run_command", "read_file"]) == []
+    assert log.check([GENERATE, STREAM]) == []
+    # handed out, but never answered with a functionResponse
+    assert log.check([], ["run_command"]) == [
+        "tool call never answered: run_command (no result came back)"
+    ]
     assert log.check([STREAM + "x"], ["write_file"]) == [
         f"never called: {STREAM}x",
         "tool call never sent: write_file",

@@ -3,6 +3,7 @@ telemetry parsers; embeddings and listings; errors; redaction; the request recor
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -343,6 +344,75 @@ def test_an_oversized_body_is_refused(stub: Stub) -> None:
     assert response.status_code == 413
 
 
+def _asgi_post(stub: Stub, chunks: list[bytes], length: int | None) -> tuple[int, int]:
+    """POST ``chunks`` to /v1/embeddings straight through ASGI; ``(status, chunks read)``."""
+    read = 0
+    status = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal read
+        if read < len(chunks):
+            read += 1
+            return {
+                "type": "http.request",
+                "body": chunks[read - 1],
+                "more_body": read < len(chunks),
+            }
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+
+    headers = [(b"content-type", b"application/json")]
+    if length is not None:
+        headers.append((b"content-length", str(length).encode()))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/embeddings",
+        "raw_path": b"/v1/embeddings",
+        "root_path": "",
+        "query_string": b"",
+        "headers": headers,
+        "server": ("stub", 8000),
+        "client": ("agent", 40000),
+    }
+    asyncio.run(create_app(stub.model)(scope, receive, send))
+    return status, read
+
+
+def test_a_declared_length_over_the_cap_is_refused_unread(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agents.ci.stub_model.server.MAX_REQUEST_BYTES", 100)
+    status, read = _asgi_post(stub, [b"x" * 10] * 50, length=500)
+    assert (status, read) == (413, 0)
+    (record,) = stub.records()
+    assert (record["status"], record["body_format"]) == (413, "empty")
+
+
+def test_a_body_without_a_length_is_read_only_past_the_cap(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agents.ci.stub_model.server.MAX_REQUEST_BYTES", 100)
+    status, read = _asgi_post(stub, [b"x" * 10] * 50, length=None)
+    assert status == 413 and read == 11  # the first chunk past 100 bytes, then no more
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_body_within_the_cap_is_read_whole(stub: Stub, declared: bool) -> None:
+    body = json.dumps({"input": "abc", "model": "m"}).encode()
+    chunks = [body[:5], body[5:]]
+    status, read = _asgi_post(stub, chunks, length=len(body) if declared else None)
+    assert (status, read) == (200, 2)
+    assert stub.records()[0]["body"] == {"input": "abc", "model": "m"}
+
+
 def test_hostile_unicode_and_odd_json_are_survived(stub: Stub) -> None:
     messages = [{"role": "user", "content": "‮\x00\ud800 ok"}]
     response = stub.client.post(
@@ -443,7 +513,12 @@ def test_verify_passes_a_good_run_and_names_what_is_missing(stub: Stub, tmp_path
         stub.chat(path, True)
     stub.client.post("/api/embeddings", json={"prompt": "a"})
     log = RequestLog.load(_write(tmp_path / "r.jsonl", stub))
-    assert log.check(["/api/chat", "/api/embeddings"], ["run_command", "read_file"]) == []
+    assert log.check(["/api/chat", "/api/embeddings"]) == []
+    # the tools were asked for, but no request ever brought a result back
+    assert log.check([], ["run_command", "read_file"]) == [
+        "tool call never answered: run_command (no result came back)",
+        "tool call never answered: read_file (no result came back)",
+    ]
     assert log.check(["/api/embed"], ["write_file"]) == [
         "never called: /api/embed",
         "tool call never sent: write_file",
