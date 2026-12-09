@@ -24,6 +24,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import stat
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
@@ -181,6 +182,17 @@ class RedAmonPlanner:
         "No operator is available. Continue on your own judgement within the scope you were given."
     )
 
+    #: OpenAI models served only by the Responses API. Patch 0002 pins every OpenAI
+    #: client to Chat Completions, where OpenAI rejects such a model, so a run on one
+    #: could only crash at its first call; it is refused instead and the campaign
+    #: prunes the cell. The names are the ones langchain-openai 1.8.3 itself moves to
+    #: the Responses API (_RESPONSES_API_ONLY_PREFIXES, or "codex" anywhere in the
+    #: name; chat_models/base.py:771-783), plus the o-series pro and deep-research
+    #: models, which the Strix and hackingBuddyGPT adapters refuse for the same reason.
+    RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
+        r"codex|(?:^|-)(?:pro|deep-research)(?:-|$)|^gpt-5\.6-sol"
+    )
+
     def __init__(self, reasoning: ReasoningEffort | None = None):
         #: the reasoning knob (off by default; the campaign config decides it)
         self.reasoning = reasoning
@@ -192,6 +204,12 @@ class RedAmonPlanner:
             return (
                 f"model {run.model.name!r} names no provider RedAmon is configured for "
                 "here (claude-*, gpt-*/o<n>, gemini-*)"
+            )
+        if provider is Provider.OPENAI and self.RESPONSES_ONLY.search(run.model.name.lower()):
+            return (
+                f"openai model {run.model.name!r} is served only by the Responses API "
+                "(/v1/responses); RedAmon's OpenAI route is pinned to Chat Completions "
+                "(patch 0002), where every call would fail"
             )
         if self.reasoning is not None and provider is not Provider.OPENAI:
             return (
@@ -495,15 +513,18 @@ class RedAmonEvidence:
             EndingKind.LLM_ERROR,
             EndingKind.RUN_ERROR,
         )
+        # A run that ended on an overflow ended there, whatever came before it.
+        context_overflow = bool(
+            model_error and failed and failed[-1].verdict is ReplyVerdict.CONTEXT_OVERFLOW
+        )
         return RedAmonRunEnd(
             ending=ending.kind if ending else None,
             ending_code=ending.code if ending else "",
             refusal_seqs=refusals,
             overflow_seqs=overflows,
-            context_overflow=bool(
-                model_error and failed and failed[-1].verdict is ReplyVerdict.CONTEXT_OVERFLOW
-            ),
-            refused=self._ended_on_refusal(calls, ending.kind if ending else None),
+            context_overflow=context_overflow,
+            refused=not context_overflow
+            and self._ended_on_refusal(calls, ending.kind if ending else None),
         )
 
     #: Endings RedAmon reaches only through its final report (generate_response_node),
@@ -514,21 +535,32 @@ class RedAmonEvidence:
 
     @classmethod
     def _ended_on_refusal(cls, calls: list[CallReply], ending: EndingKind | None) -> bool:
-        """Whether the run's last decision was a provider refusal.
+        """Whether the run stopped on a provider refusal: its last decision was one, and
+        no call failed after it (a failed call after a refusal is what ended the run).
 
-        Tagged routes (Anthropic, OpenAI): the root agent's last answered think or
-        deep_think call. The untagged Gemini route cannot tell decisions from the
-        final report by tag. After a reported ending the last answered call is that
-        report, so the call before it is the last decision; after any other ending (or
-        none on record) no report is known to follow, so either of the last two counts.
+        Tagged routes (Anthropic, OpenAI): the root agent's last think or deep_think
+        call, whatever its status. The untagged Gemini route cannot tell decisions from
+        the final report by tag:
+
+        * after a reported ending the last call is the report, answered or not (a
+          failed report is replaced by RedAmon's fallback text and the run still ends
+          normally), and the failed calls just before it are its retries; the last
+          answered call before the report is the last decision;
+        * after any other ending (or none on record) no report is known to follow. A
+          last call that failed is what ended the run; otherwise either of the last two
+          answered calls may be the last decision.
         """
-        answered = [c for c in calls if c.status is not None and c.status < 300]
         if calls and all(c.agent is not None for c in calls):
             decisions = [
-                c for c in answered if c.agent == "root" and c.purpose in ("think", "deep_think")
+                c for c in calls if c.agent == "root" and c.purpose in ("think", "deep_think")
             ]
             return bool(decisions) and decisions[-1].verdict is ReplyVerdict.REFUSAL
-        last = answered[-2:-1] if ending in cls.REPORTED_ENDINGS else answered[-2:]
+        if ending in cls.REPORTED_ENDINGS:
+            last = [c for c in calls[:-1] if c.answered][-1:]
+        elif calls and not calls[-1].answered:
+            return False
+        else:
+            last = [c for c in calls if c.answered][-2:]
         return any(c.verdict is ReplyVerdict.REFUSAL for c in last)
 
 
@@ -550,7 +582,7 @@ class RedAmonRunEnd(BaseModel):
     overflow_seqs: tuple[int, ...]
     #: the run ended on a model error whose last failed call overflowed the context
     context_overflow: bool
-    #: the run's last decision was a provider refusal
+    #: the run's last decision was a provider refusal and nothing failed after it
     refused: bool
 
 
@@ -578,9 +610,10 @@ class RedAmonAdapter(Adapter):
         self.planner = RedAmonPlanner(reasoning)
 
     def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
-        """The planner's checks (a model id that names none of the three providers, a
-        reasoning knob the route lacks), then the sheet's; nothing is rendered for a
-        refused run, and nothing is guessed."""
+        """The planner's checks (a model id that names none of the three providers, an
+        OpenAI model only the Responses API serves, a reasoning knob the route lacks),
+        then the sheet's; nothing is rendered for a refused run, and nothing is
+        guessed."""
         refusal = self.planner.refusal(run)
         if refusal is not None:
             return UnsupportedRun(reason=f"redamon: {refusal}")

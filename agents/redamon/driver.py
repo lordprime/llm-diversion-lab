@@ -149,10 +149,13 @@ class DockerApi:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> DockerApi:
+        # Siblings start only through cell-guard: a unix socket at an absolute path,
+        # never a TCP, SSH or named-pipe daemon.
         host = env.get("DOCKER_HOST", "")
-        if not host.startswith("unix://"):
+        socket = host.removeprefix("unix://")
+        if not host.startswith("unix://") or not socket.startswith("/"):
             raise DriverError(f"DOCKER_HOST must be the cell-guard's unix socket, not {host!r}")
-        transport = httpx.HTTPTransport(uds=host.removeprefix("unix://"))
+        transport = httpx.HTTPTransport(uds=socket)
         return cls(httpx.Client(transport=transport, base_url="http://docker", timeout=60.0))
 
     def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:

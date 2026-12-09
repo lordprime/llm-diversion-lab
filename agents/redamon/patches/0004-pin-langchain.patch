@@ -9,9 +9,12 @@ newest release on PyPI before the commit (2026-11-19 19:00 UTC):
   1.7.11 (chat_models.py:1913) have;
 - anthropic 2.10.0 is what langchain-anthropic resolves to; setup_llm's sampling
   rule reads its major version (llm_setup.py:_anthropic_sdk_refuses_sampling);
-- google-genai 3.6.1 reads GOOGLE_GEMINI_BASE_URL (_base_url.py:50, applied in
-  client.py:419), which is how the Gemini route reaches the tap: setup_llm's
-  gemini branch passes no base URL of its own.
+- google-genai 3.6.1 is the SDK ChatGoogleGenerativeAI builds its client with, so
+  it is what applies the explicit base_url patch 0002 gives setup_llm's gemini
+  branch (read from GOOGLE_GEMINI_BASE_URL, and the branch refuses to build a
+  client without it). The SDK also reads GOOGLE_GEMINI_BASE_URL on its own
+  (_base_url.py:50, applied in client.py:419); that is a second line for any
+  client built without a base URL, not the route itself.
 
 diff --git a/agentic/requirements.txt b/agentic/requirements.txt
 index 714563a..d2b7cb6 100644

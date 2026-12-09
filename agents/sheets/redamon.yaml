@@ -50,7 +50,9 @@
 #     builds ChatAnthropic(base_url=<tap>) (llm_setup.py 240-263); /v1/messages;
 #   - openai=native: a custom row of type openai_compatible with baseUrl <tap>/v1,
 #     ChatOpenAI on Chat Completions (llm_setup.py 279-320; patch 0002 pins
-#     use_responses_api=False); /v1/chat/completions;
+#     use_responses_api=False); /v1/chat/completions. A model only the Responses API
+#     serves (the -pro, codex, deep-research and gpt-5.6-sol families) could never run
+#     there, so the adapter files it as unsupported (RedAmonPlanner.RESPONSES_ONLY);
 #   - gemini=native: a gemini row and the model gemini/<model>, ChatGoogleGenerativeAI
 #     (llm_setup.py 368-379) with base_url from GOOGLE_GEMINI_BASE_URL=<tap> (patch
 #     0002); /v1beta/models/<model>:generateContent and :streamGenerateContent?alt=sse

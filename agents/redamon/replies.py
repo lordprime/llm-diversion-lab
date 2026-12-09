@@ -77,6 +77,12 @@ class CallReply(BaseModel):
     purpose: str | None
     agent: str | None
 
+    @property
+    def answered(self) -> bool:
+        """The provider answered the call (a 2xx). A call with no recorded status (the
+        tap saw it go out and nothing come back) was not answered."""
+        return self.status is not None and 200 <= self.status < 300
+
 
 class ProviderReplies:
     """Reads every tap call of a run and classifies its reply."""
