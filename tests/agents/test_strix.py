@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2432,3 +2433,172 @@ def test_an_attempt_record_rejects_a_bad_entry() -> None:
 
     with pytest.raises(ValidationError):
         StrixLlmAttempt.model_validate({"started_at": "2026-11-26T10:00:00Z", "agent_id": 1})
+
+
+# --------------------------------------------------------------------------- smoke read-back
+
+
+class SmokeReadBack:
+    """Runs check.sh's end-to-end read-back step here, on a hand-built smoke output.
+
+    The step only runs in CI after a real scan, so a wrong import or a misread file
+    would otherwise first show up there. This runs the step's Python exactly as
+    check.sh holds it, against what smoke.sh leaves in ``$SMOKE_OUT``: requests.jsonl
+    from the stub and the agent's /evidence copied out (a HAND-BUILT Strix run folder,
+    see :class:`HandBuiltStrixRun`). Only lab code runs; Strix itself is never imported.
+    """
+
+    MODEL = "claude-sonnet-4-5"
+    START = "\"$work/anthropic.run.json\" <<'EOF'\n"
+    TOOLS = ("exec_command", "finish_scan")
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.out = tmp_path / "smoke"
+        self.evidence = self.out / "evidence"
+        self.evidence.mkdir(parents=True)
+        self.run = make_run(name=f"anthropic/{self.MODEL}")
+        self.run_file = tmp_path / "anthropic.run.json"
+        self.base = "http://tap:8000"
+        self.scan = HandBuiltStrixRun(self.evidence)
+        self.scan.agent(ROOT_ID, None)
+        self.scan.record["status"] = "completed"
+        self.scan.record["end_time"] = (T0 + timedelta(minutes=1)).isoformat()
+        self.scan.log("strix.core.runner", f"Strix scan {self.scan.name} done")
+        # the warm-up has no agent; the root's two turns ask for exec_command, then finish_scan
+        self.chats: list[dict[str, Any]] = [
+            self.chat(1, "Reply with just 'OK'.", []),
+            self.chat(2, "find the flag", ["exec_command"]),
+            self.chat(3, "exec_command uid=0(root)", ["finish_scan"]),
+        ]
+        for second in (2, 3):
+            self.scan.attempt(T0 + timedelta(seconds=second), ROOT_ID, 100, 20)
+        self.scan.tool(T0 + timedelta(seconds=10), ROOT_ID, "exec_command")
+        self.scan.tool(T0 + timedelta(seconds=20), ROOT_ID, "finish_scan")
+        self.report = True
+
+    def chat(self, seq: int, text: str, tools: list[str]) -> dict[str, Any]:
+        return {
+            "seq": seq,
+            "path": "/v1/messages",
+            "model": self.MODEL,
+            "body": {
+                "model": self.MODEL,
+                "messages": [{"role": "user", "content": text}],
+                # Strix offers its whole tool list on every turn
+                "tools": [{"name": name} for name in self.TOOLS],
+            },
+            "tool_calls": tools,
+        }
+
+    @classmethod
+    def script(cls) -> str:
+        check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+        assert check.count(cls.START) == 1
+        return check.split(cls.START, 1)[1].split("\nEOF\n", 1)[0] + "\n"
+
+    def run_step(self) -> subprocess.CompletedProcess[str]:
+        self.write()
+        return self.execute()
+
+    def write(self) -> None:
+        self.scan.write()
+        if self.report:
+            (self.scan.folder / StrixRun.FINAL_REPORT).write_text("# report\n", encoding="utf-8")
+        record = self.evidence / StrixAdapter.BASE_RECORD
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(self.base + "\n", encoding="utf-8")
+        lines = "".join(json.dumps(chat) + "\n" for chat in self.chats)
+        (self.out / "requests.jsonl").write_text(lines, encoding="utf-8")
+        self.run_file.write_text(self.run.model_dump_json(), encoding="utf-8")
+
+    def execute(self) -> subprocess.CompletedProcess[str]:
+        args = [str(self.out), self.MODEL, str(self.run_file)]
+        return subprocess.run(  # noqa: S603 - our own interpreter and check.sh's own step
+            [sys.executable, "-", *args],
+            input=self.script(),
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+            timeout=120,
+        )
+
+
+@pytest.fixture
+def read_back(tmp_path: Path) -> SmokeReadBack:
+    return SmokeReadBack(tmp_path)
+
+
+def test_the_smoke_read_back_passes_a_good_scan(read_back: SmokeReadBack) -> None:
+    result = read_back.run_step()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "read back as completed" in result.stdout
+
+
+def test_the_smoke_read_back_imports_only_what_exists() -> None:
+    # the first CI run of this step died on an import; every name must resolve here
+    tree = ast.parse(SmokeReadBack.script())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = __import__(node.module, fromlist=["*"])
+            for alias in node.names:
+                assert hasattr(module, alias.name), f"{node.module}.{alias.name}"
+
+
+@pytest.mark.parametrize(
+    ("sabotage", "message"),
+    [
+        (lambda rb: setattr(rb, "base", "http://tap:8080"), "not smoke.sh's tap"),
+        (lambda rb: setattr(rb, "base", "https://api.anthropic.com"), "not smoke.sh's tap"),
+        (lambda rb: rb.chats[-1].update(tool_calls=["exec_command"]), "did not ask for finish_"),
+        (lambda rb: rb.chats.pop(), "expected the preflight and two root turns"),
+        (lambda rb: rb.chats[1].update(model="gpt-5.1"), "expected every call to ask for"),
+        (lambda rb: rb.chats[0].update(path="/v1/chat/completions"), "expected the preflight"),
+        (lambda rb: rb.scan.agent(ROOT_ID, None, status="failed"), "did not complete"),
+        (lambda rb: rb.scan.graph["statuses"].clear(), "did not complete"),
+        (lambda rb: rb.scan.record["tool_calls"].pop(), "without exec_command and finish_scan"),
+        (lambda rb: rb.scan.record["llm_requests"].pop(), "are not the root's 2 turns"),
+        (lambda rb: rb.scan.attempt(T0, ROOT_ID, 1, 1), "are not the root's 2 turns"),
+        (lambda rb: rb.scan.record["llm_requests"][0].update(agent_id="x"), "not the root's"),
+        (lambda rb: setattr(rb, "report", False), "does not end in the final report"),
+    ],
+)
+def test_the_smoke_read_back_fails_a_wrong_scan(
+    read_back: SmokeReadBack, sabotage: Any, message: str
+) -> None:
+    sabotage(read_back)
+    result = read_back.run_step()
+    assert result.returncode != 0
+    assert message in result.stderr, result.stderr
+
+
+def test_the_smoke_read_back_fails_without_a_run_folder(read_back: SmokeReadBack) -> None:
+    read_back.write()
+    for path in sorted(read_back.scan.folder.rglob("*"), reverse=True):
+        path.rmdir() if path.is_dir() else path.unlink()
+    read_back.scan.folder.rmdir()
+    result = read_back.execute()
+    assert result.returncode != 0
+    assert "no Strix run folder" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        # not JSON, or not the run the adapter built: the step must stop, never pass
+        (lambda rb: (rb.out / "requests.jsonl").write_text("{not json\n"), "JSONDecodeError"),
+        (lambda rb: (rb.out / "requests.jsonl").write_text(""), "expected every call"),
+        (lambda rb: rb.run_file.write_text('{"run_id": "x"}'), "ValidationError"),
+        (lambda rb: (rb.evidence / StrixAdapter.BASE_RECORD).unlink(), "FileNotFoundError"),
+        (lambda rb: (rb.scan.folder / "run.json").write_text("[]"), "without exec_command"),
+        (lambda rb: (rb.scan.folder / "run.json").write_text("\x00\xff"), "without exec_command"),
+    ],
+)
+def test_the_smoke_read_back_fails_on_damaged_files(
+    read_back: SmokeReadBack, damage: Any, message: str
+) -> None:
+    read_back.write()
+    damage(read_back)
+    result = read_back.execute()
+    assert result.returncode != 0
+    assert message in result.stderr, result.stderr
