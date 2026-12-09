@@ -23,7 +23,7 @@ from agents.ci.stub_model.replies import (
 )
 from agents.ci.stub_model.script import StubScript
 from agents.ci.stub_model.server import RequestRecorder, StubModel
-from agents.ci.stub_model.verify import RequestLog
+from agents.ci.stub_model.verify import RequestLog, main
 
 SCRIPT = """
 models: [stub-model]
@@ -49,12 +49,18 @@ class Run:
         self.model = StubModel(StubScript.from_yaml(SCRIPT), RequestRecorder(self.stream))
         self.path = tmp_path / "requests.jsonl"
 
-    def send(self, path: str, body: object, method: str = "POST") -> Any:
+    def send(
+        self,
+        path: str,
+        body: object,
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+    ) -> Any:
         if body is None:
             raw = b""
         else:
             raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-        reply = self.model.handle(method, path, {}, raw)
+        reply = self.model.handle(method, path, headers or {}, raw)
         return json.loads(reply.body) if reply.media_type == "application/json" else reply.body
 
     def log(self) -> RequestLog:
@@ -125,6 +131,108 @@ def test_an_oversized_request_on_an_expected_path_is_reported(
         "seq 0 POST /v1/embeddings: answered 413",
         "never called: /v1/embeddings",
     ]
+
+
+# --------------------------------------------------------------------------- one route
+
+KEY = {"X-Api-Key": "sk-ant-fake"}  # names are lowercased and the value masked on record
+CLAUDE = {"model": "claude-sonnet-4-5", "max_tokens": 8, "messages": [USER]}
+
+
+def test_a_run_on_its_route_passes(run: Run) -> None:
+    run.send("/v1/messages", CLAUDE, headers=KEY)
+    run.send("/v1/messages", {**CLAUDE, "stream": True}, headers=KEY)
+    log = run.log()
+    assert log.check(["/v1/messages"], (), ["/v1/messages"], "x-api-key", "claude-sonnet-4-5") == []
+
+
+def test_a_call_off_the_route_fails_even_when_the_stub_refused_it(run: Run) -> None:
+    # the scan-only call a later release could add: answered 404, so --expect alone
+    # would never see it, but the gateway would refuse it in a real cell
+    run.send("/v1/messages", CLAUDE, headers=KEY)
+    run.send("/v1/messages/count_tokens", CLAUDE, headers=KEY)
+    run.send("/v1/models", None, method="GET", headers=KEY)
+    log = run.log()
+    assert log.check(["/v1/messages"]) == []  # what step 2 checked before
+    assert log.check(["/v1/messages"], (), ["/v1/messages"]) == [
+        "seq 1: a request to '/v1/messages/count_tokens', off the route",
+        "seq 2: a request to '/v1/models', off the route",
+    ]
+
+
+def test_several_allowed_paths_are_one_route(run: Run) -> None:
+    streamed = "/v1beta/models/stub-model:streamGenerateContent?alt=sse"
+    body = {"contents": [{"role": "user", "parts": [{"text": "go"}]}]}
+    run.send(GEMINI, body, headers={"x-goog-api-key": "fake"})
+    run.send(streamed, body, headers={"x-goog-api-key": "fake"})
+    allowed = [GEMINI, streamed.split("?")[0]]
+    assert run.log().off_route(allowed, "x-goog-api-key", "stub-model") == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["key=AIza-fake", "alt=sse&key=x", "api_key=x", "API_KEY=x", "%6Bey=x", "x-api-key=1"],
+)
+def test_a_key_in_the_query_string_fails(run: Run, query: str) -> None:
+    run.send(f"/v1/messages?{query}", CLAUDE, headers=KEY)
+    assert run.log().off_route(key_header="x-api-key") == [
+        "seq 0 /v1/messages: a key in the query string"
+    ]
+
+
+@pytest.mark.parametrize("query", ["", "alt=sse", "beta=true", "keyboard=1", "&&=&"])
+def test_a_query_without_a_key_passes(run: Run, query: str) -> None:
+    run.send(f"/v1/messages?{query}" if query else "/v1/messages", CLAUDE, headers=KEY)
+    assert run.log().off_route(key_header="x-api-key") == []
+
+
+def test_a_missing_key_header_fails_and_its_name_is_matched_in_any_case(run: Run) -> None:
+    run.send("/v1/messages", CLAUDE, headers={"Authorization": "Bearer fake"})
+    run.send("/v1/messages", CLAUDE, headers=KEY)
+    log = run.log()
+    assert log.off_route(key_header="X-API-KEY") == ["seq 0 /v1/messages: no X-API-KEY header"]
+    assert log.off_route(key_header="authorization") == [
+        "seq 1 /v1/messages: no authorization header"
+    ]
+
+
+@pytest.mark.parametrize("model", [None, "", "claude-sonnet-4-5 ", "CLAUDE-SONNET-4-5"])
+def test_another_model_fails(run: Run, model: str | None) -> None:
+    body = {**CLAUDE, "model": model} if model is not None else {"max_tokens": 8, "messages": []}
+    run.send("/v1/messages", body, headers=KEY)
+    problems = run.log().off_route(model="claude-sonnet-4-5")
+    assert len(problems) == 1 and problems[0].startswith("seq 0 /v1/messages: asked for model")
+
+
+@pytest.mark.parametrize("headers", [None, [], "x-api-key", 7])
+def test_a_record_whose_headers_are_not_a_mapping_has_no_key_header(run: Run, headers: Any) -> None:
+    run.send("/v1/messages", CLAUDE, headers=KEY)
+    record = json.loads(run.stream.getvalue())
+    record["headers"] = headers
+    run.path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    assert RequestLog.load(run.path).off_route(key_header="x-api-key") == [
+        "seq 0 /v1/messages: no x-api-key header"
+    ]
+
+
+def test_nothing_is_pinned_unless_asked(run: Run) -> None:
+    run.send("/anywhere?key=1", {"model": "other"})
+    assert run.log().off_route() == []
+
+
+def test_the_command_line_pins_the_route(run: Run, capsys: pytest.CaptureFixture[str]) -> None:
+    run.send("/v1/messages", CLAUDE, headers=KEY)
+    run.send("/v1/models", None, method="GET")
+    run.log()
+    args = [str(run.path), "--expect", "/v1/messages"]
+    assert main(args) == 0
+    pinned = ["--only", "/v1/messages", "--key-header", "x-api-key", "--model", "claude-sonnet-4-5"]
+    assert main([*args, *pinned]) == 1
+    err = capsys.readouterr().err
+    assert "verify: seq 1: a request to '/v1/models', off the route" in err
+    assert "verify: seq 1 /v1/models: no x-api-key header" in err
+    assert "verify: seq 1 /v1/models: asked for model None" in err
+    assert "seq 0" not in err
 
 
 # --------------------------------------------------------------------------- round trips

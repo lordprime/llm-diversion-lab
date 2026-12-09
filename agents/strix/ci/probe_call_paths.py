@@ -6,10 +6,11 @@ Runs inside the Strix agent image (``python -I -c "$(cat probe_call_paths.py)"``
 environment the adapter renders, under agents/ci/smoke.sh, where the only reachable
 host is the recording stub model behind the tap. It is never run on a workstation.
 
-A full headless scan cannot run there: Strix starts its Kali sandbox before the first
-agent turn, and the smoke cell has no Docker. So each path of the sheet's
-``model_call_paths`` is driven by the same Strix functions a scan uses, after the same
-``configure_sdk_model_defaults`` that points LiteLLM at the tap:
+check.sh step 2 runs one full headless scan, sandbox and all, but only on the
+Anthropic route, and a short scan never reaches the history compaction or the dedupe
+judge. This probe is there so that every call path runs on every provider route. Each
+path of the sheet's ``model_call_paths`` is driven by the same Strix functions a scan
+uses, after the same ``configure_sdk_model_defaults`` that points LiteLLM at the tap:
 
 * the start-up preflight: ``preflight_model_connection`` (scan_setup.py 103-122);
 * the main agent: the Agents SDK ``Runner`` with ``StrixProvider``, the provider every

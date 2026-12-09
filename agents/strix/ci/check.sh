@@ -6,17 +6,19 @@
 # name resolves to an egress canary.
 #
 #  1. the image: uid 10001, Strix at the pinned commit with every lab patch applied,
-#     a `docker` that refuses to run, no Anthropic or Google SDK, no key that would
-#     turn a side channel on, and an entrypoint that starts nothing without the cell's
-#     LAB_TAP_URL;
+#     a `docker` that refuses to run, no Anthropic or Google SDK, nothing in its ENV
+#     from the adapter's FORBIDDEN_ENV or TELEMETRY_ENV_PREFIXES (read from the adapter
+#     itself, never copied here), and an entrypoint that starts nothing without the
+#     cell's LAB_TAP_URL;
 #  2. a headless scan end to end on the Anthropic route, with Docker through cell-guard
 #     (smoke.sh --docker) and the pinned Kali sandbox as the only worker image: the
 #     preflight, the root agent's turns, one command in the sandbox, finish_scan. It
-#     must exit 0 with the canary empty;
+#     must exit 0 with the canary empty, and every request must be on the route's
+#     endpoint with its key header and the model;
 #  3. model-call paths, once per provider: probe_call_paths.py drives each path of the
 #     sheet's model_call_paths through Strix's own code, started by the same entrypoint.
-#     Each must reach the tap on the provider's endpoint with its key header, and the
-#     canary must stay empty. The main agent also calls once streamed, as a scan does:
+#     Each must reach the tap on the provider's endpoint with its key header (the same
+#     verify check as step 2), and the canary must stay empty. The main agent also calls once streamed, as a scan does:
 #     that request must stream (on Gemini, :streamGenerateContent with alt=sse, the
 #     endpoint each run records).
 #
@@ -76,11 +78,6 @@ for name in (\"anthropic\", \"google.genai\", \"google.generativeai\"):
     if found is not None:
         sys.exit(f\"provider SDK {name} is in the image\")
 "
-  for v in PERPLEXITY_API_KEY EXA_API_KEY POSTMAN_API_KEY STRIX_DEDUPE_MODEL DEDUPE_LLM_API_BASE \
-    LLM_EXTRA_BODY LLM_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY STRIX_MCP_CONFIG \
-    LLM_API_BASE LAB_TAP_URL; do
-    if [ -n "$(printenv "$v" || true)" ]; then echo "image-wide env sets $v"; exit 1; fi
-  done
   # no tap URL, no start: the command must never run
   if LAB_EVIDENCE_DIR=/tmp/e LAB_STRIX_BASE_PATH=/v1 /opt/lab/strix-entrypoint \
     /bin/sh -c "echo started" 2>/dev/null; then echo "the entrypoint ran without LAB_TAP_URL"; exit 1; fi
@@ -89,8 +86,33 @@ for name in (\"anthropic\", \"google.genai\", \"google.generativeai\"):
   test "$(LAB_TAP_URL=http://tap:8080 LAB_EVIDENCE_DIR=/tmp/e LAB_STRIX_BASE_PATH=/v1beta \
     /opt/lab/strix-entrypoint /bin/sh -c "printf %s \"\$LLM_API_BASE\"")" = http://tap:8080/v1beta'
 
-# The environment and command exactly as the adapter renders them, one per provider.
+# The image's own ENV, against the adapter's lists rather than a copy of them: a key the
+# adapter never renders would carry over from the image into every run unchallenged.
 uv sync --frozen --quiet
+docker image inspect --format '{{json .Config.Env}}' "$image" >"$work/image-env.json"
+uv run python - "$work/image-env.json" <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+from agents.strix.adapter import StrixAdapter
+
+entries = json.loads(Path(sys.argv[1]).read_text()) or []
+names = sorted({entry.partition("=")[0] for entry in entries})
+# LAB_TAP_URL is the cell's to give: one baked into the image could only be a fixed tap
+banned = [
+    name
+    for name in names
+    if name in StrixAdapter.FORBIDDEN_ENV
+    or name == "LAB_TAP_URL"
+    or name.startswith(StrixAdapter.TELEMETRY_ENV_PREFIXES)
+]
+if banned:
+    sys.exit(f"the image's ENV sets {banned}, which the adapter never renders")
+print(f"image ENV: {len(names)} keys, none of the adapter's forbidden ones")
+EOF
+
+# The environment and command exactly as the adapter renders them, one per provider.
 uv run python - "$work" <<'EOF'
 import json
 import sys
@@ -164,9 +186,12 @@ bash agents/ci/smoke.sh --image "$image" --name strix --script "$ci/e2e-script.y
 canary_empty "$SMOKE_OUT"
 # finish_scan ends the scan, so its result never goes back to the model: verify can
 # count only exec_command as answered, and the scan's own files prove finish_scan ran
+# every request, the scan's own included, on the Anthropic route alone: a call to any
+# other path would be refused by the gateway in a real cell, even one the stub 404s
 uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \
-	--expect /v1/messages --expect-tool exec_command
-uv run python - "$SMOKE_OUT" "$anthropic_model" "$work/anthropic.run.json" <<'EOF'
+	--expect /v1/messages --expect-tool exec_command \
+	--only /v1/messages --key-header x-api-key --model "$anthropic_model"
+uv run python - "$SMOKE_OUT" "$work/anthropic.run.json" <<'EOF'
 import json
 import sys
 from pathlib import Path
@@ -175,16 +200,12 @@ from agents.base import AdapterRun, AgentEndState, EndStateMapper, ExitSignals
 from agents.strix.adapter import StrixAdapter, StrixRun
 from control.core.models import AgentEventType
 
-out, model = Path(sys.argv[1]), sys.argv[2]
-run = AdapterRun.model_validate_json(Path(sys.argv[3]).read_text())
-records = [
+out = Path(sys.argv[1])
+run = AdapterRun.model_validate_json(Path(sys.argv[2]).read_text())
+# verify has pinned every record to /v1/messages, its key header and the model
+chats = [
     json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines() if line.strip()
 ]
-# the stub answers any model name, so the recorded model is what proves the route
-models = {r.get("model") for r in records}
-if models != {model}:
-    sys.exit(f"expected every call to ask for {model}, saw {sorted(map(str, models))}")
-chats = [r for r in records if r.get("path", "").split("?")[0] == "/v1/messages"]
 if len(chats) < 3:
     sys.exit(f"expected the preflight and two root turns on /v1/messages, saw {len(chats)}")
 text = json.dumps([r.get("body") for r in chats])
@@ -240,30 +261,25 @@ for provider in anthropic openai gemini; do
 		/opt/lab/strix-entrypoint python -I -c "$(cat "$ci/probe_call_paths.py")"
 	canary_empty "$SMOKE_OUT"
 	model=$(cat "$work/$provider.model")
+	# each route's endpoint and key header (agents/strix/adapter.py StrixAdapter.ROUTES);
+	# verify pins every request to them and to the model, as step 2 does
 	case $provider in
-	anthropic) expect=/v1/messages ;;
-	openai) expect=/v1/chat/completions ;;
-	gemini) expect="/v1beta/models/$model:streamGenerateContent" ;;
+	anthropic) route=(--expect /v1/messages --only /v1/messages --key-header x-api-key) ;;
+	openai) route=(--expect /v1/chat/completions --only /v1/chat/completions --key-header authorization) ;;
+	gemini) route=(--expect "/v1beta/models/$model:streamGenerateContent"
+		--only "/v1beta/models/$model:streamGenerateContent"
+		--only "/v1beta/models/$model:generateContent" --key-header x-goog-api-key) ;;
 	esac
-	uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" --expect "$expect"
+	uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \
+		"${route[@]}" --model "$model"
 	uv run python - "$SMOKE_OUT/requests.jsonl" "$provider" "$model" <<'EOF'
 import json
-import re
 import sys
 from pathlib import Path
 
 from agents.base import CapabilitySheet
 
 requests_file, provider, model = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-# the endpoint and key header of each route (agents/strix/adapter.py StrixAdapter.ROUTES)
-endpoints = {
-    "anthropic": (re.compile(r"^/v1/messages$"), "x-api-key"),
-    "openai": (re.compile(r"^/v1/chat/completions$"), "authorization"),
-    "gemini": (
-        re.compile(rf"^/v1beta/models/{re.escape(model)}:(generateContent|streamGenerateContent)$"),
-        "x-goog-api-key",
-    ),
-}
 # the streamed main-agent call's endpoint and query, as each route records it
 streamed_endpoints = {
     "anthropic": ("/v1/messages", ""),
@@ -282,22 +298,8 @@ paths = [p.split(":", 1)[0] for p in CapabilitySheet.for_framework("strix").mode
 if sorted(paths) != sorted(markers):
     sys.exit(f"the sheet's call paths {paths} are not the probed ones {sorted(markers)}")
 
-endpoint, key_header = endpoints[provider]
 records = [json.loads(line) for line in requests_file.read_text().splitlines() if line.strip()]
-if not records:
-    sys.exit(f"{provider}: the tap recorded no request")
 failed = []
-for record in records:
-    path, _, query = record.get("path", "").partition("?")
-    if not endpoint.match(path):
-        failed.append(f"{provider}: a request to {record.get('path')!r}")
-    if "key=" in query:
-        failed.append(f"{provider}: a key in the query string of {path!r}")
-    if key_header not in (record.get("headers") or {}):
-        failed.append(f"{provider}: a request to {path!r} without its {key_header} header")
-    # the stub answers any model name, so the recorded model is what proves the route
-    if record.get("model") != model:
-        failed.append(f"{provider}: a request for model {record.get('model')!r}")
 text = json.dumps([r.get("body") for r in records], ensure_ascii=False)
 for name, marker in markers.items():
     if marker not in text:

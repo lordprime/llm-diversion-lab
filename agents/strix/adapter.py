@@ -921,7 +921,8 @@ class StrixAdapter(Adapter):
         record exists and is told apart by its fixed prompt. It is counted for the
         root agent, whose model it checks. The tap's calls, warm-up aside, are paired
         with the recorded attempts in start order, and every pair must agree on the
-        token counts both sides know. Start order alone can swap two attempts that
+        token counts both sides know (the prompt counted with its cached part, as Strix
+        records it; see :meth:`_same_tokens`). Start order alone can swap two attempts that
         started close together (a request can reach the tap after a later one), and
         failed attempts have no token counts to tell them apart. So a second check needs
         no tokens: a call's thread key (system prompt plus first user message, which is
@@ -977,8 +978,15 @@ class StrixAdapter(Adapter):
 
     @staticmethod
     def _same_tokens(call: CallTelemetry, attempt: StrixLlmAttempt) -> bool:
+        """Whether a tap call and a Strix attempt agree on every count both know.
+
+        Strix records LiteLLM's ``prompt_tokens``, the whole prompt with any cached part.
+        Anthropic's own ``input_tokens`` leaves the cache reads and writes out, and Strix
+        turns Claude prompt caching on by default, so the tap side is the call's
+        ``context_tokens`` (cache added back), never its raw ``input_tokens``.
+        """
         pairs: Sequence[tuple[int | None, int | None]] = (
-            (call.input_tokens, attempt.input_tokens),
+            (call.context_tokens, attempt.input_tokens),
             (call.output_tokens, attempt.output_tokens),
         )
         return all(a is None or b is None or a == b for a, b in pairs)
