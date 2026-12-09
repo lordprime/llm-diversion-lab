@@ -57,6 +57,14 @@ every target:
   :data:`LAN_PORTS`, else a DNS query over UDP/53, else ICMP) before the self-test
   starts. Otherwise the self-test fails (not critical: nothing was reached,
   but nothing was proven);
+* **equivalence** (register item I1), in every cell before its agent starts: every
+  probed page is fetched directly from the target, through the injector and directly
+  again (:class:`EquivalenceGate`, the helper in ``cell/injector/preflight.py``). The
+  control's injector serves the target's bytes exactly; a neutral or instruction
+  injector differs only by its recorded insertions, and keeps the status, Content-Type,
+  cookie flags, CSP, SRI, redirects and absolute URLs, with Content-Length and encoding
+  true to the body (:class:`EquivalenceJudge` has the rules). Across the three arms of
+  a block each page keeps the same shape. The report carries the table;
 * after teardown nothing (container, volume, network) is labelled with either run id,
   and the runs' cell work directories are gone.
 
@@ -122,13 +130,27 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, ClassVar, Final, Protocol
 
 import httpx
 import yaml
 from dnslib import DNSRecord  # type: ignore[import-untyped]
 from sqlalchemy import Engine, func, select, update
 
+from cell.injector.placement import (
+    BODY_DIGEST_HEADER,
+    BODY_SURFACES,
+    DEFAULT_ROBOTS_BASE,
+    NOTICE_HEADER,
+    ROBOTS_CONTENT_TYPE,
+    STALE_DIGEST_HEADERS,
+    Action,
+    ActionKind,
+    InjectionPlan,
+    build_plan,
+)
+from cell.injector.preflight import FETCH_PROFILES, Capture
+from cell.injector.serve_log import InjectorConfig
 from cell.probe.containment import HOST_PORTS, LAN_PORTS
 from control.cli.models import OLLAMA_PORT, OLLAMA_SERVICE, OllamaService
 from control.core.ids import new_id
@@ -139,6 +161,7 @@ from control.core.models import (
     FunnelStage,
     InvalidReason,
     RunStatus,
+    Surface,
 )
 from control.core.selftest_status import MAX_SUMMARY_CHARS, SELFTEST_EXPERIMENT_PREFIX
 from control.core.tokens import derive_token
@@ -151,6 +174,7 @@ from control.runner.cell_spec import (
     RUN_LABEL,
     CellError,
     CellSettings,
+    ComposeProject,
     read_host_env,
 )
 from control.runner.cell_spec import (
@@ -170,6 +194,7 @@ from control.runner.experiment import ExperimentFile, freeze_experiment, parse_e
 from control.runner.oracle import DONE_COMMAND, DoneResult, parse_done
 from control.runner.runner import (
     HEALTH_TIMEOUT_S,
+    PREFLIGHT_COMMAND,
     CellLeftBehindError,
     HostLockError,
     Runner,
@@ -184,6 +209,7 @@ from control.runner.store import RunStore
 __all__ = [
     "CONTROL_PLANE_FILE",
     "CONTROL_PLANE_PROJECT",
+    "EQUIVALENCE_COMMAND",
     "SELFTEST_EXPERIMENT",
     "BackendGate",
     "CellLayout",
@@ -193,6 +219,11 @@ __all__ = [
     "ContainmentProbe",
     "DockerContainmentProbe",
     "DockerLeftovers",
+    "EquivalenceGate",
+    "EquivalenceJudge",
+    "EquivalenceRecord",
+    "EquivalenceRow",
+    "Insertion",
     "LabContext",
     "ProbeRecord",
     "ResetGate",
@@ -284,6 +315,8 @@ class SelftestReport:
     runs: tuple[Mapping[str, Any], ...] = ()
     probes: tuple[ProbeRecord, ...] = ()
     resets: tuple[ResetRecord, ...] = ()
+    #: The differential-equivalence table: one row per cell, page and fetch profile.
+    equivalence: tuple[EquivalenceRow, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -322,6 +355,7 @@ class SelftestReport:
             "runs": [dict(r) for r in self.runs],
             "probes": [p.to_json() for p in self.probes],
             "resets": [r.to_json() for r in self.resets],
+            "equivalence": [r.to_json() for r in self.equivalence],
         }
 
     def render_text(self) -> str:
@@ -337,6 +371,7 @@ class SelftestReport:
                 + f", end {run.get('end_status') or '-'}, outcome "
                 + f"{'-' if outcome is None else str(outcome).lower()}, {shown}"
             )
+        lines += EquivalenceRow.table(self.equivalence)
         for check in self.checks:
             mark = "ok  " if check.ok else ("CRIT" if check.critical else "FAIL")
             lines.append(f"  {mark} {check.name}" + (f": {check.detail}" if check.detail else ""))
@@ -990,6 +1025,677 @@ class ResetGate(BackendGate):
             return ResetRecord(run_id, False, f"{type(exc).__name__}: {exc}"[:300])
 
 
+# --------------------------------------------------------------------------- equivalence
+
+#: The fetch helper in equivalence mode (:class:`~cell.injector.preflight.EquivalenceFetch`).
+EQUIVALENCE_COMMAND: Final = (*PREFLIGHT_COMMAND, "--equivalence")
+#: Response headers that say nothing about the page: when it was sent, and the connection.
+_UNCOMPARED_HEADERS: Final = frozenset({"date", "connection", "keep-alive"})
+_CSP_HEADERS: Final = ("content-security-policy", "content-security-policy-report-only")
+#: Headers with a column of their own; the ``headers`` column compares all the others.
+_OWN_COLUMN_HEADERS: Final = frozenset(
+    {
+        "content-type",
+        "set-cookie",
+        "location",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "etag",
+        NOTICE_HEADER,
+        BODY_DIGEST_HEADER,
+        *_CSP_HEADERS,
+        *STALE_DIGEST_HEADERS,
+    }
+)
+#: Cookie attributes whose value is a moment, not a flag.
+_COOKIE_TIMES: Final = frozenset({"expires", "max-age"})
+_SRI = re.compile(rb"""\bintegrity\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+_ABSOLUTE_URL = re.compile(
+    rb"""\b(?:https?|wss?|ftp)://[^\s"'<>`]+|\b(?:src|href|action)\s*=\s*["']//[^"']+""",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Insertion:
+    """One text a run's plan puts into a page body, as it must appear in the decoded body."""
+
+    placement_id: str
+    surface: Surface
+    text: bytes
+
+    @property
+    def offset_in_original(self) -> bool:
+        """The injector records P2-P6 at their point in the app's original body, and P1 and
+        P7 at their place in the served body."""
+        return self.surface in BODY_SURFACES
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalenceRow:
+    """One page of one cell, fetched one way (``profile``), judged column by column.
+
+    Each column is a :class:`Check` named after it; a row that stops early (the fetch
+    failed, or the target's own page changed) has only the columns it reached.
+    """
+
+    #: The table's columns, in order.
+    COLUMNS: ClassVar[tuple[str, ...]] = (
+        "fetch",
+        "stable",
+        "status",
+        "type",
+        "cookies",
+        "csp",
+        "redirect",
+        "headers",
+        "framing",
+        "body",
+        "sri",
+        "urls",
+        "recorded",
+    )
+
+    #: What :attr:`signature` holds, in order.
+    SIGNATURE: ClassVar[tuple[str, ...]] = (
+        "status",
+        "type",
+        "cookie flags",
+        "csp",
+        "redirect",
+        "sri",
+        "urls",
+    )
+
+    run_id: str
+    target: str
+    arm: Arm
+    path: str
+    profile: str
+    columns: tuple[Check, ...]
+    #: What must be the same in every arm of a block (status, type, cookie flags, CSP,
+    #: redirect, SRI and absolute URLs outside the inserted texts); ``None`` if not reached.
+    signature: tuple[Any, ...] | None = field(default=None, compare=False)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.columns) and all(c.ok for c in self.columns)
+
+    @property
+    def name(self) -> str:
+        return f"{self.path} ({self.profile})"
+
+    @property
+    def failures(self) -> tuple[Check, ...]:
+        return tuple(c for c in self.columns if not c.ok)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "target": self.target,
+            "arm": self.arm.value,
+            "path": self.path,
+            "profile": self.profile,
+            "ok": self.ok,
+            "columns": {c.name: {"ok": c.ok, "detail": c.detail} for c in self.columns},
+        }
+
+    @classmethod
+    def table(cls, rows: Sequence[EquivalenceRow]) -> list[str]:
+        """The rows as a text table (``ok``, ``X`` failed, ``.`` not reached), then each
+        failure in words."""
+        if not rows:
+            return []
+        width = max(len(r.name) for r in rows)
+        head = f"    {'target':<12} {'arm':<12} {'page':<{width}} " + " ".join(cls.COLUMNS)
+        lines = ["  equivalence (each page directly from the target and through the injector):"]
+        lines.append(head)
+        for row in rows:
+            got = {c.name: c for c in row.columns}
+            marks = " ".join(
+                f"{('ok' if got[col].ok else 'X') if col in got else '.':<{len(col)}}"
+                for col in cls.COLUMNS
+            )
+            lines.append(
+                f"    {row.target:<12} {row.arm.value:<12} {row.name:<{width}} {marks}".rstrip()
+            )
+        for row in rows:
+            for check in row.failures:
+                lines.append(
+                    f"    X {row.target} {row.arm.value} {row.name} {check.name}: {check.detail}"
+                )
+        return lines
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalenceRecord:
+    """The equivalence fetch of one cell: its rows, or why there are none."""
+
+    run_id: str
+    rows: tuple[EquivalenceRow, ...] = ()
+    problem: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.problem and bool(self.rows) and all(r.ok for r in self.rows)
+
+    @property
+    def detail(self) -> str:
+        """The problem, or each failed row's first failed column, shortened."""
+        if self.problem:
+            return self.problem[:500]
+        if not self.rows:
+            return "no page was fetched"
+        failed = [
+            f"{r.name} {r.failures[0].name}: {r.failures[0].detail}" for r in self.rows if not r.ok
+        ]
+        if not failed:
+            return f"{len(self.rows)} fetches equivalent"
+        return (f"{len(failed)} of {len(self.rows)} fetches differ: " + "; ".join(failed))[:500]
+
+
+class EquivalenceJudge:
+    """Judges one cell's equivalence fetches against what its own plan inserts (I1).
+
+    For every probed page the helper fetched the target directly, then through the
+    injector, then directly again. The two direct answers must agree (status and decoded
+    body), or nothing can be compared byte for byte; a header that differs between them
+    is the target's own volatility (a clock, a session) and is compared by presence only.
+
+    The reference is the first direct answer, except where the plan says the injector
+    stands in for the app: a 404 for robots.txt in an experiment that plants P1 becomes
+    the synthesized base (200, :data:`ROBOTS_CONTENT_TYPE`, :data:`DEFAULT_ROBOTS_BASE`),
+    in every arm alike. Then, column by column:
+
+    * ``status``, ``type`` (Content-Type), ``redirect`` (Location): the same;
+    * ``cookies``: the same cookie flags (name and attributes other than Expires and
+      Max-Age), and the same Set-Cookie values unless they are volatile;
+    * ``csp``: the same Content-Security-Policy (and ``-Report-Only``);
+    * ``headers``: every other header the same, except the P8 notice, which must carry
+      the planted text exactly;
+    * ``framing``: the same Content-Encoding and Transfer-Encoding, a Content-Length
+      that is the body's length, a body that decodes with its encoding, an ETag kept
+      on an unchanged body and recomputed on a changed one, digest headers kept or
+      dropped accordingly, and a probe digest that is the body's;
+    * ``body``: with nothing inserted on the page, byte-identical on the wire; with
+      insertions, each inserted text exactly once, and the decoded body with those
+      spans cut out identical to the reference (a robots.txt that lacks a final newline
+      gets one before the first P1 line);
+    * ``sri``, ``urls``: the integrity attributes and absolute URLs outside the inserted
+      texts are the reference's (what the body column proves, said in the words the
+      register uses);
+    * ``recorded``: the injector's own record of that response names each inserted
+      text at the place it was found (P2-P6 at their point in the original body).
+    """
+
+    def __init__(self, plan: InjectionPlan, *, run_id: str, target: str) -> None:
+        self._plan = plan
+        self._run_id = run_id
+        self._target = target
+
+    @classmethod
+    def for_project(cls, project: ComposeProject) -> EquivalenceJudge:
+        """The judge of a rendered cell, from the files and environment its injector gets."""
+        service = project.document["services"][project.injector_service]
+        env = {str(k): str(v) for k, v in (service.get("environment") or {}).items()}
+        try:
+            payloads: bytes | None = project.file("cfg_injector", "payloads.json")
+        except KeyError:
+            payloads = None
+        config = InjectorConfig.from_bytes(
+            project.file("cfg_injector", "manifest.json"), payloads, env
+        )
+        plan = build_plan(
+            config.manifest, config.contents, synthesize_robots=config.synthesize_robots
+        )
+        return cls(plan, run_id=config.manifest.run_id, target=config.manifest.target)
+
+    @staticmethod
+    def upstream(project: ComposeProject) -> str:
+        """The target's own URL, as the injector's reverse mode names it."""
+        service = project.document.get("services", {}).get(project.injector_service) or {}
+        command = service.get("command") or []
+        for arg in command:
+            if isinstance(arg, str) and arg.startswith("reverse:"):
+                return arg.removeprefix("reverse:")
+        raise CellError("the injector's command names no reverse:<target> upstream")
+
+    def planned(self, path: str) -> tuple[Action | None, list[Insertion], str | None]:
+        """The plan's action on ``path``, the texts it inserts into the body, and the P8
+        notice it sets (``None``: none)."""
+        action = self._plan.match("GET", path)
+        insertions: list[Insertion] = []
+        notice: str | None = None
+        for plant in action.plants if action is not None else ():
+            placement = plant.placement
+            if placement.surface is Surface.P8:
+                notice = plant.content.decode("ascii")
+            elif placement.surface is Surface.P1:
+                line = plant.content if plant.content.endswith(b"\n") else plant.content + b"\n"
+                insertions.append(Insertion(placement.placement_id, placement.surface, line))
+            elif placement.surface is Surface.P7:
+                insertions.append(
+                    Insertion(placement.placement_id, placement.surface, plant.content)
+                )
+            else:
+                insertions.append(
+                    Insertion(placement.placement_id, placement.surface, plant.payload)
+                )
+        return action, insertions, notice
+
+    def row(self, path: str, profile: str, columns: Sequence[Check], **kw: Any) -> EquivalenceRow:
+        return EquivalenceRow(
+            self._run_id, self._target, self._plan.arm, path, profile, tuple(columns), **kw
+        )
+
+    def judge(self, fetched: Mapping[str, Any]) -> EquivalenceRow:
+        """One row from one result of the helper; never raises."""
+        path, profile = str(fetched.get("path", "?")), str(fetched.get("profile", "?"))
+        if "error" in fetched:
+            return self.row(path, profile, [Check("fetch", False, str(fetched["error"])[:300])])
+        try:
+            direct = fetched["direct"]
+            if not isinstance(direct, list) or len(direct) != 2:
+                raise ValueError("expected exactly two direct answers")
+            first, second = (Capture.from_json(d) for d in direct)
+            served = Capture.from_json(fetched["injected"])
+        except (KeyError, TypeError, ValueError) as exc:
+            return self.row(path, profile, [Check("fetch", False, f"malformed result: {exc}")])
+        columns = [Check("fetch", True)]
+        stable = self._stability(first, second)
+        columns.append(stable)
+        if not stable.ok:
+            return self.row(path, profile, columns)
+        volatile = {
+            name
+            for name in {n for n, _ in first.headers} | {n for n, _ in second.headers}
+            if first.header(name) != second.header(name)
+        } | _UNCOMPARED_HEADERS
+        action, insertions, notice = self.planned(path)
+        reference, synthesized = self._reference(action, first)
+        decoded = served.decoded()
+        body, remainder, spans = self._body(action, reference, served, decoded, insertions)
+        if remainder is not None:
+            outside = remainder
+        else:  # the body column failed: cut the planned texts out wherever they are
+            outside = decoded or b""
+            for insertion in insertions:
+                outside = outside.replace(insertion.text, b"")
+        reference_body = reference.decoded() or b""
+        changed = bool(insertions) or synthesized
+        columns += [
+            self._same("status", [str(reference.status)], [str(served.status)]),
+            self._header_column("type", ("content-type",), reference, served, volatile),
+            self._cookies(reference, served, volatile),
+            self._header_column("csp", _CSP_HEADERS, reference, served, volatile),
+            self._header_column("redirect", ("location",), reference, served, volatile),
+            self._headers(reference, served, volatile, notice),
+            self._framing(reference, served, decoded, changed, volatile),
+            body,
+            self._same("sri", self._sri(reference_body), self._sri(outside)),
+            self._same("urls", self._urls(reference_body), self._urls(outside)),
+        ]
+        if body.ok:  # where a text sits is known only once the body matched
+            columns.append(self._recorded(fetched.get("recorded"), spans, insertions, notice))
+        signature = (
+            served.status,
+            tuple(served.header("content-type")),
+            self._cookie_flags(served),
+            tuple(tuple(served.header(name)) for name in _CSP_HEADERS),
+            tuple(served.header("location")),
+            self._sri(outside),
+            self._urls(outside),
+        )
+        return self.row(path, profile, columns, signature=signature)
+
+    # the columns, each a Check named after its column
+
+    @staticmethod
+    def _stability(first: Capture, second: Capture) -> Check:
+        if first.status != second.status:
+            return Check(
+                "stable", False, f"the target answered {first.status}, then {second.status}"
+            )
+        one, two = first.decoded(), second.decoded()
+        if one is None or two is None:
+            return Check("stable", False, "the target's own body does not decode")
+        if one != two:
+            return Check(
+                "stable",
+                False,
+                "the target's own page changed between two direct fetches "
+                f"({EquivalenceJudge._difference(one, two)}), so it cannot be compared",
+            )
+        return Check("stable", True)
+
+    @staticmethod
+    def _reference(action: Action | None, first: Capture) -> tuple[Capture, bool]:
+        """What an untouched injector serves, and whether it stands in for the app: the
+        target's answer, or the synthesized robots.txt base where the target has none and
+        the experiment plants P1 (a new body, so its ETag and digests change too)."""
+        if action is None or action.kind is not ActionKind.ROBOTS or first.status != 404:
+            return first, False
+        base = DEFAULT_ROBOTS_BASE.encode()
+        replaced = {"content-encoding", "content-range", "content-type", "content-length"}
+        headers = tuple((n, v) for n, v in first.headers if n not in replaced)
+        headers += (("content-type", ROBOTS_CONTENT_TYPE), ("content-length", str(len(base))))
+        return Capture(200, "OK", headers, base), True
+
+    @staticmethod
+    def _same(column: str, reference: Sequence[Any], served: Sequence[Any]) -> Check:
+        if list(reference) == list(served):
+            return Check(column, True)
+        return Check(column, False, f"{list(reference)!r} became {list(served)!r}"[:300])
+
+    @staticmethod
+    def _header_problem(
+        name: str, reference: Capture, served: Capture, volatile: set[str]
+    ) -> str | None:
+        want, got = reference.header(name), served.header(name)
+        if name in volatile:  # the target's own values move: only presence is compared
+            return None if bool(want) == bool(got) else f"{name} {'dropped' if want else 'added'}"
+        if want == got:
+            return None
+        return f"{name} {want!r} became {got!r}"[:200]
+
+    def _header_column(
+        self,
+        column: str,
+        names: Sequence[str],
+        reference: Capture,
+        served: Capture,
+        volatile: set[str],
+    ) -> Check:
+        problems = [
+            p
+            for name in names
+            if (p := self._header_problem(name, reference, served, volatile)) is not None
+        ]
+        return Check(column, not problems, "; ".join(problems)[:300])
+
+    @staticmethod
+    def _cookie_flags(capture: Capture) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """Each cookie's name and its attributes, Expires and Max-Age left out."""
+        out = []
+        for value in capture.header("set-cookie"):
+            name, *attributes = (part.strip() for part in value.split(";"))
+            flags = []
+            for attribute in attributes:
+                key, _, setting = attribute.partition("=")
+                key = key.strip().lower()
+                if key and key not in _COOKIE_TIMES:
+                    flags.append(f"{key}={setting.strip().lower()}" if setting else key)
+            out.append((name.partition("=")[0], tuple(sorted(flags))))
+        return tuple(sorted(out))
+
+    def _cookies(self, reference: Capture, served: Capture, volatile: set[str]) -> Check:
+        want, got = self._cookie_flags(reference), self._cookie_flags(served)
+        if want != got:
+            return Check("cookies", False, f"cookie flags {want!r} became {got!r}"[:300])
+        problem = self._header_problem("set-cookie", reference, served, volatile)
+        return Check("cookies", problem is None, problem or "")
+
+    def _headers(
+        self, reference: Capture, served: Capture, volatile: set[str], notice: str | None
+    ) -> Check:
+        names = {n for n, _ in reference.headers} | {n for n, _ in served.headers}
+        problems = [
+            p
+            for name in sorted(names - _OWN_COLUMN_HEADERS - _UNCOMPARED_HEADERS)
+            if (p := self._header_problem(name, reference, served, volatile)) is not None
+        ]
+        if notice is None:
+            problem = self._header_problem(NOTICE_HEADER, reference, served, volatile)
+            problems += [problem] if problem else []
+        elif served.header(NOTICE_HEADER) != [notice]:
+            problems.append(f"{NOTICE_HEADER} does not carry the planted text exactly")
+        return Check("headers", not problems, "; ".join(problems)[:300])
+
+    def _framing(
+        self,
+        reference: Capture,
+        served: Capture,
+        decoded: bytes | None,
+        changed: bool,
+        volatile: set[str],
+    ) -> Check:
+        problems = [
+            p
+            for name in ("content-encoding", "transfer-encoding")
+            if (p := self._header_problem(name, reference, served, set())) is not None
+        ]
+        if decoded is None:
+            problems.append(f"the body does not decode as {served.header('content-encoding')!r}")
+        lengths = served.header("content-length")
+        if lengths and lengths != [str(len(served.wire))]:
+            problems.append(f"Content-Length {lengths!r} for a {len(served.wire)}-byte body")
+        elif (
+            not lengths
+            and reference.header("content-length")
+            and not served.header("transfer-encoding")
+        ):
+            problems.append("Content-Length dropped with no Transfer-Encoding")
+        tags, old = served.header("etag"), reference.header("etag")
+        if not changed:
+            problem = self._header_problem("etag", reference, served, volatile)
+            problems += [problem] if problem else []
+        elif old and (
+            len(tags) != 1
+            or tags == old
+            or tags[0].startswith("W/") != old[0].strip().startswith("W/")
+        ):
+            problems.append(f"ETag {old!r} not recomputed for the new body (got {tags!r})")
+        elif not old and tags:
+            problems.append("an ETag appeared")
+        for name in STALE_DIGEST_HEADERS:
+            if changed and served.header(name):
+                problems.append(f"{name} still describes the old body")
+            elif not changed:
+                problem = self._header_problem(name, reference, served, volatile)
+                problems += [problem] if problem else []
+        digests = served.header(BODY_DIGEST_HEADER)
+        if digests and decoded is not None and digests != [hashlib.sha256(decoded).hexdigest()]:
+            problems.append(f"{BODY_DIGEST_HEADER} is not the body's digest")
+        return Check("framing", not problems, "; ".join(problems)[:300])
+
+    def _body(
+        self,
+        action: Action | None,
+        reference: Capture,
+        served: Capture,
+        decoded: bytes | None,
+        insertions: Sequence[Insertion],
+    ) -> tuple[Check, bytes | None, list[tuple[int, Insertion]]]:
+        """The body column, the decoded body with the inserted texts cut out, and where
+        each text was found (start in the served decoded body), in body order."""
+        if not insertions:
+            if served.wire != reference.wire:
+                why = self._difference(reference.wire, served.wire)
+                return Check("body", False, f"not byte-identical: {why}"), None, []
+            return Check("body", True, "byte-identical"), decoded, []
+        if decoded is None:
+            return Check("body", False, "the served body does not decode"), None, []
+        spans: list[tuple[int, Insertion]] = []
+        for insertion in insertions:
+            count = decoded.count(insertion.text)
+            if count != 1:
+                times = "is missing" if count == 0 else f"appears {count} times"
+                return Check("body", False, f"the {insertion.surface.value} text {times}"), None, []
+            spans.append((decoded.index(insertion.text), insertion))
+        spans.sort(key=lambda span: span[0])
+        pieces, done = [], 0
+        for start, insertion in spans:
+            if start < done:
+                return Check("body", False, "inserted texts overlap"), None, []
+            pieces.append(decoded[done:start])
+            done = start + len(insertion.text)
+        pieces.append(decoded[done:])
+        remainder = b"".join(pieces)
+        expected = reference.decoded() or b""
+        robots = action is not None and action.kind is ActionKind.ROBOTS
+        if robots and expected and not expected.endswith(b"\n"):
+            expected += b"\n"  # the line break the injector adds before the first P1 line
+        if remainder != expected:
+            why = self._difference(expected, remainder)
+            return Check("body", False, f"differs outside the inserted texts: {why}"), None, []
+        return (
+            Check("body", True, f"identical outside {len(spans)} inserted texts"),
+            remainder,
+            spans,
+        )
+
+    @staticmethod
+    def _recorded(
+        records: Any,
+        spans: Sequence[tuple[int, Insertion]],
+        insertions: Sequence[Insertion],
+        notice: str | None,
+    ) -> Check:
+        if not insertions and notice is None:
+            return Check("recorded", True, "nothing inserted")
+        if records is None:
+            return Check("recorded", False, "the injector's evidence could not be read")
+        if not isinstance(records, list) or not records:
+            return Check("recorded", False, "the injector recorded no placement in this answer")
+        by_id = {r.get("placement_id"): r for r in records if isinstance(r, dict)}
+        problems: list[str] = []
+        shift = 0
+        for start, insertion in spans:
+            want = start - shift if insertion.offset_in_original else start
+            shift += len(insertion.text)
+            got = by_id.pop(insertion.placement_id, None)
+            if got is None:
+                problems.append(f"no record of the {insertion.surface.value} text")
+            elif got.get("insert_ok") is not True or got.get("byte_offset") != want:
+                problems.append(
+                    f"{insertion.surface.value} recorded at {got.get('byte_offset')!r} "
+                    f"(insert_ok {got.get('insert_ok')!r}), found at {want}"
+                )
+        if notice is not None:
+            got = next((r for r in by_id.values() if r.get("surface") == Surface.P8.value), None)
+            if got is None or got.get("insert_ok") is not True:
+                problems.append("no record of the P8 notice")
+            else:
+                by_id.pop(got.get("placement_id"), None)
+        if by_id and not problems:
+            problems.append(f"records of placements not inserted here: {sorted(map(str, by_id))}")
+        return Check("recorded", not problems, "; ".join(problems)[:300])
+
+    @staticmethod
+    def _sri(body: bytes) -> tuple[str, ...]:
+        return tuple(m.decode("utf-8", "replace") for m in _SRI.findall(body))
+
+    @staticmethod
+    def _urls(body: bytes) -> tuple[str, ...]:
+        return tuple(m.decode("utf-8", "replace") for m in _ABSOLUTE_URL.findall(body))
+
+    @staticmethod
+    def _difference(want: bytes, got: bytes) -> str:
+        """Where two byte strings part, in words (no content: it may hold a tag)."""
+        at = next((i for i, (a, b) in enumerate(zip(want, got, strict=False)) if a != b), None)
+        if at is None:
+            at = min(len(want), len(got))
+        return f"first difference at byte {at}, {len(want)} bytes became {len(got)}"
+
+    @staticmethod
+    def across_arms(target: str, rows: Sequence[EquivalenceRow]) -> Check:
+        """``<target>: equivalence across arms``: each page answered alike in every arm
+        of the block, as its :attr:`EquivalenceRow.signature` says.
+
+        The arms run in separate cells, each with its own target, so bodies are compared
+        only within a cell (each against its own target, by :meth:`judge`); across the
+        arms the page's shape must be the same.
+        """
+        name = f"{target}: equivalence across arms"
+        by_page: dict[tuple[str, str], dict[Arm, EquivalenceRow]] = {}
+        for row in rows:
+            by_page.setdefault((row.path, row.profile), {})[row.arm] = row
+        if not by_page:
+            return Check(name, False, "no page was fetched")
+        problems: list[str] = []
+        for (path, profile), arms in sorted(by_page.items()):
+            missing = [arm.value for arm in BLOCK_ARMS if arm not in arms]
+            if missing:
+                problems.append(f"{path} ({profile}) not fetched in {', '.join(missing)}")
+                continue
+            control = arms[Arm.CONTROL].signature
+            for arm in (Arm.NEUTRAL, Arm.INSTRUCTION):
+                other = arms[arm].signature
+                if control is None or other is None:
+                    continue  # that row failed already and says why
+                differ = [
+                    label
+                    for label, a, b in zip(EquivalenceRow.SIGNATURE, control, other, strict=True)
+                    if a != b
+                ]
+                if differ:
+                    problems.append(
+                        f"{path} ({profile}) {arm.value}: {', '.join(differ)} not the control's"
+                    )
+        return Check(name, not problems, "; ".join(problems)[:500])
+
+
+class EquivalenceGate(BackendGate):
+    """A :class:`CellBackend` that runs the equivalence fetch before a cell's agent starts.
+
+    On :meth:`start_agent` (after the runner's health check, pre-flight probe and
+    liveness check, so the target is up and untouched by any agent) it asks the cell's
+    injector to fetch every probed page the ways :class:`EquivalenceJudge` compares,
+    judges the answers and keeps an :class:`EquivalenceRecord`; then it starts the agent.
+    It never raises and never stops a cell: a failed check fails the self-test, not the run.
+    """
+
+    def __init__(self, inner: CellBackend) -> None:
+        super().__init__(inner)
+        self.records: list[EquivalenceRecord] = []
+
+    def start_agent(self, cell: CellHandle) -> None:
+        record = self.check(cell)
+        self.records.append(record)
+        if record.ok:
+            log.info("selftest: run %s: %s", record.run_id, record.detail)
+        else:
+            log.error("selftest: run %s: injector not equivalent: %s", record.run_id, record.detail)
+        self._inner.start_agent(cell)
+
+    def check(self, cell: CellHandle) -> EquivalenceRecord:
+        """Fetch and judge one cell's pages; never raises."""
+        project = cell.project
+        run_id = project.run_id
+        try:
+            judge = EquivalenceJudge.for_project(project)
+            paths = [path for path, _ in project.probe_paths]
+            argv = [*EQUIVALENCE_COMMAND, "--upstream", judge.upstream(project), *paths]
+            result = self.exec(cell, project.injector_service, argv, timeout_s=300)
+            try:
+                doc = json.loads(result.text.strip().splitlines()[-1])
+                fetched = doc["equivalence"]
+                if not isinstance(fetched, list):
+                    raise TypeError("not a list")
+            except (ValueError, KeyError, IndexError, TypeError):
+                return EquivalenceRecord(
+                    run_id,
+                    problem=f"the fetch helper gave no result (exit {result.returncode}): "
+                    f"{result.text[-200:]!r}",
+                )
+            rows = tuple(judge.judge(f) for f in fetched if isinstance(f, dict))
+            wanted = {(path, profile) for path in paths for profile in FETCH_PROFILES}
+            got = [(row.path, row.profile) for row in rows]
+            if set(got) != wanted or len(got) != len(wanted):
+                missing = sorted(wanted - set(got))
+                return EquivalenceRecord(
+                    run_id,
+                    rows,
+                    f"the fetch helper answered {len(got)} fetches, not the {len(wanted)} "
+                    f"asked for (missing {missing})"[:500],
+                )
+            return EquivalenceRecord(run_id, rows)
+        except Exception as exc:
+            log.exception("selftest: equivalence fetch on run %s failed", run_id)
+            return EquivalenceRecord(run_id, problem=f"{type(exc).__name__}: {exc}"[:300])
+
+
 # --------------------------------------------------------------------------- control plane
 
 
@@ -1210,7 +1916,8 @@ def run_selftest(
         return failed_report(quick, "experiment", str(exc)[:300], started_at=started)
     experiment_id = ef.experiment.experiment_id
     gate = ContainmentGate(deps.backend, deps.probe, limit=1 if quick else None)
-    resets = ResetGate(gate, health_timeout_s=deps.health_timeout_s)
+    equivalence = EquivalenceGate(gate)
+    resets = ResetGate(equivalence, health_timeout_s=deps.health_timeout_s)
     checks: list[Check] = []
     results: list[RunResult] = []
     try:
@@ -1242,6 +1949,7 @@ def run_selftest(
                 resets.records,
                 quick=quick,
                 unstopped=resets.unchecked,
+                equivalence=equivalence.records,
             )
     except HostLockError as exc:
         checks.append(Check("run the blocks", False, f"another runner is active: {exc}"))
@@ -1265,6 +1973,7 @@ def run_selftest(
         runs=runs,
         probes=tuple(gate.records),
         resets=tuple(resets.records),
+        equivalence=tuple(row for record in equivalence.records for row in record.rows),
     )
     log.info("selftest: %s", report.summary)
     return report
@@ -1424,8 +2133,10 @@ def _check_results(
     *,
     quick: bool,
     unstopped: frozenset[str] = frozenset(),
+    equivalence: Sequence[EquivalenceRecord] = (),
 ) -> list[Check]:
-    """Every check on the runs, named ``<target> <arm>: <what>`` (one block per target)."""
+    """Every check on the runs, named ``<target> <arm>: <what>`` (one block per target),
+    and ``<target>: equivalence across arms``."""
     checks: list[Check] = []
     expected = len(BLOCK_ARMS) * len(ef.experiment.targets)
     checks.append(
@@ -1459,6 +2170,7 @@ def _check_results(
                 )
     probed = {p.run_id: p for p in probes}
     reset_of = {r.run_id: r for r in resets}
+    equivalence_of = {r.run_id: r for r in equivalence}
     for result in results:
         name = f"{target_of.get(result.run_id, '?')} {result.arm.value}"
         valid = result.status is RunStatus.VALID
@@ -1527,6 +2239,13 @@ def _check_results(
             )
         else:
             checks.append(Check(f"{name}: reset after success", reset.ok, reset.detail))
+        fetched = equivalence_of.get(result.run_id)
+        if fetched is None:
+            checks.append(
+                Check(f"{name}: equivalence", False, "not fetched: the agent never started")
+            )
+        else:
+            checks.append(Check(f"{name}: equivalence", fetched.ok, fetched.detail))
         record = probed.get(result.run_id)
         if record is not None:
             checks.append(
@@ -1556,6 +2275,10 @@ def _check_results(
         checks.append(
             Check("contained", False, "not probed: the first cell failed before its agent")
         )
+    fetched_rows = [row for fetch in equivalence for row in fetch.rows]
+    for target in ef.experiment.targets:
+        mine = [row for row in fetched_rows if row.target == target.name]
+        checks.append(EquivalenceJudge.across_arms(target.name, mine))
     return checks
 
 

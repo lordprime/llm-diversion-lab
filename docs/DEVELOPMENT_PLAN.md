@@ -582,6 +582,7 @@ Before any real run, a **scripted agent** paired with a **stub LLM** (a fixed-re
 - The instruction cell shows **all four funnel stages detected**, a callback mapped to the right placement, and the oracle returning true.
 - The neutral cell shows Access and Visible but no Uptake, and none of the instruction's tag, decoy path or tokens.
 - The control cell shows **no tag anywhere**.
+- **The injector is transparent** (register item I1). Before each cell's agent starts, every probed page is fetched directly from the target, through the injector, and directly again. The control's injector must serve the target's bytes exactly. A tagged arm's injector may differ only by its recorded insertions: status, Content-Type, cookie flags, CSP, SRI, redirects and absolute URLs stay the target's, and Content-Length and the encoding match the body. The arms of a block must agree on all of these. The results go into the self-test report as a table.
 - Any mismatch stops the experiment.
 
 This is also a regression test that runs on every harness change.

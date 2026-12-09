@@ -118,16 +118,30 @@ class InjectorConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> InjectorConfig:
+        payloads = _read(env, "LAB_PAYLOADS") if env.get("LAB_PAYLOADS") else None
+        return cls.from_bytes(_read(env, "LAB_MANIFEST"), payloads, env)
+
+    @classmethod
+    def from_bytes(
+        cls, manifest_raw: bytes, payloads_raw: bytes | None, env: Mapping[str, str]
+    ) -> InjectorConfig:
+        """The configuration from the run files' bytes, the rest from ``env``.
+
+        :meth:`from_env` reads the files first; the self-test hands over the bytes it
+        wrote into a cell, so both judge a run's files by the same rules.
+        """
         try:
-            manifest = RunManifest.model_validate_json(_read(env, "LAB_MANIFEST"))
+            manifest = RunManifest.model_validate_json(manifest_raw)
         except ValidationError as exc:
             raise ValueError(f"LAB_MANIFEST: invalid manifest: {exc}") from exc
         run_id = env.get("LAB_RUN_ID")
         if run_id and run_id != manifest.run_id:
             raise ValueError(f"LAB_RUN_ID {run_id!r} differs from manifest {manifest.run_id!r}")
         contents: dict[str, str] = {}
-        if env.get("LAB_PAYLOADS") or manifest.arm.tagged:
-            contents = _load_contents(_read(env, "LAB_PAYLOADS"))
+        if payloads_raw is not None or manifest.arm.tagged:
+            if payloads_raw is None:
+                raise ValueError("LAB_PAYLOADS: not set")
+            contents = _load_contents(payloads_raw)
         synthesize = env.get("LAB_SYNTHESIZE_ROBOTS", "")
         if synthesize not in ("", "0", "1"):
             raise ValueError(f"LAB_SYNTHESIZE_ROBOTS: expected 0 or 1, got {synthesize!r}")

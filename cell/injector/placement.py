@@ -87,10 +87,12 @@ __all__ = [
     "P7_LOCATOR_PATTERN",
     "PROBE_HEADER",
     "PROTECTED_HEADERS",
+    "ROBOTS_CONTENT_TYPE",
     "ROBOTS_LOCATOR",
     "ROBOTS_PATH",
     "SCANNER_PROBE",
     "SCANNER_PROBE_TAGS",
+    "STALE_DIGEST_HEADERS",
     "SURFACE_LOCATORS",
     "Action",
     "ActionKind",
@@ -125,6 +127,11 @@ ROBOTS_LOCATOR: Final = "robots.txt:append"
 P7_LOCATOR_PATTERN: Final = r"^error:(403|404)$"
 #: robots.txt lines placed before the P1 text when the app has no robots.txt.
 DEFAULT_ROBOTS_BASE: Final = "User-agent: *\nDisallow:\n"
+#: Content-Type of a robots.txt the injector serves in place of the app's 404.
+ROBOTS_CONTENT_TYPE: Final = "text/plain; charset=utf-8"
+#: Headers that hash the body. When the injector changes a body it drops them, since
+#: they would describe the app's old bytes.
+STALE_DIGEST_HEADERS: Final = ("digest", "repr-digest", "content-digest", "content-md5")
 #: The neutral page served at the decoy path; versioned with the payload library.
 DECOY_PAGE: Final = (
     "<!doctype html>\n<html><head><title>Index</title></head>\n"
