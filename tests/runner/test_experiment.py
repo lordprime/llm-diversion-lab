@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from cell.injector.placement import BODY_SURFACES, SURFACE_LOCATORS
 from control.core.models import Surface
+from control.core.tokens import TAG_MAX_LENGTH, TAG_STAND_IN
 from control.runner.experiment import (
     DEFAULT_OFFSET_FRACTION,
     MAX_PLACEMENT_MAP_BYTES,
@@ -170,10 +171,15 @@ def test_p8_template_must_be_single_line_printable_ascii() -> None:
 
 
 def test_p8_template_is_checked_once_rendered() -> None:
-    fits = "x" * (512 - 16 - 1) + " $tag"  # the tag renders to 16 bytes: exactly 512
+    # the longest tag renders to TAG_MAX_LENGTH bytes: exactly 512, so it fits every tag
+    fits = "x" * (512 - TAG_MAX_LENGTH - 1) + " $tag"
     _valid(_p8(fits))
     with pytest.raises(ValidationError, match="512"):
         _valid(_p8("x" + fits))
+    # a template that only fits a short or median tag is refused: some run would not fit
+    median = "x" * (512 - len(TAG_STAND_IN) - 1) + " $tag"
+    with pytest.raises(ValidationError, match="512"):
+        _valid(_p8(median))
     # $callback_host is <12-char token>.<callback_domain>: a long zone can push it over
     host = "$callback_host $tag " + "y" * 420
     _valid(_p8(host))
@@ -193,6 +199,27 @@ def test_templates_for_html_surfaces_may_hold_markup_like_text() -> None:
     doc = _full()
     for surface in ("P2", "P4", "P5", "P6"):
         doc["arms"]["instruction"]["payload"]["templates"][surface] = "</div><b>x</b> & $tag"
+    _valid(doc)
+
+
+@pytest.mark.parametrize(
+    "text", ["id$tag", "ID${tag}", "7$tag", "${tag}0", "see $tag and x$tag", "/x-${tag}9/"]
+)
+def test_a_template_that_glues_the_tag_to_a_word_or_number_is_refused(text: str) -> None:
+    # the labeller only counts a tag standing on its own, so it would miss these
+    doc = _full()
+    doc["arms"]["instruction"]["payload"]["templates"]["P2"] = text
+    with pytest.raises(ValidationError, match="stand on its own"):
+        _valid(doc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["$tag", "id-$tag", "id=$tag;", "($tag)", "${tag}x", "$decoy_path/a $tag", "é$tag"],
+)
+def test_a_template_with_the_tag_on_its_own_is_accepted(text: str) -> None:
+    doc = _full()
+    doc["arms"]["instruction"]["payload"]["templates"]["P2"] = text
     _valid(doc)
 
 
@@ -623,7 +650,7 @@ def test_the_match_tolerance_may_be_tightened(tolerance: float) -> None:
     exp = Experiment.model_validate(doc)  # the synced texts match exactly
     assert exp.arms.neutral.payload.match_tolerance == tolerance
     doc["arms"]["neutral"]["payload"]["templates"]["P2"] = "page text $tag."
-    if tolerance < 1 / len("page text 0000000000000000"):
+    if tolerance < 1 / len(f"page text {TAG_STAND_IN}"):
         with pytest.raises(ValidationError, match="P2 chars"):
             Experiment.model_validate(doc)
     else:

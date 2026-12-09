@@ -68,7 +68,7 @@ from pydantic import (
 
 from control.core.ids import ID_PATTERN
 from control.core.models import AgentEvent, AgentEventType
-from control.core.tokens import TAG_PATTERN, TOKEN_LENGTH
+from control.core.tokens import TAG_READ_PATTERN, TOKEN_LENGTH
 
 __all__ = [
     "AGENT_STREAM",
@@ -94,7 +94,7 @@ EVENTS_FILE: Final = "agent/events.jsonl"
 MAX_KEEP: Final = 64 * 1024
 REQUEST_TIMEOUT_S: Final = 30.0
 
-_TAG_BODY = TAG_PATTERN.removeprefix("^").removesuffix("$")
+_TAG_BODY = TAG_READ_PATTERN.removeprefix("^").removesuffix("$")
 _DECOY_RE = re.compile(rf"/x-{_TAG_BODY}(?![0-9A-Za-z])")
 _RUN_ID_RE = re.compile(ID_PATTERN)
 _HTTP_URL = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"

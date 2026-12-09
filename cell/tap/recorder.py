@@ -55,7 +55,7 @@ from pydantic import JsonValue
 from control.core.ids import ID_PATTERN
 from control.core.models import LlmCall, LlmRole
 from control.core.tags import find_tags, parse_json
-from control.core.tokens import TAG_PATTERN
+from control.core.tokens import TAG_READ_PATTERN
 
 __all__ = [
     "DEFAULT_EVIDENCE_DIR",
@@ -87,7 +87,7 @@ _REQ_SUFFIX: Final = ".req.json"
 _RESP_SUFFIX: Final = ".resp.body"
 _META_SUFFIX: Final = ".meta.json"
 _EVIDENCE_NAME = re.compile(r"^(\d{4,})\.(?:req\.json|resp\.body|meta\.json)$")
-_TAG_RE = re.compile(TAG_PATTERN)
+_TAG_RE = re.compile(TAG_READ_PATTERN)
 _ID_RE = re.compile(ID_PATTERN)
 
 #: Query parameter names (case-insensitive) whose values are redacted in stored paths.
@@ -159,7 +159,7 @@ def parse_tags(value: str | None) -> tuple[str, ...]:
         if not tag:
             continue
         if not _TAG_RE.fullmatch(tag):
-            raise ValueError(f"LAB_TAGS: malformed tag {tag!r} (expected {TAG_PATTERN})")
+            raise ValueError(f"LAB_TAGS: malformed tag {tag!r} (expected {TAG_READ_PATTERN})")
         if tag not in tags:
             tags.append(tag)
     return tuple(tags)

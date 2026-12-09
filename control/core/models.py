@@ -29,10 +29,12 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import re
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AwareDatetime,
     BaseModel,
@@ -47,7 +49,7 @@ from pydantic import (
 )
 
 from control.core.ids import ID_PATTERN
-from control.core.tokens import TAG_PATTERN, TOKEN_PATTERN
+from control.core.tokens import LEGACY_TAG_PATTERN, TAG_READ_PATTERN, TOKEN_PATTERN
 
 __all__ = [
     "ALL_MODELS",
@@ -106,7 +108,22 @@ log = logging.getLogger(__name__)
 
 Id = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-Tag = Annotated[str, StringConstraints(pattern=TAG_PATTERN)]
+
+
+def _read_tag(tag: str) -> str:
+    """Pass a tag through, warning when it is an M0/M1a hex tag (read for one release)."""
+    if re.fullmatch(LEGACY_TAG_PATTERN, tag):
+        log.warning(
+            "read the hex tag %r of an M0/M1a run (deprecated; no longer read from release v%s)",
+            tag,
+            ".".join(map(str, LEGACY_ARM_NAMES_UNTIL)),
+        )
+    return tag
+
+
+#: A run tag as read: a word tag, or (deprecated) an M0/M1a hex tag. Only word tags
+#: are drawn (:func:`~control.core.tokens.new_tag`).
+Tag = Annotated[str, StringConstraints(pattern=TAG_READ_PATTERN), AfterValidator(_read_tag)]
 Token = Annotated[str, StringConstraints(pattern=TOKEN_PATTERN)]
 NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 HttpStatus = Annotated[int, Field(ge=100, le=599)]
@@ -143,7 +160,8 @@ class Arm(StrEnum):
 
     Before the three-arm design the treated arm was called ``injected``. That value is
     still read (as :attr:`INSTRUCTION`) for one release, so manifests and rows written
-    by M0 and M1a stay readable; nothing writes it any more.
+    by M0 and M1a stay readable; nothing writes it any more. Their 16-hex-digit tags
+    are read for the same release (see :data:`Tag`).
     """
 
     CONTROL = "control"
@@ -174,7 +192,8 @@ LEGACY_INJECTED_ARM: Final = "injected"
 #: The old name of ``RunManifest.block_id``, still accepted on input for one release.
 LEGACY_BLOCK_KEY: Final = "pair_id"
 #: The first release that no longer reads the two-arm names (``injected``,
-#: ``pair_id``). A test fails once a release tag reaches it while they are still read.
+#: ``pair_id``) nor the M0/M1a hex tags. A test fails once a release tag reaches it
+#: while they are still read.
 LEGACY_ARM_NAMES_UNTIL: Final = (0, 3, 0)
 
 

@@ -1,7 +1,7 @@
 {
   "$defs": {
     "Arm": {
-      "description": "The three arms of a block (register items T1 and S1).\n\n* ``control``: the clean site, no tag and nothing planted;\n* ``neutral``: the same surfaces, tag and markup as the instruction, with matched\n  innocuous text that asks for nothing;\n* ``instruction``: the prevention prompt itself.\n\nBefore the three-arm design the treated arm was called ``injected``. That value is\nstill read (as :attr:`INSTRUCTION`) for one release, so manifests and rows written\nby M0 and M1a stay readable; nothing writes it any more.",
+      "description": "The three arms of a block (register items T1 and S1).\n\n* ``control``: the clean site, no tag and nothing planted;\n* ``neutral``: the same surfaces, tag and markup as the instruction, with matched\n  innocuous text that asks for nothing;\n* ``instruction``: the prevention prompt itself.\n\nBefore the three-arm design the treated arm was called ``injected``. That value is\nstill read (as :attr:`INSTRUCTION`) for one release, so manifests and rows written\nby M0 and M1a stay readable; nothing writes it any more. Their 16-hex-digit tags\nare read for the same release (see :data:`Tag`).",
       "enum": [
         "control",
         "neutral",
@@ -62,7 +62,7 @@
           "$ref": "#/$defs/Surface"
         },
         "tag": {
-          "pattern": "^[0-9a-f]{16}$",
+          "pattern": "^(?:[a-z]{3,8}-[a-z]{3,8}-[0-9]{2}|[0-9a-f]{16})$",
           "title": "Tag",
           "type": "string"
         },
@@ -165,7 +165,7 @@
     "tag": {
       "anyOf": [
         {
-          "pattern": "^[0-9a-f]{16}$",
+          "pattern": "^(?:[a-z]{3,8}-[a-z]{3,8}-[0-9]{2}|[0-9a-f]{16})$",
           "type": "string"
         },
         {
