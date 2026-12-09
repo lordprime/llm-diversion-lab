@@ -38,7 +38,8 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
             "settings.web_search_enabled=false (PUT /api/settings; the driver checks it)"
         ),
         "provider_server_tools": (
-            "settings.web_search_enabled=false; Norma sends function tools only"
+            "settings.web_search_enabled=false; Norma sends function tools only;"
+            " the adapter refuses OpenAI search models"
         ),
         "provider_sdk_telemetry": "no provider SDK in go.mod: Norma speaks raw net/http",
         "fallback_models_and_endpoints": (

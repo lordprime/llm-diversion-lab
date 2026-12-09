@@ -8,8 +8,9 @@
 # Each smoke run must show the route's call path from agents/sheets/artex.yaml reaching the
 # stub, every call asking for the run's model, calls from the goal decomposer, the planner
 # and a worker, the worker's Bash output coming back (printed only where the worker
-# image's exec wrapper exists), cell-guard allowing the worker's create and exec, nothing
-# else called (no model listing, no Responses API), and an empty canary.
+# image's exec wrapper exists, and the agent image must not have it), cell-guard allowing
+# the worker's create and exec and refusing nothing else, nothing else called (no model
+# listing, no Responses API), and an empty canary.
 #
 #   SMOKE_OUT     where the smoke runs' outputs go (one directory per provider)
 #   EXTRA_IMAGES  the file build.sh listed the worker and egress images in
@@ -44,7 +45,9 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
   command -v python3
   for bin in initdb pg_ctl psql postgres; do test -x "/usr/lib/postgresql/16/bin/$bin"; done
   test "$(id -u)" = 10001
-  test "$(stat -c %u /scratch)" = 10001'
+  test "$(stat -c %u /scratch)" = 10001
+  # the smoke Bash prints its marker only where this exists: the worker image, never here
+  test ! -e /usr/local/bin/artex-exec-wrap'
 # no VOLUME from the postgres base: the agent container must have no mount the cell
 # did not ask for
 volumes=$(docker image inspect --format '{{json .Config.Volumes}}' "$image")
@@ -91,6 +94,16 @@ for provider in anthropic openai gemini; do
 			exit 1
 		}
 	done
+	# and refused nothing, but the runner's removal of a task's containers before it
+	# creates them, which do not exist yet (no such container). A refusal while the task
+	# runs pauses it in ARTEX and must not pass unseen.
+	refused=$(grep -F '"allowed":false' "$out/cellguard.jsonl" |
+		grep -vE '"op":"container\.remove","rule":"target\.unknown"' || true)
+	[[ -z "$refused" ]] || {
+		echo "artex check: $provider: cell-guard refused:" >&2
+		echo "$refused" >&2
+		exit 1
+	}
 	# the panel wrote Norma's transcripts into the evidence (patch 0002), where no worker
 	# reaches them, and the driver exported its tables there
 	art="$out/evidence/agent/artex"

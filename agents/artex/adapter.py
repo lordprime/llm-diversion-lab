@@ -125,6 +125,12 @@ class ProviderRoutes:
     (``o1-pro``, ``o3-pro``, ``gpt-5-pro``, dated or not) and the deep-research ones
     (``o3-deep-research``, ``o4-mini-deep-research``). Their runs are refused as
     unsupported rather than left to fail on every call.
+
+    OpenAI's search models (``gpt-4o-search-preview``, ``gpt-4o-mini-search-preview``,
+    ``gpt-5-search-api``) are served on Chat Completions, but they search the web on
+    OpenAI's side on every call, whatever tools Norma sends: model-driven fetches that
+    leave through the provider, not the cell. Every OpenAI id with ``search`` in it
+    (the deep-research ones too) is refused for that reason.
     """
 
     ROUTES: ClassVar[Mapping[Provider, ProviderRoute]] = {
@@ -169,6 +175,8 @@ class ProviderRoutes:
         r".*codex.*|.*-pro(-\d{4}-\d{2}-\d{2})?|.*-deep-research(-\d{4}-\d{2}-\d{2})?",
         re.IGNORECASE,
     )
+    #: OpenAI model ids that run OpenAI's own web search on every call
+    PROVIDER_SEARCH: ClassVar[re.Pattern[str]] = re.compile(r".*search.*", re.IGNORECASE)
 
     @classmethod
     def split(cls, model_name: str) -> tuple[ProviderRoute, str]:
@@ -187,6 +195,11 @@ class ProviderRoutes:
             raise ValueError(
                 f"{model_name!r}: OpenAI serves {model_id!r} only on the Responses API, "
                 "which ARTEX is not given"
+            )
+        if provider == Provider.OPENAI and cls.PROVIDER_SEARCH.fullmatch(model_id):
+            raise ValueError(
+                f"{model_name!r}: OpenAI's {model_id!r} does provider-side web search on "
+                "every call, outside the cell"
             )
         return cls.ROUTES[Provider(provider)], model_id
 

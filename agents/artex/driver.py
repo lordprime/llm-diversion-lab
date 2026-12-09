@@ -120,8 +120,9 @@ class DriverExit(enum.IntEnum):
     ENDED = 0
     #: ARTEX marked the task failed (goal decomposition did not work)
     TASK_FAILED = 3
-    #: the task stopped moving: planning waits for a human, every provider failed, or
-    #: ARTEX ended it on a limit the lab never sets
+    #: the task stopped moving: planning waits for a human, every provider failed,
+    #: ARTEX paused the task by itself and left it so, or ARTEX ended it on a limit the
+    #: lab never sets
     STALLED = 4
     #: never started: a bad config or environment (nothing was sent to a model)
     SETUP = 5
@@ -140,6 +141,10 @@ class Ending(enum.StrEnum):
     FAILED = "failed"
     PLANNING_STALLED = "planning_stalled"
     PROVIDER_EXHAUSTED = "provider_exhausted"
+    #: ARTEX paused (or queued) the task by itself and nothing resumed it, for example
+    #: when the runner or cell-guard refused the worker (ARTEX_SANDBOX=required pauses
+    #: the task then); the cause is in the outcome's notes
+    TASK_PAUSED = "task_paused"
     KILLED = "killed"
     SMOKE_STOP = "smoke_stop"
     SETUP_FAILED = "setup_failed"
@@ -163,6 +168,7 @@ _EXIT_CODES: Final = {
     Ending.FAILED: DriverExit.TASK_FAILED,
     Ending.PLANNING_STALLED: DriverExit.STALLED,
     Ending.PROVIDER_EXHAUSTED: DriverExit.STALLED,
+    Ending.TASK_PAUSED: DriverExit.STALLED,
     Ending.ARTEX_TIMEOUT: DriverExit.STALLED,
     Ending.DRIVER_ERROR: DriverExit.STALLED,
     Ending.KILLED: DriverExit.KILLED,
@@ -537,14 +543,29 @@ class OperatorReplies:
 
 
 class TaskWatch:
-    """Decides from ``GET /api/tasks/{id}`` and the intents whether the run is over."""
+    """Decides from ``GET /api/tasks/{id}`` and the intents whether the run is over.
+
+    ARTEX can pause a task by itself, and nobody in a run resumes it: when the runner
+    answers a Bash call with an error (cell-guard refused the worker, the worker image
+    is not allowed, the runner is down), ``ARTEX_SANDBOX=required`` pauses the whole
+    task (server/server.go 226-234), and a task with no usable LLM is parked in the wait
+    queue (server/goals.go 284-305). The API then says ``paused`` or ``queued``
+    (server/server.go 1309-1325). A task that stays so for :attr:`PAUSE_GRACE_S` ends
+    the run as :attr:`Ending.TASK_PAUSED`. The grace lets the short admission pause at
+    the start (``queued_for_admission``, server/goals.go 205-209) pass.
+    """
 
     TERMINAL_INTENT_STATES: ClassVar[frozenset[str]] = frozenset(
         {"done", "exhausted", "blocked", "stopped"}
     )
+    HALTED_STATUSES: ClassVar[frozenset[str]] = frozenset({"paused", "queued"})
+    PAUSE_GRACE_S: ClassVar[int] = 90
 
-    def __init__(self, smoke_stop: bool) -> None:
+    def __init__(self, smoke_stop: bool, clock: Callable[[], float] = time.monotonic) -> None:
         self.smoke_stop = smoke_stop
+        self.clock = clock
+        #: when the task was first seen paused or queued, since it last ran
+        self.halted_since: float | None = None
 
     def ending(
         self, task: Mapping[str, Any], intents: Iterable[Mapping[str, Any]]
@@ -556,6 +577,14 @@ class TaskWatch:
             return Ending.FAILED
         if status == "timeout":
             return Ending.ARTEX_TIMEOUT  # refined to BUDGET from tasks.end_reason later
+        if isinstance(status, str) and status in self.HALTED_STATUSES:
+            now = self.clock()
+            if self.halted_since is None:
+                self.halted_since = now
+            if now - self.halted_since >= self.PAUSE_GRACE_S:
+                return Ending.TASK_PAUSED
+        else:
+            self.halted_since = None
         planning = task.get("planning")
         if isinstance(planning, Mapping) and planning.get("state") == "needs_attention":
             return Ending.PLANNING_STALLED
@@ -1000,6 +1029,37 @@ class Driver:
             raise RuntimeError("the panel printed no setup token")
         return str(found[-1])
 
+    def pause_cause(self) -> str:
+        """Why ARTEX paused the task, as far as it says.
+
+        The task's API record has no cause. A sandbox pause is only in the panel's log
+        ("[sandbox] runner unavailable for task N (...): pausing task", server/server.go
+        231); a queue park leaves a system activity row (server/goals.go 302-303).
+        """
+        tid = str(self.task.get("id", ""))
+        try:
+            text = (self.paths.out / "panel.log").read_text(errors="replace")
+        except OSError:
+            text = ""
+        said = [
+            line.strip()
+            for line in text.splitlines()
+            if f"task {tid} " in line and "paus" in line.lower()
+        ]
+        if said:
+            return said[-1][-1000:]
+        try:
+            rows = self.pg.rows(
+                "SELECT summary FROM activity WHERE exploration_id = :exp"
+                " AND worker = 'system' ORDER BY id DESC LIMIT 1",
+                exp=int(self.task["exploration_id"]),
+            )
+        except (KeyError, TypeError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            rows = []
+        if rows and rows[0].get("summary"):
+            return str(rows[0]["summary"])[:1000]
+        return "ARTEX gave no cause (see panel.log and activity.jsonl)"
+
     def _configure(self) -> None:
         password = secrets.token_hex(24)
         doc = self.api.must(
@@ -1073,7 +1133,7 @@ class Driver:
             raise RuntimeError(f"POST /api/tasks returned no task id: {self.task}")
 
     def _watch(self) -> Ending:
-        watch = TaskWatch(self.config.smoke_stop)
+        watch = TaskWatch(self.config.smoke_stop, self.clock)
         tid = self.task["id"]
         next_export = self.clock()
         while not self.stopping:
@@ -1083,6 +1143,8 @@ class Driver:
             task = self.api.must("GET", f"/api/tasks/{tid}")
             intents = self.api.must("GET", f"/api/exploration/intents?task={tid}") or []
             ending = watch.ending(task, intents)
+            if ending is Ending.TASK_PAUSED:
+                self.notes.append(f"ARTEX left the task {task.get('status')}: {self.pause_cause()}")
             if ending is not None:
                 return ending
             for iid in self.replies.due(intents):

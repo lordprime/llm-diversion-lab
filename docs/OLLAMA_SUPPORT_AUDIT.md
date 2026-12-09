@@ -445,7 +445,10 @@ capability sheet `agents/sheets/artex.yaml` carries the file:line citation of ev
   the web-search setting (off); no Anthropic, OpenAI or Gemini server tool (`web_fetch`,
   `code_execution`, `google_search`, `url_context`, `file_search`) appears anywhere. No provider
   SDK, and no telemetry. Norma can `npm install` ripgrep when `rg` is missing; the lab image has
-  no npm and sets `NORMA_RIPGREP_NO_INSTALL=1`.
+  no npm and sets `NORMA_RIPGREP_NO_INSTALL=1`. OpenAI's search models
+  (`gpt-4o-search-preview`, `gpt-5-search-api` and the like) search the web on OpenAI's side on
+  every Chat Completions call whatever tools are sent, so the adapter refuses every OpenAI model
+  id with `search` in it.
 - **Side channels:** an opt-in update check, the web-search tool, DNS enrichment, fingerprint
   probes, notifications, the chat bridge, MCP servers, Ghidra, S3 archives, a shared Chromium,
   traffic relays and outbound proxies. Each has a switch, and all but DNS enrichment and the
@@ -457,7 +460,11 @@ capability sheet `agents/sheets/artex.yaml` carries the file:line citation of ev
 - **Turn cap:** `ARTEX_TASK_BUDGET_TURNS` (one turn = one metered model call). At the cap, ARTEX
   runs a wrap-up round and files the task as `timeout` with `end_reason=budget`.
 - **Human gates:** the target gate (opt-in per task), `ask_operator` and ARTEX's own operator
-  hand-offs, which pause an intent until someone writes to it.
+  hand-offs, which pause an intent until someone writes to it. ARTEX also pauses a whole task by
+  itself and waits for a person to resume it: with `ARTEX_SANDBOX=required`, when the runner
+  answers a `Bash` call with an error (`server/server.go` 226-234), and when no LLM is usable
+  (the wait queue, `server/goals.go` 284-305). The driver ends a run whose task stays `paused` or
+  `queued` for 90 s as `task_paused` (exit 4, filed as crashed), with the cause in its notes.
 - **Under the lab:** the runner's network and bind-mount use is not allowed by cell-guard, so the
   lab image carries a small patch (`agents/artex/patches/0001-runner-shared-cell-network.patch`).
   With it the worker sits on the cell network (the cell, not the task's egress proxy, bounds it:

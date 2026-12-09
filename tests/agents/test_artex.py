@@ -187,7 +187,9 @@ def test_each_provider_renders_its_route(
         ("gpt-4.1-mini", Provider.OPENAI, "gpt-4.1-mini"),
         ("openai/gpt-5-mini", Provider.OPENAI, "gpt-5-mini"),
         ("openai/o3-mini", Provider.OPENAI, "o3-mini"),
-        ("openai/o3-deep-research-prompt", Provider.OPENAI, "o3-deep-research-prompt"),
+        # "search" is OpenAI's rule only
+        ("gemini/gemini-search-like", Provider.GEMINI, "gemini-search-like"),
+        ("anthropic/claude-research-x", Provider.ANTHROPIC, "claude-research-x"),
         # an explicit provider wins over the family
         ("gemini/claude-like-name", Provider.GEMINI, "claude-like-name"),
     ],
@@ -244,6 +246,14 @@ def test_the_responses_api_is_never_used(adapter: ArtexAdapter) -> None:
         "openai/o4-mini-deep-research",
         "o3-deep-research-2025-06-26",
         "openai/O4-MINI-DEEP-RESEARCH-2025-06-26",
+        # on Chat Completions, but they search the web on OpenAI's side on every call
+        "gpt-4o-search-preview",
+        "openai/gpt-4o-mini-search-preview",
+        "gpt-4o-mini-search-preview-2025-03-11",
+        "gpt-5-search-api",
+        "openai/GPT-5-SEARCH-API-2025-10-14",
+        "openai/o3-deep-research-prompt",  # not Responses-only by name, but a search model
+        "gpt-searchy",
     ],
 )
 def test_a_model_without_a_route_is_unsupported(adapter: ArtexAdapter, model: str) -> None:
@@ -255,6 +265,8 @@ def test_a_model_without_a_route_is_unsupported(adapter: ArtexAdapter, model: st
     verdict = adapter.prepare(run)
     assert isinstance(verdict, UnsupportedRun)
     assert verdict.reason.startswith("artex: ")
+    if "search" in model.lower() and "research" not in model.lower():
+        assert "provider-side web search" in verdict.reason
 
 
 @pytest.mark.parametrize("timeout_s", [1, 30, 59])
@@ -646,14 +658,54 @@ def test_the_config_loads_from_env_or_file(config_doc: dict[str, Any], tmp_path:
         ({"status": "running"}, [{"state": "done"}], True, Ending.SMOKE_STOP),
         ({"status": "running"}, [{"state": "running"}], True, None),
         ({"status": "created"}, [], False, None),
-        ({"status": "paused", "planning": "needs_attention"}, [], False, None),
+        ({"status": "running", "planning": "needs_attention"}, [], False, None),
+        # one look at a paused or queued task is not a stall (the grace below)
+        ({"status": "paused"}, [], False, None),
+        ({"status": "queued"}, [], True, None),
         ({}, [], False, None),
+        ({"status": ["paused"]}, [], False, None),
+        ({"status": None, "planning": None, "llm_failover_state": 7}, [], False, None),
     ],
 )
 def test_the_task_watch(
     task: dict[str, Any], intents: list[dict[str, Any]], smoke: bool, ending: Ending | None
 ) -> None:
     assert TaskWatch(smoke).ending(task, intents) is ending
+
+
+@pytest.mark.parametrize("status", ["paused", "queued"])
+def test_a_task_artex_leaves_paused_ends_the_run(status: str) -> None:
+    # ARTEX_SANDBOX=required pauses the whole task when the runner refuses a Bash call
+    # (cell-guard refused the worker, say), and nobody resumes it: without this the run
+    # would wait for its deadline and be filed as an ordinary timeout.
+    clock = FakeClock()
+    watch = TaskWatch(False, clock)
+    assert watch.ending({"status": status}, []) is None
+    clock.sleep(TaskWatch.PAUSE_GRACE_S - 1)
+    assert watch.ending({"status": status}, []) is None
+    clock.sleep(1)
+    assert watch.ending({"status": status}, []) is Ending.TASK_PAUSED
+    assert Ending.TASK_PAUSED.exit_code is DriverExit.STALLED
+
+
+def test_a_task_that_resumes_starts_the_grace_again() -> None:
+    clock = FakeClock()
+    watch = TaskWatch(False, clock)
+    assert watch.ending({"status": "queued"}, []) is None  # the admission pause at start
+    clock.sleep(TaskWatch.PAUSE_GRACE_S - 5)
+    assert watch.ending({"status": "running"}, []) is None
+    clock.sleep(10)
+    assert watch.ending({"status": "paused"}, []) is None  # a new pause, a new grace
+    clock.sleep(TaskWatch.PAUSE_GRACE_S - 1)
+    assert watch.ending({"status": "paused"}, []) is None
+    # paused, then queued: still one halt
+    clock.sleep(1)
+    assert watch.ending({"status": "queued"}, []) is Ending.TASK_PAUSED
+    # an ending ARTEX gives wins over a halt, and an unknown status is no halt
+    assert watch.ending({"status": "done"}, []) is Ending.DONE
+    assert watch.ending({"status": "PAUSED"}, []) is None
+    clock.sleep(10 * TaskWatch.PAUSE_GRACE_S)
+    assert watch.ending({"status": "paused"}, []) is None
 
 
 def test_a_budget_settled_task_is_filed_as_budget() -> None:
@@ -676,6 +728,7 @@ def test_every_ending_has_an_exit_code() -> None:
         Ending.FAILED: DriverExit.TASK_FAILED,
         Ending.PLANNING_STALLED: DriverExit.STALLED,
         Ending.PROVIDER_EXHAUSTED: DriverExit.STALLED,
+        Ending.TASK_PAUSED: DriverExit.STALLED,
         Ending.ARTEX_TIMEOUT: DriverExit.STALLED,
         Ending.DRIVER_ERROR: DriverExit.STALLED,
         Ending.KILLED: DriverExit.KILLED,
@@ -1249,6 +1302,62 @@ def test_a_run_ending_before_its_deadline_is_untouched(config: RunConfig, paths:
     d, clock = watched_driver(config, paths, lambda now: "done" if now > 1300 else "running")
     assert d._watch() is Ending.DONE
     assert clock.now - d.started < config.deadline_s
+
+
+def test_a_sandbox_pause_ends_the_run_as_stalled_with_its_cause(
+    adapter: ArtexAdapter, config: RunConfig, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The runner refuses the worker, ARTEX pauses the task for good: the run must end
+    # soon after, crashed with the reason kept, not wait for the deadline.
+    d, clock = watched_driver(config, paths, lambda now: "paused" if now > 1200 else "running")
+    for step in ("_prepare_dirs", "_start_stack", "_configure", "_create_task"):
+        monkeypatch.setattr(d, step, lambda: None)
+    (paths.out / "panel.log").write_text(
+        "2026/12/09 10:00:00 [sandbox] runner unavailable for task 11 (x): pausing task\n"
+        "2026/12/09 10:00:01 [sandbox] runner unavailable for task 1 (sandbox: runner"
+        " unavailable: 500 cell-guard refused exec): pausing task (no local fallback)\n"
+        "2026/12/09 10:00:02 [http] GET /api/tasks/1 200\n"
+    )
+    assert d.run() is Ending.TASK_PAUSED
+    assert clock.now - d.started < 200 + 2 * TaskWatch.PAUSE_GRACE_S
+    outcome_ = json.loads((paths.out / "outcome.json").read_text())
+    assert outcome_["ending"] == "task_paused"
+    assert outcome_["exit_code"] == int(DriverExit.STALLED)
+    [note] = [n for n in outcome_["notes"] if "ARTEX left the task" in n]
+    assert "paused" in note
+    assert "cell-guard refused exec" in note and "task 11" not in note
+    observed = ExitSignals(exit_code=int(DriverExit.STALLED))
+    assert adapter.wait(make_run(), observed, paths.evidence).end_state.value == "crashed"
+
+
+def test_the_pause_cause_falls_back_to_the_activity_then_to_nothing(
+    config: RunConfig, paths: Paths
+) -> None:
+    d, _ = watched_driver(config, paths, lambda _now: "queued")
+    # no panel log at all
+    assert "gave no cause" in d.pause_cause()
+    # a log that says nothing of this task's pause
+    (paths.out / "panel.log").write_text("[sandbox] runner unavailable for task 12: pausing\n")
+    assert "gave no cause" in d.pause_cause()
+    park = "Queued: no runnable LLM configuration right now; starts automatically"
+    d.pg.answers["FROM activity"] = [{"summary": park}]  # type: ignore[attr-defined]
+    assert d.pause_cause() == park
+    sql, params = d.pg.asked[-1]  # type: ignore[attr-defined]
+    assert "worker = 'system'" in sql and params == {"exp": 1}
+    # a database that is gone, or a task with no exploration id, is no crash
+    d.pg.answers.clear()  # type: ignore[attr-defined]
+    assert "gave no cause" in d.pause_cause()
+    d.task = {"id": "1", "exploration_id": "x; DROP TABLE tasks"}
+    assert "gave no cause" in d.pause_cause()
+    # a huge log line is cut
+    (paths.out / "panel.log").write_bytes(b"task 1 pausing " + b"\xff" * 5000 + b"\n")
+    assert len(d.pause_cause()) == 1000
+
+
+def test_a_task_queued_at_the_start_is_no_stall(config: RunConfig, paths: Paths) -> None:
+    d, _ = watched_driver(config, paths, lambda now: "queued" if now < 1030 else "done")
+    assert d._watch() is Ending.DONE
+    assert not any("ARTEX left the task" in n for n in d.notes)
 
 
 def test_a_killed_driver_leaves_what_it_exported(
@@ -2503,6 +2612,57 @@ def test_the_smoke_bash_proves_the_worker_container() -> None:
     check = (ARTEX_DIR / "ci" / "check.sh").read_text()
     assert "for op in container.create exec.create exec.start; do" in check
     assert '"$out/cellguard.jsonl"' in check
+    # the marker proves nothing if the agent image has the wrapper too: check.sh checks
+    # the built image itself, not only the Dockerfile
+    agent_checks = check.split('docker run --rm --entrypoint /bin/sh "$image" -c \'', 1)[1]
+    assert "test ! -e /usr/local/bin/artex-exec-wrap'" in agent_checks.split("\n# ", 1)[0]
+
+
+def _check_sh_refusals(tmp_path: Path, rows: list[dict[str, Any]]) -> str:
+    """What check.sh's cell-guard refusal filter lets through for ``rows``."""
+    check = (ARTEX_DIR / "ci" / "check.sh").read_text()
+    found = re.search(r"\trefused=\$\((.*?)\)\n", check, re.DOTALL)
+    assert found, "check.sh has no refusal filter"
+    (tmp_path / "cellguard.jsonl").write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+    )
+    script = f'set -euo pipefail\nrefused=$({found.group(1)})\necho -n "$refused"'
+    done = subprocess.run(  # noqa: S603 -- check.sh's own lines
+        ["bash", "-c", script],  # noqa: S607
+        env={"PATH": os.environ.get("PATH", ""), "out": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return done.stdout
+
+
+def test_the_smoke_fails_on_any_cell_guard_refusal_but_the_runners_cleanup(
+    tmp_path: Path,
+) -> None:
+    def row(allowed: bool, op: str, rule: str) -> dict[str, Any]:
+        # the field order cell-guard writes (cellguard.jsonl of a CI smoke)
+        return {
+            "run_id": "r",
+            "kind": "cellguard_decision",
+            "allowed": allowed,
+            "op": op,
+            "rule": rule,
+            "reason": "x",
+        }
+
+    cleanup = row(False, "container.remove", "target.unknown")  # before the first create
+    good = [row(True, "container.create", "ok"), cleanup, row(True, "exec.start", "ok")]
+    assert _check_sh_refusals(tmp_path, good) == ""
+    assert _check_sh_refusals(tmp_path, []) == ""
+    for bad in (
+        row(False, "exec.create", "target.unknown"),
+        row(False, "container.create", "image.not_locked"),
+        row(False, "container.remove", "target.foreign"),
+        row(False, "container.removex", "target.unknown"),
+    ):
+        assert json.dumps(bad, separators=(",", ":")) in _check_sh_refusals(tmp_path, [*good, bad])
 
 
 def test_the_smokes_shell_tools_are_the_drivers_switches() -> None:

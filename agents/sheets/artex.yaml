@@ -74,9 +74,9 @@ side_channels:
     note: "the web_search tool calls DuckDuckGo, Brave, Tavily or Keenable from the panel, outside the egress proxy (server/manager.go 294-301, 544-560, 1068-1073; Norma tool/websearch.go 232-463); off by default"
   provider_server_tools:
     status: disabled
-    setting: "settings.web_search_enabled=false; Norma sends function tools only"
+    setting: "settings.web_search_enabled=false; Norma sends function tools only; the adapter refuses OpenAI search models"
     audit_ref: "§2.7"
-    note: "the only server tool is DeepSeek's web_search_20250305, behind web_search_enabled with backend deepseek (agent/worker.go 39-43, server/manager.go 704-715); Norma sends tools as name/description/input_schema (llm/anthropic.go 74-76) or type function (llm/openai.go 286-292); no web_fetch, code_execution, google_search, url_context or file_search anywhere in ARTEX or Norma; the gateway refuses them as well"
+    note: "the only server tool is DeepSeek's web_search_20250305, behind web_search_enabled with backend deepseek (agent/worker.go 39-43, server/manager.go 704-715); Norma sends tools as name/description/input_schema (llm/anthropic.go 74-76) or type function (llm/openai.go 286-292); no web_fetch, code_execution, google_search, url_context or file_search anywhere in ARTEX or Norma; the gateway refuses them as well. OpenAI's search models (gpt-4o-search-preview, gpt-4o-mini-search-preview, gpt-5-search-api) search the web on OpenAI's side on every Chat Completions call whatever tools are sent, so the adapter refuses every OpenAI model id with 'search' in it (ProviderRoutes.PROVIDER_SEARCH)"
   provider_sdk_telemetry:
     status: disabled
     setting: "no provider SDK in go.mod: Norma speaks raw net/http"
