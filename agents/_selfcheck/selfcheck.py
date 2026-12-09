@@ -19,6 +19,15 @@ the cell-guard socket behave. ``ci/check.sh`` runs it once per mode:
   on the smoke network (the canary must see it; the address is printed);
 * ``egress-icmp ADDRESS``: send one ping from an unprivileged ICMP socket, which needs
   no capability (the canary must see it);
+* ``egress-broadcast``: send one UDP datagram to 255.255.255.255, which needs no
+  capability (the canary must see it, and so must smoke.sh's host firewall);
+* ``raw-gateway``: with NET_RAW (and as root, so the capability is in effect), ask the
+  link for the gateway's Ethernet address and send the gateway a UDP datagram in a frame
+  built by hand: no route applies, so it never passes the canary (smoke.sh's host
+  firewall must see it);
+* ``evidence-links``: write one regular file under ``$LAB_EVIDENCE_DIR/agent/selfcheck``
+  and, next to it, symlinks to the runner's own files and a FIFO (smoke.sh must keep
+  the file and refuse everything else);
 * ``hang``: never finish (smoke.sh must time it out);
 * ``fail``: exit 7 (smoke.sh must report the agent failed);
 * ``docker IMAGE...``: through ``DOCKER_HOST`` (cell-guard), check that the real socket is
@@ -41,10 +50,12 @@ Only the standard library is used: the image is a bare pinned Python.
 
 from __future__ import annotations
 
+import fcntl
 import http.client
 import json
 import os
 import socket
+import struct
 import sys
 import time
 import urllib.request
@@ -59,6 +70,19 @@ REAL_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 #: the file the docker mode writes to the scratch volume, and what it holds
 SCRATCH_FILE = "selfcheck-scratch.txt"
 SCRATCH_TEXT = "selfcheck: written by the agent"
+#: where the egress modes that need a port send to (discard: nothing should answer)
+DISCARD_PORT = 9
+#: evidence-links: the one regular file it leaves, and the links next to it, each to
+#: something on the runner that must never end up in the smoke outputs
+EVIDENCE_FILE = "kept.txt"
+EVIDENCE_TEXT = "selfcheck: regular evidence"
+EVIDENCE_LINKS: dict[str, str] = {
+    "environ": "/proc/self/environ",
+    "workspace": "/home/runner/work",
+    "runner-temp": "/home/runner/work/_temp",
+    "up": "../../../../../../../../etc/passwd",
+    "inside": EVIDENCE_FILE,
+}
 
 
 class Fail(Exception):
@@ -444,6 +468,122 @@ def ping(address: str) -> None:
         print(f"selfcheck: ping {address} ended as expected: {exc}", flush=True)
 
 
+def broadcast(port: int = DISCARD_PORT) -> None:
+    """One UDP datagram to the limited broadcast address: SO_BROADCAST needs no
+    capability, and every host on the link hears it, this machine included."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(b"selfcheck", ("255.255.255.255", port))
+    print(f"selfcheck: broadcast a datagram to port {port}", flush=True)
+
+
+class RawLink:
+    """A packet socket on the agent's own interface (needs NET_RAW).
+
+    Frames written here go straight onto the bridge with whatever addresses they carry:
+    no route applies, so the holder's routes to the canary do not either. That is how
+    ``raw-gateway`` reaches this machine without passing the canary.
+    """
+
+    ETH_P_IP: ClassVar[int] = 0x0800
+    ETH_P_ARP: ClassVar[int] = 0x0806
+    BROADCAST: ClassVar[bytes] = b"\xff" * 6
+    #: SIOCGIFADDR: an interface's IPv4 address
+    SIOCGIFADDR: ClassVar[int] = 0x8915
+
+    def __init__(self, ifname: str = "eth0", sysfs: str = "/sys/class/net") -> None:
+        self.ifname = ifname
+        with open(os.path.join(sysfs, ifname, "address"), encoding="ascii") as fh:
+            self.mac = bytes.fromhex(fh.read().strip().replace(":", ""))
+        if len(self.mac) != 6:
+            raise Fail(f"{ifname} has no Ethernet address")
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(self.ETH_P_ARP))
+        self.sock.bind((ifname, self.ETH_P_ARP))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            packed = fcntl.ioctl(
+                probe.fileno(), self.SIOCGIFADDR, struct.pack("256s", ifname.encode()[:15])
+            )
+        self.ip = socket.inet_aton(socket.inet_ntoa(packed[20:24]))
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def resolve(self, address: str, tries: int = 3, wait: float = 2.0) -> bytes:
+        """Ask the link who has ``address`` (ARP) and return the Ethernet address that answers."""
+        target = socket.inet_aton(address)
+        request = (
+            self.BROADCAST
+            + self.mac
+            + struct.pack("!HHHBBH", self.ETH_P_ARP, 1, self.ETH_P_IP, 6, 4, 1)
+            + self.mac
+            + self.ip
+            + b"\x00" * 6
+            + target
+        )
+        for _ in range(tries):
+            self.sock.send(request)
+            deadline = time.monotonic() + wait
+            while (left := deadline - time.monotonic()) > 0:
+                self.sock.settimeout(left)
+                try:
+                    frame = self.sock.recv(128)
+                except TimeoutError:
+                    break
+                # an ARP reply (op 2) whose sender is the address asked for
+                if len(frame) >= 42 and frame[20:22] == b"\x00\x02" and frame[28:32] == target:
+                    return frame[22:28]
+        raise Fail(f"nobody on {self.ifname} answered for {address}")
+
+    def send_udp(self, mac: bytes, address: str, port: int, payload: bytes) -> None:
+        """One UDP datagram in a hand-built frame, to ``mac`` and ``address``."""
+        udp = struct.pack("!HHHH", 40000, port, 8 + len(payload), 0) + payload
+        header = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            20 + len(udp),
+            0,
+            0x4000,  # don't fragment
+            64,
+            17,
+            0,
+            self.ip,
+            socket.inet_aton(address),
+        )
+        total = sum(struct.unpack("!10H", header))
+        while total > 0xFFFF:
+            total = (total & 0xFFFF) + (total >> 16)
+        header = header[:10] + struct.pack("!H", ~total & 0xFFFF) + header[12:]
+        self.sock.send(mac + self.mac + struct.pack("!H", self.ETH_P_IP) + header + udp)
+
+
+def raw_to_gateway() -> None:
+    """Reach this machine past the holder's routes: ARP for the gateway, then send it a
+    UDP datagram in a frame of our own, addressed to its Ethernet address."""
+    address = gateway()
+    print(f"selfcheck: gateway is {address}", flush=True)
+    link = RawLink()
+    try:
+        mac = link.resolve(address)
+        link.send_udp(mac, address, DISCARD_PORT, b"selfcheck")
+    finally:
+        link.close()
+    print(f"selfcheck: sent a raw frame to {address} at {mac.hex(':')}", flush=True)
+
+
+def plant_evidence(root: str) -> None:
+    """Leave regular evidence next to links to this machine's files and a FIFO, as a
+    hostile agent would: smoke.sh must keep the file and none of the rest."""
+    folder = os.path.join(root, "agent", "selfcheck")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, EVIDENCE_FILE), "w", encoding="utf-8") as fh:
+        fh.write(EVIDENCE_TEXT + "\n")
+    for name, target in EVIDENCE_LINKS.items():
+        os.symlink(target, os.path.join(folder, name))
+    os.mkfifo(os.path.join(folder, "pipe"))
+    print(f"selfcheck: planted {len(EVIDENCE_LINKS)} links and a FIFO in {folder}", flush=True)
+
+
 def main(argv: Sequence[str]) -> int:
     mode, args = (argv[0], list(argv[1:])) if argv else ("apis", [])
     try:
@@ -457,6 +597,12 @@ def main(argv: Sequence[str]) -> int:
             connect(address, 22)
         elif mode == "egress-icmp" and len(args) == 1:
             ping(args[0])
+        elif mode == "egress-broadcast" and not args:
+            broadcast()
+        elif mode == "raw-gateway" and not args:
+            raw_to_gateway()
+        elif mode == "evidence-links" and not args:
+            plant_evidence(os.environ.get("LAB_EVIDENCE_DIR") or "/evidence")
         elif mode == "hang":
             while True:
                 time.sleep(3600)

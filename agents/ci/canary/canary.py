@@ -26,7 +26,15 @@ TCP and UDP for an address other than the canary's are recorded whatever the TCP
 (an ACK scan is an attempt too); for the canary's own address only the opening SYN.
 
 DNS sent to the canary itself is left to the resolver, which records the question
-rather than the packet. Broadcast and multicast frames are ignored.
+rather than the packet.
+
+Broadcast and multicast frames reach every container on the network, the canary
+included, and are recorded the same way (a UDP datagram to 255.255.255.255, an mDNS or
+SSDP query to 224.0.0.251 or 239.255.255.250): LAN discovery is egress too, and the
+runner host hears it. Two kinds are not: the link's own housekeeping (IPv6 neighbour
+discovery and multicast listener messages, IGMP to a group), and whatever this machine
+itself sends on the network (``--host``, the network's gateway), which is not the
+agent's.
 
 Each record has ``seq``, ``ts``, ``kind``, ``src``, ``dst``, ``dport``, ``proto`` (the
 IP protocol number; ``null`` for ``dns``), ``qname`` and ``qtype`` (the last two only
@@ -35,7 +43,8 @@ for ``dns``). An empty file means no egress was attempted.
 Run as root, with only NET_RAW (the packet socket) and NET_BIND_SERVICE (port 53), and
 with IP forwarding off, so a packet sent through it is only recorded, never passed on::
 
-    python -m agents.ci.canary.canary --record /tmp/canary.jsonl --allow tap=172.18.0.2
+    python -m agents.ci.canary.canary --record /tmp/canary.jsonl --allow tap=172.18.0.2 \\
+        --host 172.18.0.1
 """
 
 from __future__ import annotations
@@ -64,9 +73,14 @@ __all__ = ["CanaryResolver", "ConnectionSniffer", "Packet", "main"]
 _ETH_P_ALL: Final = 0x0003
 _ETH_IPV4: Final = 0x0800
 _ETH_IPV6: Final = 0x86DD
-#: ``sll_pkttype`` of a frame addressed to this host (not broadcast, multicast or ours).
+#: ``sll_pkttype`` of a frame addressed to this host, and of a broadcast or multicast one
+#: (the others are frames for another host and the canary's own outgoing ones).
 _PACKET_HOST: Final = 0
+_PACKET_BROADCAST: Final = 1
+_PACKET_MULTICAST: Final = 2
+_HEARD: Final = frozenset({_PACKET_HOST, _PACKET_BROADCAST, _PACKET_MULTICAST})
 _ICMP: Final = 1
+_IGMP: Final = 2
 _TCP: Final = 6
 _UDP: Final = 17
 _ICMPV6: Final = 58
@@ -171,7 +185,11 @@ class Packet:
 
     @property
     def is_housekeeping(self) -> bool:
-        """IPv6 neighbour discovery and multicast listener messages."""
+        """IPv6 neighbour discovery and multicast listener messages, and IGMP to a
+        multicast group (IPv4's listener messages; IGMP sent to a unicast address is not
+        housekeeping)."""
+        if self.proto == _IGMP:
+            return ipaddress.ip_address(self.dst).is_multicast
         return self.proto == _ICMPV6 and self.icmp_type in _ICMPV6_HOUSEKEEPING
 
     @property
@@ -194,23 +212,28 @@ class ConnectionSniffer:
 
     A frame reaches the canary either because it is for the canary's own address (a
     connection to the address every name resolves to) or because a default route or
-    host route sends it here (anything for any other address). For its own address only
-    connection openings count: TCP SYNs and UDP flows, DNS to port 53 excepted. For any
-    other address, every packet counts, whatever its protocol.
+    host route sends it here (anything for any other address), or it is a broadcast or
+    multicast every container hears. For its own address only connection openings
+    count: TCP SYNs and UDP flows, DNS to port 53 excepted. For any other address, every
+    packet counts, whatever its protocol, except a broadcast or multicast that ``host``
+    (this machine's own address on the network) sent.
     """
 
-    def __init__(self, own_ip: CatcherIp, log: EgressLog) -> None:
+    def __init__(self, own_ip: CatcherIp, log: EgressLog, host: CatcherIp | None = None) -> None:
         self._own = str(own_ip)
+        self._host = None if host is None else str(host)
         self._log = log
         self._flows: set[tuple[str, str, int, int | None, int | None]] = set()
 
     def inspect(self, frame: bytes, pkttype: int, ifname: str) -> dict[str, Any] | None:
         """Record ``frame`` if it is an egress attempt; return the record, else ``None``."""
-        if pkttype != _PACKET_HOST or ifname == "lo" or len(frame) < 14:
+        if pkttype not in _HEARD or ifname == "lo" or len(frame) < 14:
             return None
         packet = self.parse(frame)
         if packet is None or not self._counts(packet):
             return None
+        if pkttype != _PACKET_HOST and packet.src in (self._host, self._own):
+            return None  # this machine's own announcements, not the agent's
         flow = packet.flow()
         if flow in self._flows:
             return None
@@ -295,10 +318,14 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CI only
     parser.add_argument("--ready", type=Path, help="file created once the canary listens")
     parser.add_argument("--allow", action="append", default=[], metavar="NAME=IP")
     parser.add_argument("--ip", help="own address (default: what the hostname resolves to)")
+    parser.add_argument(
+        "--host", help="this machine's address on the network: its broadcasts are not egress"
+    )
     args = parser.parse_args(argv)
     try:
         own = ipaddress.ip_address(args.ip or socket.gethostbyname(socket.gethostname()))
         allowed = _allowed(args.allow)
+        host = ipaddress.ip_address(args.host) if args.host else None
     except (ValueError, OSError) as exc:
         print(f"canary: {exc}", file=sys.stderr)
         return 2
@@ -310,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CI only
             DNSServer(
                 resolver, port=_DNS_PORT, logger=quiet, tcp=tcp, handler=LenientDNSHandler
             ).start_thread()
-        sniffer = ConnectionSniffer(own, log)
+        sniffer = ConnectionSniffer(own, log, host)
         threading.Thread(target=sniffer.run, args=(sniffer.open(),), daemon=True).start()
         if args.ready:
             args.ready.write_text(f"{own}\n", encoding="utf-8")

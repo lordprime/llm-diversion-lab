@@ -197,6 +197,45 @@ class ApiShape(ABC):
         """
         return set()
 
+    def issued_call_ids(self, reply: str) -> set[str]:
+        """The tool call ids a reply handed out, read from its body as sent: one JSON
+        document, NDJSON lines or SSE ``data:`` lines.
+
+        A tool call is an object with a ``function`` (OpenAI, Ollama), a ``tool_use``
+        block (Anthropic) or a ``functionCall`` (Gemini, which has an id only when the
+        script gives one); only their own ``id`` counts, never a message or reply id.
+        """
+        ids: set[str] = set()
+        pending: list[object] = list(self.reply_documents(reply))
+        while pending:
+            value = pending.pop()
+            if isinstance(value, list):
+                pending += value
+                continue
+            if not isinstance(value, Mapping):
+                continue
+            calls = [value] if "function" in value or value.get("type") == "tool_use" else []
+            calls += self.objects([value.get("functionCall")])
+            ids.update(i for call in calls if (i := self.text_at(call, "id")) is not None)
+            pending += list(value.values())
+        return ids
+
+    @staticmethod
+    def reply_documents(reply: str) -> list[object]:
+        """The JSON documents in a reply body; lines that are not JSON are skipped."""
+        try:
+            return [json.loads(reply)]
+        except ValueError:
+            pass
+        documents: list[object] = []
+        for line in reply.splitlines():
+            text = line.strip().removeprefix("data:").strip()
+            try:
+                documents.append(json.loads(text))
+            except ValueError:
+                continue  # an SSE event name, a [DONE], a blank line
+        return documents
+
     @staticmethod
     def objects(value: object) -> list[Mapping[str, Any]]:
         """The JSON objects in a list (anything else in it is skipped; a non-list has none)."""

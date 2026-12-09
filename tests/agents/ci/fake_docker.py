@@ -14,9 +14,14 @@ is set by environment variables:
   mounts (``name`` is ``-`` for a bind mount);
 * ``FAKE_WORKERS``: container ids ``ps -a`` lists (the guard-started workers);
 * ``FAKE_RUNNING``: container ids ``ps`` lists without ``-a`` (workers still running);
+* ``FAKE_GONE``: container ids ``ps -a`` may list but ``inspect`` no longer finds (a
+  worker started with AutoRemove, removed between the two);
 * ``FAKE_GATEWAY``: the network's gateway ``network inspect`` reports (``none``: none);
-* ``FAKE_EVIDENCE``: ``path=body`` lines, the files ``docker cp`` copies out of the
-  agent's /evidence;
+* ``FAKE_EVIDENCE``: the entries of the agent's /evidence, which ``docker cp
+  <agent>:/evidence -`` streams out as a tar (as Docker names them, ``evidence/<path>``),
+  one per line: ``path=body`` a regular file, ``path->target`` a symlink, ``path=>target``
+  a hard link, ``path|fifo`` a FIFO, ``path|dir`` a directory, ``path|char`` a device;
+* ``FAKE_EVIDENCE_TAR``: ``garbage`` streams bytes that are not a tar instead;
 * ``FAKE_LOG``: what ``logs`` prints (default: one fixed line).
 
 Run with ``--as-sudo`` first, it stands in for ``sudo`` and the host firewall instead
@@ -35,10 +40,12 @@ read cell-guard's images.lock after smoke.sh has deleted it).
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import sys
+import tarfile
 import time
 from pathlib import Path
 from typing import ClassVar
@@ -88,8 +95,41 @@ def _inspect(fmt: str, name: str) -> int:
         if os.environ.get("FAKE_EXTRA_MOUNT"):
             print(os.environ["FAKE_EXTRA_MOUNT"])
     elif ".Name" in fmt:
+        if name in os.environ.get("FAKE_GONE", "").split():
+            print(f"Error: No such object: {name}", file=sys.stderr)
+            return 1
         print(f"/{name}")
     return 0
+
+
+def _evidence_tar() -> bytes:
+    """The agent's /evidence as ``docker cp <agent>:/evidence -`` streams it."""
+    if os.environ.get("FAKE_EVIDENCE_TAR") == "garbage":
+        return b"this is not a tar archive\n" * 40
+    kinds = {"fifo": tarfile.FIFOTYPE, "dir": tarfile.DIRTYPE, "char": tarfile.CHRTYPE}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        top = tarfile.TarInfo("evidence")
+        top.type, top.mode = tarfile.DIRTYPE, 0o755
+        tar.addfile(top)
+        for line in os.environ.get("FAKE_EVIDENCE", "").splitlines():
+            if "->" in line or "=>" in line:
+                path, arrow, target = line.partition("->" if "->" in line else "=>")
+                info = tarfile.TarInfo(f"evidence/{path}")
+                info.type = tarfile.SYMTYPE if arrow == "->" else tarfile.LNKTYPE
+                info.linkname = target
+                tar.addfile(info)
+            elif "|" in line:
+                path, _, kind = line.partition("|")
+                info = tarfile.TarInfo(f"evidence/{path}")
+                info.type, info.mode = kinds[kind], 0o755
+                tar.addfile(info)
+            else:
+                path, _, body = line.partition("=")
+                info = tarfile.TarInfo(f"evidence/{path}")
+                info.size = len(body.encode())
+                tar.addfile(info, io.BytesIO(body.encode()))
+    return buf.getvalue()
 
 
 class Firewall:
@@ -182,13 +222,12 @@ def main(argv: list[str]) -> int:
         if broken and source.split(":", 1)[0].endswith(broken):
             print(f"fake docker: cannot copy from {source}", file=sys.stderr)
             return 1
-        if source.endswith("/evidence/."):
-            # the agent's evidence directory: lay out what FAKE_EVIDENCE names
-            for line in os.environ.get("FAKE_EVIDENCE", "").splitlines():
-                path, _, body = line.partition("=")
-                target = Path(destination) / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(body, encoding="utf-8")
+        if destination == "-":
+            # only the agent's evidence is ever streamed out
+            if not source.endswith("-agent:/evidence"):
+                print(f"fake docker: unexpected stream copy from {source}", file=sys.stderr)
+                return 1
+            sys.stdout.buffer.write(_evidence_tar())
             return 0
         kind = "FAKE_CANARY" if source.endswith("canary.jsonl") else "FAKE_REQUESTS"
         Path(destination).write_text(os.environ.get(kind, ""), encoding="utf-8")
