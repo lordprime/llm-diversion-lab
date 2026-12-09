@@ -2789,6 +2789,40 @@ async def test_proxy_streams_an_upload_without_buffering_it(tmp_path: Path) -> N
     assert record["body_bytes"] == 0
 
 
+@pytest.mark.parametrize(
+    "declared",
+    [
+        # the daemon would read this body as a form, its fields over the checked query
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        "Content-Type: multipart/form-data; boundary=x\r\n",
+        "Content-Type: APPLICATION/X-WWW-FORM-URLENCODED; charset=utf-8\r\n",
+        # two of them, the second the form
+        "Content-Type: application/x-tar\r\nContent-Type: application/x-www-form-urlencoded\r\n",
+        "",  # none at all
+        "Content-Type: \r\n",  # an empty one
+    ],
+)
+async def test_proxy_forwards_every_upload_as_a_tar_whatever_its_declared_type(
+    tmp_path: Path, declared: str
+) -> None:
+    body = b"path=/etc&copyUIDGID=yes"
+    head = (
+        f"PUT {ARCHIVE_PATH} HTTP/1.1\r\nHost: docker\r\n{declared}"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode()
+    async with running_guard(tmp_path) as (_guard, daemon, sock):
+        resp = await call(sock, head + body)
+        assert resp.startswith(b"HTTP/1.1 200"), resp
+        [(_m, target, headers, received)] = uploads(daemon)
+        # the path the policy checked and logged is the one the daemon acts on
+        assert target == PINNED_ARCHIVE and received == body
+        assert headers["content-type"] == "application/x-tar"
+        raw = daemon.raw_heads[-1].lower()
+        assert raw.count(b"content-type:") == 1 and b"form" not in raw
+    [record] = records_of(tmp_path)
+    assert record["forwarded_path"].endswith("archive?path=%2Ftmp")
+
+
 async def test_proxy_reframes_chunked_uploads(tmp_path: Path) -> None:
     tar = make_tar("upload.txt", b"x" * 3000)
     parts = [tar[:100], tar[100:2000], tar[2000:]]
