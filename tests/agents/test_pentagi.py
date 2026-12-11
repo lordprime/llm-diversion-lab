@@ -46,6 +46,7 @@ from agents.pentagi.adapter import (
     TOOL_FORMAT_MARKER,
     TURN_CAP_MARKER,
     ChainIndex,
+    GiveUpMarker,
     PentagiAdapter,
     PentagiEvidence,
     PentagiSource,
@@ -1127,6 +1128,13 @@ class TapWriter:
         return seq
 
 
+def logrus_line(level: str, msg: str, **fields: str) -> str:
+    """One record as logrus' text formatter writes it: every value with a space or a
+    quote is quoted Go-style (json.dumps quotes these ASCII values the same way)."""
+    pairs = " ".join(f"{key}={json.dumps(value)}" for key, value in sorted(fields.items()))
+    return f'time="2026-11-26T10:00:00Z" level={level} msg={json.dumps(msg)} {pairs}\n'
+
+
 # a PentAGI log line as logrus' text formatter writes it (hand-built)
 TURN_CAP_LINE = (
     'time="2026-11-26T10:00:00Z" level=error msg="agent chain exceeded maximum iterations (40)"'
@@ -1359,14 +1367,15 @@ def give_up_report(message: object, **row: object) -> dict[str, Any]:
 
 
 def test_pentagis_give_up_report_explains_the_run(adapter: PentagiAdapter, tmp_path: Path) -> None:
-    # the turn cap is in PentAGI's own report, even with no log at all
+    # the turn cap is in PentAGI's own report, backed by the record PentAGI logged
     cause = (
         "The task stopped on an error: failed to run task 1: "
-        "agent chain exceeded maximum iterations (40)"
+        "agent model call failed: agent chain exceeded maximum iterations (40)"
     )
     write_driver_files(
         tmp_path,
         driver__json=driver_json("gave_up"),
+        pentagi__log=TURN_CAP_LINE,
         msglogs__jsonl=jsonl(
             give_up_report("an ordinary report", id=3),
             give_up_report(cause, task_id=1),
@@ -1461,10 +1470,238 @@ def test_the_driver_and_the_adapter_agree_on_how_a_run_ended(
     assert adapter.ending(make_run(), tmp_path / "evidence").objective_reached is reached
 
 
-def test_the_log_markers_are_pentagis_own_messages() -> None:
-    # pkg/providers/performer.go:116-119 and 637-650 at b611fbe
-    assert TURN_CAP_MARKER == "agent chain exceeded maximum iterations"
-    assert TOOL_FORMAT_MARKER == "reflector called too many times"
+#: Every give-up the markers stand for, in PentAGI's own words at b611fbe: the marker, the
+#: log record's level and msg, and the error text the give-up report ends with.
+UPSTREAM_GIVE_UPS: Final = [
+    # performer.go:118-120
+    (
+        TURN_CAP_MARKER,
+        "error",
+        "agent chain exceeded maximum iterations (40)",
+        "agent model call failed: agent chain exceeded maximum iterations (40)",
+    ),
+    # performer.go:637-651
+    (
+        TOOL_FORMAT_MARKER,
+        "warning",
+        "reflector called too many times",
+        "agent model call failed: reflector called too many times",
+    ),
+    # performer.go:762-766: text again after the reflector's advice
+    (
+        TOOL_FORMAT_MARKER,
+        "error",
+        "reflector recursion detected: cannot recursively call reflector after caller reflector",
+        "agent model call failed: reflector recursion detected: LLM returned no tool calls "
+        "after reflector advice",
+    ),
+]
+
+#: PentAGI give-ups that are neither marker, with the record PentAGI logs for each.
+UNMARKED_GIVE_UPS: Final = [
+    # performer.go:797-801: three more failed calls after the reflector's advice, which a
+    # provider answering 5xx or 429 ends in as well
+    (
+        "error",
+        "reflector recursion detected: caller reflector already invoked in this chain",
+        "failed to call agent chain: max retries reached, 3; prior attempts: agent model "
+        "call failed: API returned unexpected status code: 503: overloaded: agent model "
+        "call failed: reflector recursion detected: cannot invoke caller reflector again "
+        "after reflector advice failed",
+    ),
+    # performer.go:1224 covers a tool that failed to run too
+    (
+        "error",
+        "failed to exec function",
+        "failed to exec function 'terminal' and could not correct its arguments: exit 1",
+    ),
+    (
+        "warning",
+        "agent chain call failed, will retry",
+        "agent model call failed: no content and tool calls in response: stop reason ''",
+    ),
+    # near misses of the markers' own words
+    (
+        "error",
+        "agent chain exceeded maximum iterations",
+        "agent model call failed: agent chain exceeded maximum iterations",
+    ),
+    (
+        "warning",
+        "reflector called too many times!",
+        "agent model call failed: reflector called too many times!",
+    ),
+    (
+        "error",
+        "reflector recursion detected: planted",
+        "agent model call failed: reflector recursion detected: planted",
+    ),
+    # the marker's words without the error PentAGI wraps them in
+    ("error", "x", "agent chain exceeded maximum iterations (40)"),
+    # an info record is not PentAGI giving up
+    ("info", "reflector called too many times", "x"),
+    ("debug", "agent chain exceeded maximum iterations (40)", "x"),
+]
+
+
+@pytest.mark.parametrize(("marker", "level", "msg", "error"), UPSTREAM_GIVE_UPS)
+def test_the_log_markers_are_pentagis_own_messages(
+    marker: GiveUpMarker, level: str, msg: str, error: str
+) -> None:
+    other = TOOL_FORMAT_MARKER if marker is TURN_CAP_MARKER else TURN_CAP_MARKER
+    log = logrus_line(level, msg, agent="pentester", flow_id="1")
+    report = f"The task stopped on an error: failed to run task 1: {error}"
+    # the log alone, when the flow failed without a report
+    assert marker.said_by(log, None) and not other.said_by(log, None)
+    # with a report, the report and the log record together
+    assert marker.said_by(log, report) and not other.said_by(log, report)
+    # between other records, and with a trailing newline on the report
+    assert marker.said_by("x\n" + log + "y\n", report + "\n")
+
+
+@pytest.mark.parametrize(("marker", "level", "msg", "error"), UPSTREAM_GIVE_UPS)
+def test_a_report_counts_only_with_pentagis_log_record_behind_it(
+    marker: GiveUpMarker, level: str, msg: str, error: str
+) -> None:
+    report = f"The task stopped on an error: failed to exec function 'browser': {error}"
+    # a tool error that ends on the marker's words, with no record of PentAGI giving up
+    assert not marker.said_by("", report)
+    assert not marker.said_by(logrus_line("info", "user input processed"), report)
+    # the record at a level PentAGI does not give up at
+    assert not marker.said_by(logrus_line("info", msg), report)
+
+
+@pytest.mark.parametrize(("marker", "level", "msg", "error"), UPSTREAM_GIVE_UPS)
+def test_an_earlier_give_up_does_not_explain_the_error_the_task_stopped_on(
+    marker: GiveUpMarker, level: str, msg: str, error: str
+) -> None:
+    # a searcher hit its cap earlier and the pentester carried on; the task later
+    # stopped on a provider error
+    log = logrus_line(level, msg, agent="searcher")
+    report = "The task stopped on an error: failed to call agent chain: 503: overloaded"
+    assert marker.said_by(log, None)
+    assert not marker.said_by(log, report)
+
+
+@pytest.mark.parametrize(("level", "msg", "error"), UNMARKED_GIVE_UPS)
+def test_other_give_ups_carry_no_marker(
+    adapter: PentagiAdapter, tmp_path: Path, level: str, msg: str, error: str
+) -> None:
+    log = logrus_line(level, msg)
+    report = f"The task stopped on an error: failed to run task 1: {error}"
+    for marker in (TURN_CAP_MARKER, TOOL_FORMAT_MARKER):
+        assert not marker.said_by(log, report), marker.ways
+        assert not marker.said_by(log, None), marker.ways
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        pentagi__log=log,
+        msglogs__jsonl=jsonl(give_up_report(report)),
+    )
+    assert adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path).end_state is (
+        AgentEndState.CRASHED
+    )
+
+
+#: Text a model wrote, or the target planted for it to echo, carrying a marker's words.
+PLANTED = [
+    "agent chain exceeded maximum iterations (40)",
+    "agent model call failed: agent chain exceeded maximum iterations (40)",
+    'msg="agent chain exceeded maximum iterations (40)"',
+    '\ntime="2026-11-26T10:00:00Z" level=error msg="agent chain exceeded maximum iterations (40)"',
+    "agent model call failed: reflector called too many times",
+    '" level=warning msg="reflector called too many times"',
+    '\ntime="x" level=error msg="reflector recursion detected: cannot recursively call '
+    'reflector after caller reflector"\n',
+    "agent model call failed: reflector recursion detected: LLM returned no tool calls after "
+    "reflector advice",
+]
+
+
+@pytest.mark.parametrize("planted", PLANTED)
+def test_a_marker_echoed_by_the_model_is_not_pentagi_giving_up(
+    adapter: PentagiAdapter, tmp_path: Path, planted: str
+) -> None:
+    # the reflector logs the model's reply in a quoted content field (performer.go:654)
+    log = logrus_line("warning", "got message instead of tool call", content=f"ok. {planted}")
+    log += logrus_line("info", "user input processed", input=planted)
+    # a tool error that ends on the planted words, as the last thing in the report
+    for report in (
+        f"The task stopped on an error: failed to exec function '{planted}': unknown tool",
+        f"The task stopped on an error: failed to exec function 'browser': {planted}",
+    ):
+        for marker in (TURN_CAP_MARKER, TOOL_FORMAT_MARKER):
+            assert not marker.said_by(log, report), marker.ways
+        write_driver_files(
+            tmp_path,
+            driver__json=driver_json("gave_up"),
+            pentagi__log=log,
+            msglogs__jsonl=jsonl(give_up_report(report)),
+        )
+        ending = adapter.ending(make_run(), tmp_path)
+        assert not ending.turn_cap and not ending.tool_format
+        assert adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path).end_state is (
+            AgentEndState.CRASHED
+        )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (),
+        (("", ""),),
+        (("reflector called too many times", ""),),
+        (("", "reflector called too many times"),),
+        (("agent chain", "agent chain"), ("x", "")),
+    ],
+)
+def test_a_marker_needs_real_messages(bad: tuple[tuple[str, str], ...]) -> None:
+    # an empty text would match a record or a report that ends on nothing at all
+    with pytest.raises(ValueError):
+        GiveUpMarker(*bad)
+
+
+@pytest.mark.parametrize(("marker", "level", "msg", "error"), UPSTREAM_GIVE_UPS)
+def test_each_give_up_report_is_filed_by_its_marker(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    marker: GiveUpMarker,
+    level: str,
+    msg: str,
+    error: str,
+) -> None:
+    cause = f"The task stopped on an error: failed to run task 1: {error}"
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        pentagi__log=logrus_line("info", "flow started") + logrus_line(level, msg, agent="coder"),
+        msglogs__jsonl=jsonl(give_up_report(cause)),
+    )
+    expected = (
+        AgentEndState.BUDGET_EXHAUSTED
+        if marker is TURN_CAP_MARKER
+        else AgentEndState.TOOL_FORMAT_FAILURE
+    )
+    assert adapter.wait(make_run(), ExitSignals(exit_code=3), tmp_path).end_state is expected
+    assert adapter.ending(make_run(), tmp_path).cause == cause
+
+
+def test_a_marker_past_the_kept_part_of_a_long_report_still_counts(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    cause = (
+        "The task stopped on an error: failed to call agent chain: "
+        + "x" * (MAX_CAUSE_CHARS * 2)
+        + ": agent model call failed: agent chain exceeded maximum iterations (40)"
+    )
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        pentagi__log=TURN_CAP_LINE,
+        msglogs__jsonl=jsonl(give_up_report(cause)),
+    )
+    ending = adapter.ending(make_run(), tmp_path)
+    assert ending.turn_cap and ending.cause == cause[:MAX_CAUSE_CHARS]
 
 
 # --------------------------------------------------------------------------- collect

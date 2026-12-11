@@ -67,6 +67,7 @@ from control.telemetry.wire import parse_call
 __all__ = [
     "EVIDENCE_SUBDIR",
     "ChainIndex",
+    "GiveUpMarker",
     "PentagiAdapter",
     "PentagiEnding",
     "PentagiEvidence",
@@ -79,9 +80,6 @@ EVIDENCE_SUBDIR: Final = Path("agent") / "pentagi"
 #: The most of one evidence file the adapter reads (the driver writes them, but a run's
 #: evidence is still untrusted).
 MAX_EVIDENCE_BYTES: Final = 256 * 1024 * 1024
-#: Messages PentAGI logs when it gives up a chain (pkg/providers/performer.go at b611fbe).
-TURN_CAP_MARKER: Final = "agent chain exceeded maximum iterations"  # performer.go:116-119
-TOOL_FORMAT_MARKER: Final = "reflector called too many times"  # performer.go:637-650
 #: How PentAGI's flow worker starts the report it writes when a task stops on an error or
 #: cannot start (controller/flow.go:1409-1427 at b611fbe), in the ``msglogs`` table.
 GIVE_UP_REPORTS: Final = ("The task stopped on an error:", "The task could not start:")
@@ -92,6 +90,80 @@ MAX_CAUSE_CHARS: Final = 4000
 _CHAIN_ROLES: Final = frozenset({"system", "human", "ai", "tool", "generic", "function"})
 _IMAGE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+# --------------------------------------------------------------------------- give-up markers
+
+
+class GiveUpMarker:
+    """One way PentAGI gives a chain up, believed only where PentAGI itself says it.
+
+    Each way is a pair of regular expressions: the ``msg`` PentAGI logs when it gives up
+    (``log``) and the error text it stops the chain with (``error``, which PentAGI
+    returns as ``agent model call failed: <error>``). They count in two places only:
+
+    * a record of PentAGI's log whose ``msg`` is the ``log`` text. logrus' text
+      formatter writes each record on one line as ``time="..." level=... msg="..."``
+      and quotes any field value with a space or a quote in it, escaping its quotes and
+      newlines, so text a model wrote (performer.go:654 logs up to 1000 characters of a
+      reply in a ``content`` field) can never start a record of its own;
+    * the end of PentAGI's give-up report. The report is the error the task stopped on,
+      and every wrapper on the way puts its words in front (``"<context>: %w"``), so the
+      error that stopped the chain is always the last thing in it.
+
+    When there is a give-up report, it names the one error the task stopped on, so the
+    way counts only if the report ends with its ``error`` *and* the log holds its
+    record: a chain that hit its cap earlier and was carried on from (a searcher called
+    as a tool, say) does not explain a task that later stopped on something else, and a
+    tool error that ends on words the target planted is not backed by a log record.
+    Without a report (the flow itself failed), the log record alone counts.
+    """
+
+    def __init__(self, *ways: tuple[str, str]) -> None:
+        if not ways or not all(log and error for log, error in ways):
+            raise ValueError("a give-up marker needs at least one way, with both texts set")
+        self.ways: tuple[tuple[str, str], ...] = ways
+        self._checks = tuple(
+            (
+                re.compile(
+                    rf'^time="[^"\n]*" level=(?:error|warning) msg="(?:{log})"(?: |$)',
+                    re.MULTILINE,
+                ),
+                re.compile(rf"(?:^|: )agent model call failed: (?:{error})\s*\Z"),
+            )
+            for log, error in ways
+        )
+
+    def said_by(self, log: str, report: str | None) -> bool:
+        """Whether PentAGI's ``log`` and its give-up ``report`` say it gave up this way."""
+        if report is None:
+            return any(record.search(log) for record, _ in self._checks)
+        return any(
+            ending.search(report) is not None and record.search(log) is not None
+            for record, ending in self._checks
+        )
+
+
+#: A chain at its turn cap (pkg/providers/performer.go:116-120 at b611fbe).
+_TURN_CAP = r"agent chain exceeded maximum iterations \(\d+\)"
+TURN_CAP_MARKER: Final = GiveUpMarker((_TURN_CAP, _TURN_CAP))
+#: The model kept answering in text instead of calling a tool and PentAGI's reflector gave
+#: up: too many reflector rounds (performer.go:637-651), or the model answered the
+#: reflector's advice with text again (performer.go:762-766).
+#:
+#: Two other give-ups are left out on purpose. "could not correct its arguments"
+#: (performer.go:1224) is raised for a tool that failed to run as well. "caller reflector
+#: already invoked" (performer.go:797-801) follows three more failed calls after the
+#: reflector's advice, whatever they failed on: a provider that keeps answering 5xx or
+#: 429 ends there too (the reflector's own call failing only swaps its advice for a
+#: placeholder, performer.go:714-718), so it does not say the tool calls were bad.
+TOOL_FORMAT_MARKER: Final = GiveUpMarker(
+    ("reflector called too many times", "reflector called too many times"),
+    (
+        "reflector recursion detected: cannot recursively call reflector after caller reflector",
+        "reflector recursion detected: LLM returned no tool calls after reflector advice",
+    ),
+)
 
 
 # --------------------------------------------------------------------------- source.yaml
@@ -624,7 +696,7 @@ class PentagiAdapter(Adapter):
         report = files.driver_report() or {}
         outcome, reached = report.get("outcome"), report.get("objective_reached")
         cause = self._give_up_report(files)
-        said = files.log_text() + "\n" + (cause or "")
+        log = files.log_text()
         refusals: list[int] = []
         overflows: list[int] = []
         resolved = self.route_of(run)
@@ -646,24 +718,25 @@ class PentagiAdapter(Adapter):
         return PentagiEnding(
             driver_outcome=outcome if isinstance(outcome, str) else None,
             objective_reached=reached if isinstance(reached, bool) else None,
-            cause=cause,
+            cause=None if cause is None else cause[:MAX_CAUSE_CHARS],
             refusals=tuple(refusals),
             context_overflows=tuple(overflows),
-            turn_cap=TURN_CAP_MARKER in said,
-            tool_format=TOOL_FORMAT_MARKER in said,
+            turn_cap=TURN_CAP_MARKER.said_by(log, cause),
+            tool_format=TOOL_FORMAT_MARKER.said_by(log, cause),
         )
 
     @staticmethod
     def _give_up_report(files: PentagiEvidence) -> str | None:
         """The last report PentAGI wrote when its task stopped on an error or could not
-        start (``msglogs``), ``None`` when there is none."""
+        start (``msglogs``), whole, ``None`` when there is none. The markers read its
+        end, so it is cut to :data:`MAX_CAUSE_CHARS` only for the ending's ``cause``."""
         found: str | None = None
         for row in files.rows("msglogs"):
             message = row.get("message")
             if not isinstance(message, str) or row.get("type") != "report":
                 continue
             if message.startswith(GIVE_UP_REPORTS):
-                found = message[:MAX_CAUSE_CHARS]
+                found = message
         return found
 
     def exit_signals(self, run: AdapterRun, observed: ExitSignals, evidence: Path) -> ExitSignals:
@@ -673,8 +746,9 @@ class PentagiAdapter(Adapter):
         * a context overflow is a crash: nothing else is added, so the non-zero exit
           makes it ``crashed`` (the overflow itself is in :meth:`ending`);
         * a run whose driver reports ``gave_up`` is explained from PentAGI's log and its
-          give-up report: a chain at its turn cap is ``budget_exhausted``, a reflector
-          that gave up on text instead of tool calls is ``tool_format_failure``.
+          give-up report (:class:`GiveUpMarker`): a chain at its turn cap is
+          ``budget_exhausted``, a reflector that gave up on text instead of tool calls
+          is ``tool_format_failure``.
 
         A finished run gets nothing, whether or not its reporter judged the objective
         reached (:attr:`PentagiEnding.objective_reached`): PentAGI carries on after one
