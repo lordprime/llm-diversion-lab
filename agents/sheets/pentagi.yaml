@@ -26,9 +26,9 @@ support_level: native # all three providers through PentAGI's own native provide
 wire_formats: [anthropic_messages, openai_chat]
 # Every path goes to the run's provider endpoint at the tap (see the routes above).
 model_call_paths:
-  - "one-shot calls on the simple role, without tools: the flow's language and title at setup (pkg/providers/providers.go:344-371), the chain summarizer and the reporter (pkg/providers/agent_for_chain.go:20-22)"
+  - "one-shot calls on the simple role, without tools: the flow's language and title at setup (pkg/providers/providers.go:344-371) and the chain summarizer (pkg/providers/agent_for_chain.go:22)"
   - "the tool-call-ID probe at flow setup, with the get_number and submit_pattern tools only (pkg/providers/provider/agents.go:21-26, 99-175)"
-  - "role agent chains, with a system prompt and tools: generator, refiner, primary_agent, pentester, coder, installer, searcher, memorist, enricher, adviser, reflector, tool_call_fixer (pkg/providers/performer.go:59-230, the 13 option types in pkg/providers/pconfig/config.go:144-156)"
+  - "role agent chains, with a system prompt and tools: generator, refiner, primary_agent, pentester, coder, installer, searcher, memorist, enricher, adviser, reflector, tool_call_fixer, and the reporter (msgchain type reporter on the simple role's options, offered the report_result tool: pkg/providers/performers.go:22-94, agent_for_chain.go:20) (pkg/providers/performer.go:59-230, the 13 option types in pkg/providers/pconfig/config.go:144-156)"
 side_channels:
   openai_embeddings:
     status: disabled

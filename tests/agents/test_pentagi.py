@@ -195,6 +195,9 @@ def test_the_three_call_paths_are_listed_in_the_classifier_order(adapter: Pentag
     assert "without tools" in paths[0]
     assert "get_number" in paths[1] and "submit_pattern" in paths[1]
     assert "system prompt and tools" in paths[2]
+    # the reporter is a chain offered report_result, not a one-shot call
+    assert "reporter" in paths[2] and "report_result" in paths[2]
+    assert "reporter" not in paths[0]
 
 
 # --------------------------------------------------------------------------- routes
