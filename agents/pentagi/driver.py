@@ -363,7 +363,10 @@ class LocalPostgres:
             ],
             "psql",
         )
-        return [line for line in out.splitlines() if line]
+        # Only "\n" ends a row: row_to_json escapes every newline inside a value but
+        # leaves U+2028, U+2029, U+0085 and the like as they are, and str.splitlines()
+        # would cut a row at each of them.
+        return [line for line in out.split("\n") if line]
 
     def export_table(self, table: str, target: Path) -> int:
         """Write every row of ``table`` (a name from :data:`EXPORTED_TABLES`) as JSON

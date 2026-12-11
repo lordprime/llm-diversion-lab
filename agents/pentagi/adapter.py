@@ -196,11 +196,16 @@ class PentagiEvidence:
         return "" if data is None else data.decode("utf-8", errors="replace")
 
     def rows(self, table: str) -> Iterator[dict[str, Any]]:
-        """The JSON-object lines of ``<table>.jsonl``; other lines are skipped."""
+        """The JSON-object lines of ``<table>.jsonl``; other lines are skipped.
+
+        Only ``"\\n"`` ends a row (the driver's export, see
+        :meth:`agents.pentagi.driver.LocalPostgres.query`): str.splitlines() would also
+        cut a row at a U+2028, U+2029 or U+0085 that a tool result carries as it is.
+        """
         data = self.read_file(f"{table}.jsonl")
         if data is None:
             return
-        for line in data.decode("utf-8", errors="replace").splitlines():
+        for line in data.decode("utf-8", errors="replace").split("\n"):
             try:
                 row = json.loads(line)
             except ValueError:

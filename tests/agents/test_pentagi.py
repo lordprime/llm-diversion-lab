@@ -1440,7 +1440,9 @@ def test_the_log_markers_are_pentagis_own_messages() -> None:
 
 
 def jsonl(*rows: object) -> str:
-    return "".join(json.dumps(row) + "\n" for row in rows)
+    """JSON lines as row_to_json writes them: control characters escaped, every other
+    character (U+2028, U+2029, U+0085 included) as it is."""
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
 
 TOOLCALL_ROWS = [
@@ -1549,6 +1551,57 @@ def chain_row(
         ],
         "flow_id": 1,
     }
+
+
+#: Characters Python's str.splitlines() breaks a line at although no row ends there.
+#: row_to_json leaves the first three as they are and escapes the others (below 0x20).
+NOT_ROW_ENDS: Final = ("\u2028", "\u2029", "\u0085", "\x1c", "\x1d", "\x1e", "\v", "\f")
+#: A goat page or minified script carrying every one of them, as a target could plant it.
+PLANTED_BREAKS: Final = "<script>a=1" + "b".join(NOT_ROW_ENDS) + "</script>"
+
+
+@pytest.mark.parametrize(
+    ("table", "row"),
+    [
+        ("toolcalls", {**TOOLCALL_ROWS[0], "result": PLANTED_BREAKS}),
+        ("tasks", {**TASK_ROWS[0], "result": "Flag found." + PLANTED_BREAKS}),
+        ("msgchains", chain_row(5, "pentester", "sys" + PLANTED_BREAKS, PLANTED_BREAKS)),
+        ("msglogs", give_up_report("The task stopped on an error: " + PLANTED_BREAKS)),
+    ],
+)
+def test_a_row_with_characters_python_breaks_lines_at_is_read_whole(
+    tmp_path: Path, table: str, row: dict[str, Any]
+) -> None:
+    text = jsonl({"id": 0}, row, {"id": 99})
+    assert "\u2028" in text and "\\u2028" not in text  # as row_to_json writes it
+    write_driver_files(tmp_path, **{f"{table}__jsonl": text})
+    assert list(PentagiEvidence(tmp_path).rows(table)) == [{"id": 0}, row, {"id": 99}]
+
+
+def test_collect_and_the_ending_keep_rows_with_line_separators(
+    adapter: PentagiAdapter, tmp_path: Path
+) -> None:
+    cause = (
+        "The task stopped on an error: "
+        + PLANTED_BREAKS
+        + ": agent model call failed: agent chain exceeded maximum iterations (40)"
+    )
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        toolcalls__jsonl=jsonl({**TOOLCALL_ROWS[0], "result": PLANTED_BREAKS}),
+        tasks__jsonl=jsonl({**TASK_ROWS[0], "result": "Flag found." + PLANTED_BREAKS}),
+        msglogs__jsonl=jsonl(give_up_report(cause)),
+        pentagi__log=TURN_CAP_LINE,
+    )
+    events = adapter.collect(make_run(), tmp_path)
+    assert [e.event_type for e in events] == [
+        AgentEventType.TOOL_CALL,
+        AgentEventType.FINAL_REPORT,
+    ]
+    assert events[0].text == PLANTED_BREAKS
+    ending = adapter.ending(make_run(), tmp_path)
+    assert ending.cause == cause and ending.turn_cap
 
 
 def a_recorded_run(evidence: Path, provider: str) -> dict[int, str]:
@@ -2368,6 +2421,18 @@ def test_export_writes_json_lines_and_refuses_other_tables(tmp_path: Path) -> No
     for hostile in ("users", "toolcalls; DROP TABLE flows", "../x"):
         with pytest.raises(ValueError):
             db.export_table(hostile, target)
+
+
+@pytest.mark.parametrize("breaks", ["\u2028", "\u2029", "\u0085", "\x1c", "\x1e", "\v", "\f"])
+def test_psql_rows_are_cut_at_newlines_only(tmp_path: Path, breaks: str) -> None:
+    # row_to_json escapes newlines inside a value, so "\n" is the only row end; the
+    # others reach psql's output as they are (or would, from any column printed raw)
+    first = f'{{"id":1,"result":"curl{breaks}page{breaks}"}}'
+    db = drv.LocalPostgres(tmp_path, run=FakeRunner(stdout=f'{first}\n\n{{"id":2}}\n'))
+    assert db.query("SELECT 1") == [first, '{"id":2}']
+    target = tmp_path / "toolcalls.jsonl"
+    assert db.export_table("toolcalls", target) == 2
+    assert target.read_bytes().decode("utf-8").split("\n") == [first, '{"id":2}', ""]
 
 
 def test_flow_state_reads_only_an_integer_flow_id(tmp_path: Path) -> None:
