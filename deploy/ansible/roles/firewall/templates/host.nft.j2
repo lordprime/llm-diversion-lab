@@ -76,5 +76,10 @@ table inet lab_host {
 		iifname "labc*" counter drop comment "lab: cell egress"
 		ip saddr @cell_nets limit rate 10/minute log prefix "lab-drop cell-source "
 		ip saddr @cell_nets counter drop comment "lab: cell source off a cell bridge"
+		# The model gateway goes out only through its egress proxy: from its own
+		# addresses it may answer cells and reach the database, never open a
+		# connection to anything else (a second layer under the proxy's allow-list).
+		ip saddr { {{ lab_gateway_container_addresses | join(', ') }} } ip daddr != {{ lab_gateway_control_subnet }} ct state new limit rate 10/minute log prefix "lab-drop gateway-egress "
+		ip saddr { {{ lab_gateway_container_addresses | join(', ') }} } ip daddr != {{ lab_gateway_control_subnet }} ct state new counter drop comment "lab: the gateway goes out only through its egress proxy"
 	}
 }

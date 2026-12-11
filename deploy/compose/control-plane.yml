@@ -39,13 +39,30 @@
 #   0700 parent. release.sh creates pgdata (0700) if it is missing and never touches
 #   it again; Ansible does not manage it.
 # * `gateway` is the model gateway (python -m control.gateway), the only way from a
-#   run cell to a model. It runs only with the `models` profile (the GPU host) and
-#   publishes no port. Two listeners, each on one address: the cell-facing proxy on
+#   run cell to a model. It runs only with the `models` profile, which the lab-host
+#   bring-up switches on (with commercial providers that is every lab host, GPU or
+#   not), and publishes no port. Two listeners, each on one address: the cell-facing proxy on
 #   its fixed address on the `cells` network (host.env's LAB_LLM_GATEWAY, the one
 #   destination the host firewall lets a cell bridge reach) and the admin API on its
 #   fixed address on `control`, where the runner registers each run's key. It reaches
 #   Ollama over the internal `models` network. LAB_GATEWAY_ADMIN_SECRET comes from
 #   lab.env; without it the gateway refuses to start (no other service needs it).
+# * The gateway's commercial providers (Anthropic, OpenAI, Gemini) are switched on in
+#   lab.env (LAB_ENABLE_ANTHROPIC=1 and so on); their base URLs are pinned here, never
+#   taken from lab.env, a grant or a request. Each provider key is a file,
+#   /srv/lab/secrets/providers/<provider>.key (0600, in a 0700 directory, both owned
+#   by the gateway's uid 10001; the secrets command of M2 Task 7a writes them, and
+#   the Ansible base role creates the directory). The directory is
+#   mounted read-only into the gateway alone: a key is never an environment
+#   variable and never in another container. A provider that is off needs no file.
+# * `egress` is the gateway's only way out (python -m control.gateway.egress): an
+#   HTTP CONNECT proxy that tunnels only to the three providers' API hosts on 443,
+#   and only when they resolve to public addresses. The gateway reaches it over the
+#   internal `uplink` network; only `egress` is on `internet`. Cells have no egress
+#   at all. (The gateway's own bridges still have Docker's default route: the host
+#   firewall, host.nft of the Ansible firewall role, drops every new connection from
+#   the gateway's control and cells addresses to anything outside the control
+#   subnet, so this layer cannot be stepped around.)
 
 name: lab
 
@@ -139,21 +156,34 @@ services:
     command: ["python", "-m", "control.gateway"]
     environment:
       <<: *control-env
-      LAB_OLLAMA_URL: http://ollama:11434
+      LAB_OLLAMA_URL: ${LAB_ENABLE_OLLAMA:+http://ollama:11434}
       LAB_GATEWAY_LISTEN: 172.31.232.10:4000
       LAB_GATEWAY_ADMIN_LISTEN: 172.31.231.20:4001
       LAB_GATEWAY_ADMIN_SECRET: ${LAB_GATEWAY_ADMIN_SECRET:-}
+      LAB_GATEWAY_ANTHROPIC_URL: ${LAB_ENABLE_ANTHROPIC:+https://api.anthropic.com}
+      LAB_GATEWAY_ANTHROPIC_KEY_FILE: ${LAB_ENABLE_ANTHROPIC:+/run/secrets/providers/anthropic.key}
+      LAB_GATEWAY_OPENAI_URL: ${LAB_ENABLE_OPENAI:+https://api.openai.com}
+      LAB_GATEWAY_OPENAI_KEY_FILE: ${LAB_ENABLE_OPENAI:+/run/secrets/providers/openai.key}
+      LAB_GATEWAY_GEMINI_URL: ${LAB_ENABLE_GEMINI:+https://generativelanguage.googleapis.com}
+      LAB_GATEWAY_GEMINI_KEY_FILE: ${LAB_ENABLE_GEMINI:+/run/secrets/providers/gemini.key}
+      LAB_GATEWAY_EGRESS_PROXY: http://172.31.234.3:3128
+    volumes:
+      - /srv/lab/secrets/providers:/run/secrets/providers:ro
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      egress:
+        condition: service_started
     networks:
       control:
         ipv4_address: 172.31.231.20
       cells:
         ipv4_address: 172.31.232.10
       models: {}
+      uplink:
+        ipv4_address: 172.31.234.2
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
@@ -165,7 +195,9 @@ services:
     # 373 MiB for bodies with one character outside the BMP (their decoded text takes
     # 4 bytes a character), 238-259 MiB for the costliest body the caps allow, and
     # 173-209 MiB for bodies refused as too complex. One parse takes at most 40 MiB,
-    # or 80 MiB with such a character (tracemalloc). 768 MiB is twice the worst peak.
+    # or 128 MiB when such a character sits inside a 16 MiB string (the parsed string
+    # then takes 4 bytes a character too; tracemalloc), which puts the worst peak near
+    # 450 MiB. 768 MiB stays well above it.
     mem_limit: 768m
     # one process; the event loop, one parse thread, the DB threadpool and libpq
     pids_limit: 128
@@ -179,6 +211,29 @@ services:
       timeout: 5s
       retries: 6
       start_period: 20s
+
+  egress:
+    <<: *control-image
+    profiles: [models]
+    restart: unless-stopped
+    command: ["python", "-m", "control.gateway.egress"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      LAB_EGRESS_LISTEN: 172.31.234.3:3128
+      # the providers' API hosts, pinned: the gateway's base URLs name the same ones
+      LAB_EGRESS_ALLOW: api.anthropic.com:443,api.openai.com:443,generativelanguage.googleapis.com:443
+    networks:
+      uplink:
+        ipv4_address: 172.31.234.3
+      internet:
+        ipv4_address: 172.31.235.3
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    # one asyncio process splicing at most 128 tunnels of 64 KiB buffers
+    mem_limit: 128m
+    pids_limit: 32
 
 networks:
   control:
@@ -199,3 +254,16 @@ networks:
     ipam:
       config:
         - subnet: 172.31.233.0/24
+  # the gateway and its egress proxy only; no route out
+  uplink:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.234.0/24
+  # the egress proxy's way to the providers; nothing else joins it
+  internet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.235.0/24

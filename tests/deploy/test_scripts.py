@@ -1624,6 +1624,23 @@ def test_host_nft_gateway_exception(firewall_gateway: Path) -> None:
     assert gateway < drop
 
 
+@pytest.mark.parametrize("variant", ["firewall_default", "firewall_gateway"])
+def test_host_nft_lets_the_gateway_out_only_through_its_proxy(
+    variant: str, request: pytest.FixtureRequest
+) -> None:
+    rendered: Path = request.getfixturevalue(variant)
+    result = _in_netns("nft --file host.nft && nft list table inet lab_host", rendered)
+    assert result.returncode == 0, result.stderr
+    forward = _chain(result.stdout, "forward")
+    needles = ("ip saddr { 172.31.231.20, 172.31.232.10 }", "ip daddr != 172.31.231.0/24")
+    log = _index(forward, *needles, "ct state new", 'log prefix "lab-drop gateway-egress')
+    drop = _index(forward, *needles, "ct state new", "counter", "drop")
+    assert log < drop
+    # replies to cells and to the database are not new connections: nothing else
+    # about the gateway is accepted or dropped here
+    assert [i for i, r in enumerate(forward) if "172.31.231.20" in r] == [log, drop]
+
+
 EGRESS_SCRIPT = """\
 set -euo pipefail
 nft --file host.nft

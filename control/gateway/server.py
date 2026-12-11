@@ -50,6 +50,9 @@ log = logging.getLogger(__name__)
 
 #: Open connections the admin listener takes: the runner needs a handful.
 ADMIN_MAX_CONNECTIONS = 32
+#: Where refusals of peers with no connection of their own are counted (no address
+#: is empty).
+ANY_PEER = "*"
 
 
 class HeadDeadlineProtocol(H11Protocol):
@@ -89,16 +92,21 @@ class HeadDeadlineProtocol(H11Protocol):
         peer_full = self.peers[peer] >= self.peer_cap
         if peer_full or self.peers.total() >= self.total_cap:
             # refused before uvicorn sees the connection, so it never counts against
-            # uvicorn's own limit (whose answer is a plain-text 503)
-            self.refused[peer] += 1
-            if str(self.refused[peer]).strip("0") == "1":  # the 1st, 10th, 100th...
+            # uvicorn's own limit (whose answer is a plain-text 503). A peer with no
+            # connection of its own is counted under one shared entry: its own entry
+            # would never be popped, since no connection of it ever closes.
+            counted = peer if self.peers[peer] else ANY_PEER
+            self.refused[counted] += 1
+            if str(self.refused[counted]).strip("0") == "1":  # the 1st, 10th, 100th...
                 log.warning(
                     "gateway: peer %s has %d connections (%d in all); refused %d so far",
                     peer,
                     self.peers[peer],
                     self.peers.total(),
-                    self.refused[peer],
+                    self.refused[counted],
                 )
+            if not self.peers[peer]:
+                del self.peers[peer]  # the lookup above must not leave an empty entry
             transport.write(PEER_BUSY_RESPONSE if peer_full else GATEWAY_BUSY_RESPONSE)
             transport.close()
             return
@@ -106,6 +114,12 @@ class HeadDeadlineProtocol(H11Protocol):
         self.peers[peer] += 1
         super().connection_made(transport)
         self._arm()
+
+    def _unsupported_upgrade_warning(self) -> None:
+        # uvicorn logs two warnings for every request asking for an upgrade it will not
+        # do; a cell could triple the gateway's log rate with them. The request itself
+        # is still answered (and logged) like any other.
+        return
 
     def handle_websocket_upgrade(self, event: Any) -> None:
         # The gateway speaks plain HTTP. uvicorn would hand the socket to a WebSocket
@@ -215,7 +229,9 @@ class Gateway:
                 # the protocol refuses connections past max_connections with the
                 # gateway's JSON 503 first; uvicorn's own limit (a plain-text 503 once
                 # it holds this many) stays one above, as a backstop
-                limit_concurrency=config.max_connections + 1,
+                # (calls still awaiting an upstream after their client left, at most
+                # max_upstream_connections, also count as tasks to uvicorn)
+                limit_concurrency=config.max_connections + config.max_upstream_connections + 1,
                 http=protocol,
             ),
             self._server(
@@ -267,10 +283,10 @@ class Gateway:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(sig, self.stop)
         log.info(
-            "gateway: proxy on %s, admin on %s, upstream %s",
+            "gateway: proxy on %s, admin on %s, providers %s",
             self._config.listen,
             self._config.admin_listen,
-            self._config.upstream_base,
+            ", ".join(f"{u.provider.value} at {u.root}" for u in self._config.upstreams),
         )
         proxy, admin = self._servers
         tasks = [

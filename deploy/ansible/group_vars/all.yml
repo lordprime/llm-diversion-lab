@@ -4,6 +4,11 @@
 
 lab_root: /srv/lab
 
+# The uid (and gid) the model gateway runs as: the control-plane image's user. Owns
+# /srv/lab/secrets/providers and the provider key files in it (0700 / 0600), so only
+# the gateway, which mounts that directory, can read them.
+lab_gateway_uid: 10001
+
 # How long apt and dpkg wait for the package lock, in seconds. On a freshly started
 # container unattended-upgrades (apt-daily-upgrade.service) holds it for many
 # minutes; the apt module's default (60 s) then fails the bootstrap. Every apt task
@@ -23,6 +28,15 @@ lab_cell_networks:
 # networks.
 lab_llm_gateway_address: ""
 lab_llm_gateway_port: 4000
+
+# The model gateway's own addresses on the two control-plane networks with a route
+# out (deploy/compose/control-plane.yml: `control` and `cells`), and the `control`
+# subnet, where it opens its database connections. The host firewall lets these
+# addresses open no connection anywhere else: the gateway reaches the providers only
+# through its egress proxy, which sits on a network of its own. Harmless on a host
+# that runs no gateway (nothing uses the addresses there).
+lab_gateway_container_addresses: [172.31.231.20, 172.31.232.10]
+lab_gateway_control_subnet: 172.31.231.0/24
 
 # Upstream resolvers for Docker's embedded DNS (daemon.json "dns"). Required, set
 # per host in hosts.yml `vars:`: non-loopback IPv4 only, so a cell's DNS query is

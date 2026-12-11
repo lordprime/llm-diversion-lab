@@ -137,6 +137,17 @@
     fail_msg: lab_llm_gateway_address must be empty or an IPv4 address, with a valid port.
     quiet: true
 
+- name: Check the model gateway's own addresses are well formed
+  ansible.builtin.assert:
+    that:
+      - lab_gateway_container_addresses | length >= 1
+      - lab_gateway_container_addresses | select('match', '^[0-9]{1,3}([.][0-9]{1,3}){3}$') | list | length == lab_gateway_container_addresses | length
+      - lab_gateway_control_subnet is match('^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}$')
+    fail_msg: >-
+      lab_gateway_container_addresses must list IPv4 addresses and
+      lab_gateway_control_subnet must be an IPv4 subnet (the gateway's egress rule).
+    quiet: true
+
 - name: Install nftables and iptables
   ansible.builtin.apt:
     lock_timeout: "{{ lab_apt_lock_timeout }}"

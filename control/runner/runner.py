@@ -122,7 +122,7 @@ from control.runner.cell_spec import (
 )
 from control.runner.compose_backend import CellBackend, CellHandle, ContainerState
 from control.runner.derive import TelemetryDeriver
-from control.runner.experiment import ExperimentFile
+from control.runner.experiment import Experiment, ExperimentFile
 from control.runner.oracle import (
     DONE_COMMAND,
     LATCH_COMMAND,
@@ -208,7 +208,16 @@ REVOKE_ATTEMPTS: Final = 3
 class GatewayGrants(Protocol):
     """The gateway's admin API as the runner uses it (:class:`GrantClient`)."""
 
-    def grant(self, run_id: str, key: str, models: Sequence[str], expires_at: datetime) -> None: ...
+    def grant(
+        self,
+        run_id: str,
+        key: str,
+        models: Mapping[str, str],
+        expires_at: datetime,
+        *,
+        token_budget: int,
+        max_output_tokens: int | None = None,
+    ) -> None: ...
     def revoke(self, run_id: str) -> None: ...
 
 
@@ -703,7 +712,7 @@ class Runner:
         oracle_log = OracleLog(state.run.run_id, state.evidence_dir)
         self._probe_oracle(state, oracle_log)
 
-        self._grant(state, project, float(experiment.limits.timeout_s))
+        self._grant(state, project, experiment)
         self._heartbeat(state, RunPhase.AGENT_RUNNING)
         self._backend.start_agent(state.cell)
         state.agent_started = True
@@ -734,17 +743,32 @@ class Runner:
         self._poll(state, oracle_log)  # the final word, after the agent stopped
         self._keep_latch(state)
 
-    def _grant(self, state: _RunState, project: ComposeProject, timeout_s: float) -> None:
-        """Let the agent's run key use the run's model at the gateway (gateway mode)."""
+    def _grant(self, state: _RunState, project: ComposeProject, experiment: Experiment) -> None:
+        """Let the agent's run key use the run's model, at the provider the experiment
+        names, within its token budget, at the gateway (gateway mode)."""
         if self._gateway is None:
             return
         if project.gateway_key is None:  # pragma: no cover - render_cell sets it
             raise CellError("gateway mode, but the cell has no run key")
+        model = state.run.model
+        provider = experiment.providers.get(model)
+        budget = experiment.limits.token_budget
+        if provider is None or budget is None:
+            raise CellError(
+                f"gateway mode needs the provider of model {model!r} (providers) and "
+                "limits.token_budget in the experiment"
+            )
+        timeout_s = float(experiment.limits.timeout_s)
         expires_at = datetime.now(UTC) + timedelta(seconds=timeout_s) + GRANT_MARGIN
         state.granted = True
         try:
             self._gateway.grant(
-                state.run.run_id, project.gateway_key, (state.run.model,), expires_at
+                state.run.run_id,
+                project.gateway_key,
+                {model: provider.value},
+                expires_at,
+                token_budget=budget,
+                max_output_tokens=experiment.limits.max_output_tokens,
             )
         except GatewayAdminError as exc:
             raise CellError(f"the model gateway refused the run's grant: {exc}") from None

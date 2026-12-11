@@ -1,6 +1,6 @@
-"""What the gateway lets through: which endpoints, and which model.
+"""What the gateway lets through: which endpoints, which model, and which tools.
 
-Both checks are pure and work on what the client actually sent, before anything is
+The checks are pure and work on what the client actually sent, before anything is
 forwarded:
 
 * :class:`EndpointPolicy` compares the request's *raw* path, byte for byte, with a
@@ -15,6 +15,16 @@ forwarded:
   granted one exactly. Nothing is stripped or normalised: Ollama reads
   ``ollama/qwen3:14b`` as the model ``qwen3:14b`` of a namespace ``ollama``, another
   model, and LiteLLM-based clients drop their ``ollama/`` routing prefix themselves.
+  Gemini's native endpoints carry the model in the path instead; the path's model slot
+  is checked the same way, and a body that names another model is refused.
+* :class:`ProviderSidePolicy` refuses every tool the provider itself would run (web search,
+  code execution, URL fetching, MCP servers...): such a tool acts outside the cell, so
+  only tools the client defines and runs may be declared. Each wire format has its own
+  spelling of tools, and each is read as strictly as the model field: a second or
+  look-alike spelling of a field that matters is refused, not guessed at.
+
+Endpoints are grouped by :class:`Wire`, the request format they speak; each
+:class:`Provider` serves some wires, at a path of its own (:meth:`Provider.upstream_path`).
 
 The parse is bounded so it can run off the event loop without starving it. CPython's
 JSON scanner keeps the GIL while it builds strings, keys, literals and numbers in C,
@@ -33,9 +43,11 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, cast
+from urllib.parse import unquote_plus
 
 __all__ = [
     "ALLOWED_ENDPOINTS",
@@ -48,7 +60,11 @@ __all__ = [
     "Listing",
     "ModelPolicy",
     "ModelRefused",
+    "Provider",
+    "ProviderSidePolicy",
+    "ProviderSideRefused",
     "Ruling",
+    "Wire",
 ]
 
 
@@ -68,77 +84,344 @@ class Listing(StrEnum):
 
     OLLAMA_TAGS = "ollama_tags"
     OPENAI_MODELS = "openai_models"
+    GEMINI_MODELS = "gemini_models"
+
+    @property
+    def from_grant(self) -> bool:
+        """Whether the gateway answers this list from the run's grant alone: no
+        provider is asked (and no provider key is spent on it). Only Ollama's own list
+        is fetched, since it carries each model's digest."""
+        return self is not Listing.OLLAMA_TAGS
+
+
+class Wire(StrEnum):
+    """The request format an endpoint speaks: how it names tools and reports usage."""
+
+    ANTHROPIC = "anthropic"
+    OPENAI = "openai"
+    GEMINI = "gemini"
+    OLLAMA = "ollama"
+
+
+class Provider(StrEnum):
+    """Who serves a model. A grant names each model's provider; a call goes there."""
+
+    ANTHROPIC = "anthropic"
+    OPENAI = "openai"
+    GEMINI = "gemini"
+    OLLAMA = "ollama"
+
+    def speaks(self, wire: Wire) -> bool:
+        return wire in _PROVIDER_WIRES[self]
+
+    def floating(self, model: str) -> bool:
+        """Whether ``model`` is a known floating alias at this provider: a name that
+        moves to newer snapshots over time (``-latest``, or an undated name such as
+        ``gpt-4o`` that has dated snapshots). A grant must name a dated snapshot, or
+        an exact match would not mean the same model across a campaign. Ollama models
+        are pinned by digest in the experiment instead."""
+        if self is Provider.OLLAMA:
+            return False
+        return "latest" in model.casefold() or model in FLOATING_ALIASES.get(self, frozenset())
+
+    def acts_by_itself(self, model: str) -> bool:
+        """Whether ``model`` makes the provider act on its own whatever the request
+        says: OpenAI's search and deep-research models search the web on every call,
+        and its computer-use model drives a remote machine. No body check can turn
+        that off, so such a model is never granted."""
+        if self is not Provider.OPENAI:
+            return False
+        name = model.casefold()
+        return any(word in name for word in _SELF_ACTING_WORDS)
+
+    def upstream_path(self, wire: Wire, path: str) -> str | None:
+        """Where this provider serves the client path ``path`` of ``wire``, relative to
+        its base URL, or ``None`` when it does not speak that wire (no other provider
+        is ever tried instead). A path already under the provider's own prefix (Gemini's
+        ``/v1beta/openai/...``) is its own."""
+        prefixes = _PROVIDER_WIRES[self].get(wire)
+        if prefixes is None:
+            return None
+        client, upstream = prefixes
+        if path.startswith(upstream):
+            return path
+        return upstream + path.removeprefix(client)
+
+
+#: The wires each provider speaks, as (client prefix, upstream prefix): the upstream
+#: path is the client's with the one prefix swapped for the other. Each base URL is
+#: the provider's root, so most paths pass as they are; Gemini serves the OpenAI
+#: format under ``/v1beta/openai``, and Ollama also speaks both other formats.
+_PROVIDER_WIRES: Final[dict[Provider, dict[Wire, tuple[str, str]]]] = {
+    Provider.ANTHROPIC: {Wire.ANTHROPIC: ("", "")},
+    Provider.OPENAI: {Wire.OPENAI: ("", "")},
+    Provider.GEMINI: {Wire.GEMINI: ("", ""), Wire.OPENAI: ("/v1/", "/v1beta/openai/")},
+    Provider.OLLAMA: {Wire.OLLAMA: ("", ""), Wire.OPENAI: ("", ""), Wire.ANTHROPIC: ("", "")},
+}
+
+#: Words in an OpenAI model id that mark a model acting at the provider by itself.
+_SELF_ACTING_WORDS: Final = ("search", "deep-research", "computer-use")
+
+#: Undated model names known to float to newer snapshots, per provider. Any name with
+#: ``latest`` in it floats too. Keep this list in step with the providers' model
+#: pages; a grant for one of these is refused (name the dated snapshot instead).
+FLOATING_ALIASES: Final[dict[Provider, frozenset[str]]] = {
+    Provider.ANTHROPIC: frozenset(
+        {
+            "claude-opus-4-0",
+            "claude-opus-4-1",
+            "claude-opus-4-5",
+            "claude-sonnet-4-0",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-3-7-sonnet",
+            "claude-3-5-sonnet",
+            "claude-3-5-haiku",
+        }
+    ),
+    Provider.OPENAI: frozenset(
+        {
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4-turbo",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.1-nano",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "o1",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+        }
+    ),
+    Provider.GEMINI: frozenset({"gemini-pro", "gemini-flash"}),
+}
+
+#: The slot in a path that holds the model (Gemini's native endpoints).
+MODEL_SLOT: Final = "{model}"
+#: What a model in a path may look like: no ``/``, ``:``, ``%`` or anything else a
+#: server could read as another path, so ``..``, encoded or double-encoded slashes
+#: and colons never match.
+_PATH_MODEL: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 @dataclass(frozen=True, slots=True)
 class Endpoint:
-    """One allowed route. ``names_model``: the body must name a granted model."""
+    """One allowed route. ``names_model``: the request must name a granted model,
+    in the body or, for a path with a :data:`MODEL_SLOT`, in the path."""
 
     method: str
     path: str
     decision: Decision
     names_model: bool
+    wire: Wire
     listing: Listing | None = None
     #: allowed only for a run whose grant includes embeddings
     embeddings: bool = False
+    #: the one provider this path belongs to (Gemini's OpenAI-compatible base), if
+    #: any: a model of another provider is refused here, never sent elsewhere
+    provider: Provider | None = None
+
+    @property
+    def slot(self) -> tuple[str, str] | None:
+        """The path around its model slot, or ``None`` for a fixed path."""
+        prefix, found, suffix = self.path.partition(MODEL_SLOT)
+        return (prefix, suffix) if found else None
 
 
 @dataclass(frozen=True, slots=True)
 class Ruling:
-    """The policy's answer for one request, with a reason fit to send to the client."""
+    """The policy's answer for one request, with a reason fit to send to the client.
+
+    ``path`` is the allowed path to forward (rebuilt from the allow-list, never the
+    client's string), ``path_model`` the model a slotted path names and ``query`` the
+    query string to forward (rebuilt from :data:`QUERY_PARAMETERS`).
+    """
 
     decision: Decision
     reason: str
     endpoint: Endpoint | None = None
+    path: str = ""
+    path_model: str | None = None
+    query: str = ""
 
 
+_OLLAMA = Wire.OLLAMA
 ALLOWED_ENDPOINTS: Final = (
-    Endpoint("POST", "/api/chat", Decision.ALLOW, names_model=True),
-    Endpoint("POST", "/api/generate", Decision.ALLOW, names_model=True),
-    Endpoint("POST", "/v1/chat/completions", Decision.ALLOW, names_model=True),
-    Endpoint("POST", "/v1/messages", Decision.ALLOW, names_model=True),
-    Endpoint("POST", "/api/show", Decision.ALLOW_FILTERED, names_model=True),
+    Endpoint("POST", "/api/chat", Decision.ALLOW, names_model=True, wire=_OLLAMA),
+    Endpoint("POST", "/api/generate", Decision.ALLOW, names_model=True, wire=_OLLAMA),
+    Endpoint("POST", "/v1/chat/completions", Decision.ALLOW, names_model=True, wire=Wire.OPENAI),
+    Endpoint("POST", "/v1/messages", Decision.ALLOW, names_model=True, wire=Wire.ANTHROPIC),
+    # Gemini's OpenAI-compatible base, for clients pointed at http://tap:8000/v1beta/openai/
     Endpoint(
-        "GET", "/api/tags", Decision.ALLOW_FILTERED, names_model=False, listing=Listing.OLLAMA_TAGS
+        "POST",
+        "/v1beta/openai/chat/completions",
+        Decision.ALLOW,
+        names_model=True,
+        wire=Wire.OPENAI,
+        provider=Provider.GEMINI,
+    ),
+    Endpoint(
+        "POST",
+        "/v1beta/models/{model}:generateContent",
+        Decision.ALLOW,
+        names_model=True,
+        wire=Wire.GEMINI,
+    ),
+    Endpoint(
+        "POST",
+        "/v1beta/models/{model}:streamGenerateContent",
+        Decision.ALLOW,
+        names_model=True,
+        wire=Wire.GEMINI,
+    ),
+    Endpoint("POST", "/api/show", Decision.ALLOW_FILTERED, names_model=True, wire=_OLLAMA),
+    Endpoint(
+        "GET",
+        "/api/tags",
+        Decision.ALLOW_FILTERED,
+        names_model=False,
+        wire=_OLLAMA,
+        listing=Listing.OLLAMA_TAGS,
     ),
     Endpoint(
         "GET",
         "/v1/models",
         Decision.ALLOW_FILTERED,
         names_model=False,
+        wire=Wire.OPENAI,
         listing=Listing.OPENAI_MODELS,
     ),
-    Endpoint("POST", "/api/embed", Decision.ALLOW, names_model=True, embeddings=True),
-    Endpoint("POST", "/api/embeddings", Decision.ALLOW, names_model=True, embeddings=True),
-    Endpoint("POST", "/v1/embeddings", Decision.ALLOW, names_model=True, embeddings=True),
+    Endpoint(
+        "GET",
+        "/v1beta/openai/models",
+        Decision.ALLOW_FILTERED,
+        names_model=False,
+        wire=Wire.OPENAI,
+        listing=Listing.OPENAI_MODELS,
+        provider=Provider.GEMINI,
+    ),
+    Endpoint(
+        "GET",
+        "/v1beta/models",
+        Decision.ALLOW_FILTERED,
+        names_model=False,
+        wire=Wire.GEMINI,
+        listing=Listing.GEMINI_MODELS,
+    ),
+    Endpoint("POST", "/api/embed", Decision.ALLOW, True, _OLLAMA, embeddings=True),
+    Endpoint("POST", "/api/embeddings", Decision.ALLOW, True, _OLLAMA, embeddings=True),
+    Endpoint("POST", "/v1/embeddings", Decision.ALLOW, True, Wire.OPENAI, embeddings=True),
 )
 
-#: A query string is passed on as sent (the Anthropic client adds ``?beta=true``), so
-#: it may hold only plain ``name=value`` pairs: no ``/``, ``#``, ``?``, spaces or
-#: control characters that could change how the upstream URL is read.
+#: A query string may hold only plain ``name=value`` pairs: no ``/``, ``#``, ``?``,
+#: spaces or control characters that could change how a URL is read.
 _QUERY: Final = re.compile(r"[A-Za-z0-9._~%&=+-]{0,2048}")
+#: The query parameters each wire's provider may get, with their only value: the
+#: Anthropic client's ``beta=true`` and Gemini's ``alt=sse`` (a stream as SSE).
+#: Everything else is refused; the provider's URL is rebuilt from these alone.
+QUERY_PARAMETERS: Final[dict[Wire, frozenset[tuple[str, str]]]] = {
+    Wire.ANTHROPIC: frozenset({("beta", "true")}),
+    Wire.OPENAI: frozenset(),
+    Wire.GEMINI: frozenset({("alt", "sse")}),
+    Wire.OLLAMA: frozenset(),
+}
+#: The query parameter Google's APIs read a key from: a run key there is taken (and
+#: checked) like one in a header, and never passed on.
+KEY_PARAMETER: Final = "key"
 
 
 class EndpointPolicy:
-    """Decides a request from its method, raw path and raw query string."""
+    """Decides a request from its method, raw path and raw query string.
 
-    def __init__(self, endpoints: tuple[Endpoint, ...] = ALLOWED_ENDPOINTS) -> None:
-        self._routes = {(e.method, e.path): e for e in endpoints}
-        self._paths = frozenset(e.path for e in endpoints)
+    ``providers``: the configured providers. An endpoint of a wire none of them speaks,
+    or one that belongs to a provider that is not configured, is denied like one off
+    the list: nothing else is tried instead. A model list the gateway answers from the
+    run's grant needs no provider, so it is always served.
+    """
+
+    def __init__(
+        self,
+        endpoints: tuple[Endpoint, ...] = ALLOWED_ENDPOINTS,
+        providers: frozenset[Provider] = frozenset(Provider),
+    ) -> None:
+        self._routes = {(e.method, e.path): e for e in endpoints if e.slot is None}
+        self._slotted = [e for e in endpoints if e.slot is not None]
+        self._paths = frozenset(e.path for e in endpoints if e.slot is None)
+        self._providers = providers
+        self._wires = frozenset(w for p in providers for w in Wire if p.speaks(w))
 
     def decide(
         self, method: str, path: str, query: str = "", *, embeddings: bool = False
     ) -> Ruling:
         """``path`` is the raw request path exactly as received (no query string)."""
-        endpoint = self._routes.get((method, path))
+        endpoint, path_model = self._match(method, path)
         if endpoint is None:
             what = "method" if path in self._paths else "endpoint"
             return Ruling(Decision.DENY, f"{what} not allowed through the model gateway")
+        if endpoint.listing is not None and endpoint.listing.from_grant:
+            pass  # answered from the grant: no provider is asked
+        elif endpoint.provider is not None and endpoint.provider not in self._providers:
+            return Ruling(
+                Decision.DENY,
+                f"endpoint not allowed: no {endpoint.provider} provider is configured",
+            )
+        elif endpoint.wire not in self._wires:
+            return Ruling(
+                Decision.DENY, f"endpoint not allowed: no {endpoint.wire} provider is configured"
+            )
         if endpoint.embeddings and not embeddings:
             return Ruling(Decision.DENY, "endpoint not allowed: embeddings are not granted")
-        if not _QUERY.fullmatch(query):
+        forwarded = self._forwarded_query(endpoint.wire, query)
+        if forwarded is None:
             return Ruling(Decision.DENY, "query string not allowed through the model gateway")
-        return Ruling(endpoint.decision, "allowed", endpoint)
+        allowed = endpoint.path.replace(MODEL_SLOT, path_model or "")
+        return Ruling(endpoint.decision, "allowed", endpoint, allowed, path_model, forwarded)
+
+    @staticmethod
+    def query_pairs(query: str) -> list[tuple[str, str]]:
+        """The ``name=value`` pairs of a raw query string, as sent."""
+        return [(name, value) for name, _, value in (i.partition("=") for i in query.split("&"))]
+
+    @staticmethod
+    def is_key_parameter(name: str) -> bool:
+        """Whether a provider would read the query parameter ``name`` as its key
+        (Google decodes ``k%65y`` to ``key`` before it reads it)."""
+        return unquote_plus(name).strip().casefold() == KEY_PARAMETER
+
+    def _forwarded_query(self, wire: Wire, query: str) -> str | None:
+        """The query to send on (key parameters dropped), or ``None`` to refuse."""
+        if not query:
+            return ""
+        if not _QUERY.fullmatch(query):
+            return None
+        kept: list[tuple[str, str]] = []
+        for pair in self.query_pairs(query):
+            if self.is_key_parameter(pair[0]):
+                continue
+            if pair not in QUERY_PARAMETERS[wire] or pair in kept:
+                return None
+            kept.append(pair)
+        return "&".join(f"{name}={value}" for name, value in kept)
+
+    def _match(self, method: str, path: str) -> tuple[Endpoint | None, str | None]:
+        """The endpoint ``path`` names exactly, with the model in its slot if it has one."""
+        endpoint = self._routes.get((method, path))
+        if endpoint is not None:
+            return endpoint, None
+        for slotted in self._slotted:
+            prefix, suffix = slotted.slot or ("", "")
+            if slotted.method != method or not path.startswith(prefix):
+                continue
+            model = path[len(prefix) :]
+            if not model.endswith(suffix):
+                continue
+            model = model[: len(model) - len(suffix)]
+            if _PATH_MODEL.fullmatch(model):
+                return slotted, model
+        return None, None
 
 
 # --------------------------------------------------------------------------- models
@@ -189,6 +472,10 @@ class ModelRefused(Exception):
         self.reason = reason
 
 
+class ProviderSideRefused(ModelRefused):
+    """The request declares a tool the provider would run, outside the cell."""
+
+
 class BodyTooComplex(Exception):
     """The body holds more arrays and objects, or more values, than the gateway parses
     (not a model refusal: the gateway answers it with 413)."""
@@ -210,16 +497,44 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
-def _number(text: str) -> int:
-    # numbers are never a model; a Python hook lets other threads run between them
-    return 0
+class _Fraction:
+    """A JSON number with a fraction or exponent: never a token count."""
+
+
+_FRACTION: Final = _Fraction()
+#: Integers longer than this are kept as this many nines' worth: above any ceiling.
+_LONG_INTEGER: Final = 10**19
+
+
+def _integer(text: str) -> int:
+    # a Python hook lets other threads run between numbers; a short integer is cheap
+    # to convert, and a long one is only ever "too large"
+    return int(text) if len(text) < 19 else _LONG_INTEGER
+
+
+def _fraction(text: str) -> _Fraction:
+    return _FRACTION
+
+
+#: Where each wire's request states its largest answer (output tokens), as paths of
+#: member names (camelCase and proto names for Gemini).
+_OUTPUT_LIMITS: Final[dict[Wire, tuple[tuple[tuple[str, ...], ...], ...]]] = {
+    Wire.ANTHROPIC: ((("max_tokens",),),),
+    Wire.OPENAI: ((("max_tokens",),), (("max_completion_tokens",),)),
+    Wire.GEMINI: (
+        (("generationConfig", "generation_config"), ("maxOutputTokens", "max_output_tokens")),
+    ),
+    Wire.OLLAMA: ((("options",), ("num_predict",)),),
+}
 
 
 class ModelPolicy:
     """Checks that a request body names one of ``allowed``, and nothing else."""
 
-    def __init__(self, allowed: frozenset[str]) -> None:
+    def __init__(self, allowed: frozenset[str], max_output_tokens: int | None = None) -> None:
         self.allowed = allowed
+        #: the run's ceiling on the output a call may ask for, if it has one
+        self.max_output_tokens = max_output_tokens
 
     def lists(self, name: str) -> bool:
         """Whether a model list entry is a granted model. An untagged grant (``qwen3``)
@@ -229,8 +544,22 @@ class ModelPolicy:
         base, _, tag = name.rpartition(":")
         return tag == "latest" and base in self.allowed
 
-    def check(self, body: bytes, path: str) -> str | None:
-        """The model id, or ``None`` when the body names no model.
+    def check(
+        self,
+        body: bytes,
+        path: str,
+        wire: Wire | None = None,
+        path_model: str | None = None,
+        *,
+        generates: bool = False,
+    ) -> str | None:
+        """The model id, or ``None`` when the request names no model.
+
+        ``wire`` also has the body checked for anything the provider would run
+        (:class:`ProviderSidePolicy`), in the same parse, and for a call that
+        ``generates`` an answer, the output it asks for against the run's ceiling.
+        ``path_model`` is the model a slotted path names: it must be granted, and a
+        body that names a model must name that same one.
 
         Raises :class:`BodyTooComplex` for a body with more arrays and objects than
         :data:`MAX_JSON_CONTAINERS`, or more commas and colons than
@@ -238,9 +567,58 @@ class ModelPolicy:
 
         Raises :class:`ModelRefused` for a body that is not one JSON object, for a
         model field that is not a string, is spelt twice or in another case, and for
-        any model outside the grant.
+        any model outside the grant; :class:`ProviderSideRefused` for a provider-side tool.
         """
         document = self._parse(body)
+        model = self._body_model(document, path)
+        if path_model is not None:
+            if path_model not in self.allowed:
+                raise ModelRefused(
+                    f"model {path_model[:_QUOTE_CHARS]!r} is not granted to this run"
+                )
+            if model is not None and model != path_model:
+                raise ModelRefused("the body names another model than the path")
+            model = path_model
+        if wire is not None:
+            ProviderSidePolicy(wire).check(document)
+            if generates and self.max_output_tokens is not None:
+                self._check_output(document, wire, self.max_output_tokens)
+        return model
+
+    @staticmethod
+    def _check_output(document: _Pairs, wire: Wire, ceiling: int) -> None:
+        """Every output limit the body states is a whole number within ``ceiling``,
+        and it states at least one: without one, the provider's default (often the
+        model's maximum) would apply."""
+        stated = 0
+        for steps in _OUTPUT_LIMITS[wire]:
+            values: list[Any] = [document]
+            for spellings in steps:
+                found: list[Any] = []
+                for value in values:
+                    if isinstance(value, _Pairs):
+                        found += [v for k, v in value if k in spellings]
+                        if any(
+                            k not in spellings and _folded(k) == _folded(spellings[0])
+                            for k, _ in value
+                        ):
+                            raise ModelRefused(f"{spellings[0]!r} is spelt in another way")
+                values = found
+            for value in values:
+                stated += 1
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ModelRefused("the output limit must be a whole number")
+                if not 0 < value <= ceiling:
+                    raise ModelRefused(
+                        f"max_output_tokens_exceeded: this run may ask for at most {ceiling} "
+                        "output tokens a call"
+                    )
+        if not stated:
+            raise ModelRefused(
+                f"this run must state its output limit (at most {ceiling} tokens a call)"
+            )
+
+    def _body_model(self, document: _Pairs, path: str) -> str | None:
         fields = _MODEL_FIELDS.get(path, _DEFAULT_MODEL_FIELDS)
         named = [(key, value) for key, value in document if key.casefold() in fields]
         if not named:
@@ -311,11 +689,311 @@ class ModelPolicy:
                 body.decode("utf-8"),
                 object_pairs_hook=_pairs,
                 parse_constant=_reject_constant,
-                parse_int=_number,
-                parse_float=_number,
+                parse_int=_integer,
+                parse_float=_fraction,
             )
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ModelRefused("the request body is not one JSON object") from exc
         if not isinstance(document, _Pairs):
             raise ModelRefused("the request body is not one JSON object")
         return document
+
+
+# --------------------------------------------------------------------------- provider side
+
+
+def _folded(name: str) -> str:
+    """A field name as a lenient reader might take it: NFKC (fullwidth and other
+    compatibility forms become ASCII, the long s U+017F becomes ``s``), case-folded,
+    with ``_`` and ``-`` dropped (so camelCase and snake_case meet)."""
+    return unicodedata.normalize("NFKC", name).casefold().replace("_", "").replace("-", "")
+
+
+#: Anywhere a lenient reader could find a tool, under any spelling (:func:`_folded`).
+_TOOLISH: Final = frozenset(
+    _folded(name)
+    for name in (
+        "tools",
+        "mcp_servers",
+        "container",
+        "web_search_options",
+        "google_search",
+        "google_search_retrieval",
+        "code_execution",
+        "url_context",
+        "cached_content",
+        "computer_use",
+        "file_search",
+        "google_maps",
+        "file_data",
+        "file_id",
+    )
+)
+
+#: ``anthropic-beta`` features a run may turn on: ones that change how the model
+#: answers, never ones that make the provider act (MCP connector, code execution,
+#: web fetch, Files API, skills, tool search, OAuth). Compared by feature name, the
+#: value without its date (``context-1m-2025-08-07`` is ``context-1m``).
+ANTHROPIC_BETAS: Final = frozenset(
+    {
+        "claude-code",
+        "interleaved-thinking",
+        "fine-grained-tool-streaming",
+        "context-1m",
+        "prompt-caching",
+        "token-efficient-tools",
+        "output-128k",
+        "context-management",
+        "extended-cache-ttl",
+        "effort",
+        "structured-outputs",
+        "max-tokens-3-5-sonnet",
+    }
+)
+#: A beta value: a feature name and a date (``YYYYMMDD`` or ``YYYY-MM-DD``).
+_BETA: Final = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*?)-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})")
+#: The beta header each wire's provider reads, and the features it may carry. OpenAI's
+#: betas are its Assistants and Responses features: none is needed for chat.
+BETA_HEADERS: Final[dict[Wire, tuple[str, frozenset[str]]]] = {
+    Wire.ANTHROPIC: ("anthropic-beta", ANTHROPIC_BETAS),
+    Wire.OPENAI: ("openai-beta", frozenset()),
+}
+#: How deep a content block may nest other blocks (an Anthropic document's content).
+_MAX_BLOCK_DEPTH: Final = 4
+
+
+class ProviderSidePolicy:
+    """Lets through only what the client itself runs: nothing that makes the provider
+    act on the agent's behalf.
+
+    A provider-side tool runs at the provider, outside the cell and its tap: a web
+    search, a URL fetch, code execution, an MCP server. So does a URL the provider
+    fetches to read an image or a document, and a file the Files API holds. Each is a
+    way out of the cell, so each is refused (with 403), never rewritten. Per wire:
+
+    * Anthropic (``/v1/messages``): every ``tools`` entry has no ``type`` or exactly
+      ``"custom"``; ``mcp_servers`` and ``container`` (server-side code execution
+      state) are refused outright; a content block's ``source`` may only be
+      ``base64``, ``text`` or ``content`` (never ``url`` or ``file``), and a
+      ``container_upload`` block is refused.
+    * OpenAI (and Ollama's own ``/api/chat``): every ``tools`` entry has ``type``
+      exactly ``"function"``; ``web_search_options`` is refused, and so is an
+      ``extra_body`` (Gemini's extension object) that holds anything tool-like; a
+      message part is text, an image as a ``data:`` URL, audio or an inline file,
+      never a URL or a Files API id.
+    * Gemini: every ``tools`` entry holds only ``functionDeclarations`` (or its proto
+      name ``function_declarations``, never both); ``cachedContent`` is refused, since
+      a cached context can carry tools of its own; a part never holds ``fileData``.
+
+    The beta headers are checked too (:meth:`check_betas`): only features that change
+    how the model answers may be turned on.
+
+    Every rule is an allow-list compared exactly, so a type in another case, with a
+    look-alike character or with trailing space is simply not allowed. A field that
+    matters (``tools``, an entry's ``type``...) spelt twice or in a look-alike form
+    (``Tools``, a fullwidth ``tools``, ``tool`` plus a long s) is refused too: some
+    provider might read it.
+    """
+
+    def __init__(self, wire: Wire) -> None:
+        self._wire = wire
+
+    def check(self, document: list[tuple[str, Any]]) -> None:
+        """Raises :class:`ProviderSideRefused` for anything the provider would run."""
+        refused = {
+            Wire.ANTHROPIC: ("mcp_servers", "container"),
+            Wire.OPENAI: ("web_search_options",),
+            Wire.GEMINI: ("cachedContent",),
+            Wire.OLLAMA: (),
+        }[self._wire]
+        for name in refused:
+            if self._members(document, (name,)):
+                raise ProviderSideRefused(f"{name!r} is refused: it runs at the provider")
+        if self._wire is Wire.OPENAI:
+            for _, extra in self._members(document, ("extra_body",)):
+                self._refuse_toolish(extra)
+        self._check_tools(document)
+        self._check_content(document)
+
+    def check_betas(self, values: list[str]) -> None:
+        """Every feature in the wire's beta header values (comma lists) is allowed."""
+        if self._wire not in BETA_HEADERS:
+            return
+        header, allowed = BETA_HEADERS[self._wire]
+        for value in values:
+            for item in value.split(","):
+                feature = _BETA.fullmatch(item.strip())
+                if feature is None or feature.group(1) not in allowed:
+                    raise ProviderSideRefused(
+                        f"{header} {item.strip()[:_QUOTE_CHARS]!r} is not allowed through "
+                        "the model gateway"
+                    )
+
+    # ------------------------------------------------------------------ tools
+
+    def _check_tools(self, document: list[tuple[str, Any]]) -> None:
+        tools = self._members(document, ("tools",))
+        if not tools or tools[0][1] is None:
+            return
+        entries = tools[0][1]
+        if not isinstance(entries, list) or isinstance(entries, _Pairs):
+            raise ProviderSideRefused("'tools' must be a list")
+        for entry in entries:
+            if not isinstance(entry, _Pairs):
+                raise ProviderSideRefused("each tool must be an object")
+            if self._wire is Wire.GEMINI:
+                self._check_gemini_tool(entry)
+            else:
+                self._check_typed_tool(entry)
+
+    def _check_typed_tool(self, entry: _Pairs) -> None:
+        """An Anthropic or OpenAI-style tool: its ``type`` decides who runs it."""
+        types = self._members(entry, ("type",))
+        if not types:
+            if self._wire is Wire.ANTHROPIC:
+                return  # an Anthropic client tool needs no type
+            raise ProviderSideRefused("a tool without a type is refused")
+        kind = types[0][1]
+        if kind != ("custom" if self._wire is Wire.ANTHROPIC else "function"):
+            raise ProviderSideRefused(
+                f"tool type {self._shown(kind)!r} is refused: only tools the client runs "
+                "are allowed"
+            )
+
+    def _check_gemini_tool(self, entry: _Pairs) -> None:
+        """A Gemini tool: function declarations only (both proto spellings, not both)."""
+        spellings = ("functionDeclarations", "function_declarations")
+        for key, _ in entry:
+            if key not in spellings:
+                raise ProviderSideRefused(
+                    f"tool {key[:_QUOTE_CHARS]!r} is refused: only functionDeclarations are allowed"
+                )
+        if len(entry) > 1:
+            raise ProviderSideRefused("functionDeclarations is named more than once")
+
+    # ------------------------------------------------------------------ content
+
+    def _check_content(self, document: list[tuple[str, Any]]) -> None:
+        """No message part makes the provider fetch a URL or read a stored file."""
+        if self._wire is Wire.GEMINI:
+            for name in ("contents", "systemInstruction"):
+                for _, value in self._members(document, (name, _snake(name))):
+                    for content in [value] if isinstance(value, _Pairs) else _array(value):
+                        if isinstance(content, _Pairs):
+                            for _, parts in self._members(content, ("parts",)):
+                                self._check_gemini_parts(parts)
+            return
+        if self._wire not in (Wire.ANTHROPIC, Wire.OPENAI):
+            return
+        for _, messages in self._members(document, ("messages",)):
+            for message in _array(messages):
+                if not isinstance(message, _Pairs):
+                    continue
+                for _, content in self._members(message, ("content",)):
+                    if not _array(content):
+                        continue
+                    if self._wire is Wire.ANTHROPIC:
+                        self._check_anthropic_blocks(content, 0)
+                    else:
+                        self._check_openai_parts(content)
+        if self._wire is Wire.ANTHROPIC:
+            for _, system in self._members(document, ("system",)):
+                self._check_anthropic_blocks(_array(system), 0)
+
+    def _check_anthropic_blocks(self, blocks: list[Any], depth: int) -> None:
+        if depth > _MAX_BLOCK_DEPTH:
+            raise ProviderSideRefused("content blocks nest too deep")
+        for block in blocks:
+            if not isinstance(block, _Pairs):
+                continue
+            kinds = self._members(block, ("type",))
+            kind = kinds[0][1] if kinds else None
+            if kind == "container_upload":
+                raise ProviderSideRefused("a container_upload block is refused")
+            for _, source in self._members(block, ("source",)):
+                if not isinstance(source, _Pairs):
+                    continue
+                source_kinds = self._members(source, ("type",))
+                source_kind = source_kinds[0][1] if source_kinds else None
+                if source_kind not in ("base64", "text", "content"):
+                    raise ProviderSideRefused(
+                        f"a {self._shown(source_kind)!r} source is refused: the provider "
+                        "would fetch it"
+                    )
+                for _, inner in self._members(source, ("content",)):
+                    self._check_anthropic_blocks(_array(inner), depth + 1)
+            if kind == "tool_result":
+                for _, inner in self._members(block, ("content",)):
+                    self._check_anthropic_blocks(_array(inner), depth + 1)
+
+    def _check_openai_parts(self, parts: list[Any]) -> None:
+        allowed = ("text", "image_url", "input_audio", "file", "refusal")
+        for part in parts:
+            if not isinstance(part, _Pairs):
+                continue
+            kinds = self._members(part, ("type",))
+            kind = kinds[0][1] if kinds else None
+            if kind not in allowed:
+                raise ProviderSideRefused(f"a {self._shown(kind)!r} part is refused")
+            for _, image in self._members(part, ("image_url",)):
+                urls = self._members(image, ("url",)) if isinstance(image, _Pairs) else []
+                url = urls[0][1] if urls else image
+                if not isinstance(url, str) or not url.startswith("data:"):
+                    raise ProviderSideRefused(
+                        "an image by URL is refused: the provider would fetch it"
+                    )
+            for _, file in self._members(part, ("file",)):
+                if isinstance(file, _Pairs) and self._members(file, ("file_id",)):
+                    raise ProviderSideRefused("a Files API file_id is refused")
+
+    def _check_gemini_parts(self, parts: Any) -> None:
+        for part in _array(parts):
+            if isinstance(part, _Pairs) and any(_folded(k) == "filedata" for k, _ in part):
+                raise ProviderSideRefused("a fileData part is refused: the provider would fetch it")
+
+    # ------------------------------------------------------------------ helpers
+
+    @staticmethod
+    def _shown(value: Any) -> str:
+        return value[:_QUOTE_CHARS] if isinstance(value, str) else type(value).__name__
+
+    def _members(
+        self, document: list[tuple[str, Any]], spellings: tuple[str, ...]
+    ) -> list[tuple[str, Any]]:
+        """The members of ``document`` named like ``spellings[0]``; refused when one
+        is spelt otherwise than ``spellings`` or appears twice."""
+        target = _folded(spellings[0])
+        found = [(key, value) for key, value in document if _folded(key) == target]
+        keys = [key for key, _ in found]
+        if any(key not in spellings for key in keys) or len(keys) > 1:
+            raise ProviderSideRefused(
+                f"{spellings[0]!r} is named more than once or in a look-alike spelling"
+            )
+        return found
+
+    def _refuse_toolish(self, value: Any) -> None:
+        """Refuses ``value`` if a tool-like field appears anywhere inside it."""
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, _Pairs):
+                for key, inner in item:
+                    if _folded(key) in _TOOLISH:
+                        raise ProviderSideRefused(
+                            f"extra_body field {key[:_QUOTE_CHARS]!r} is refused: it "
+                            "would declare a provider-side tool"
+                        )
+                    pending.append(inner)
+            elif isinstance(item, list):
+                pending.extend(item)
+
+
+def _array(value: Any) -> list[Any]:
+    """``value`` if it is a JSON array, else nothing (an object is a list of pairs
+    here, so it is told apart explicitly)."""
+    return value if isinstance(value, list) and not isinstance(value, _Pairs) else []
+
+
+def _snake(name: str) -> str:
+    """``systemInstruction`` as Gemini's proto name, ``system_instruction``."""
+    return re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
