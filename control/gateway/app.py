@@ -1,36 +1,47 @@
-"""The model gateway's proxy: a per-run, inference-only passthrough in front of Ollama.
+"""The model gateway's proxy: a per-run, inference-only passthrough to the providers.
 
-It is the security boundary between untrusted agent cells and the shared GPU model
-server. Each cell's LLM tap forwards here; nothing else in a cell can reach it.
+It is the security boundary between untrusted agent cells and the model providers
+(Anthropic, OpenAI, Gemini, and optionally a shared Ollama). Each cell's LLM tap
+forwards here; nothing else in a cell can reach it, and only the gateway holds the
+providers' keys.
 
 A request passes only if it carries a live run key (``Authorization: Bearer``,
-``x-api-key`` or ``api-key``, whichever the client sends), uses an allow-listed
-endpoint (:mod:`control.gateway.policy`) and names its run's model. It then goes to
-``LAB_OLLAMA_URL`` with its body byte for byte and only allow-listed headers (never the
-run key), and the answer streams back chunk by chunk, also byte for byte, so the tap
-records exactly what Ollama sent. Model lists (``/api/tags``, ``/v1/models``) are the
-one exception: the gateway answers them itself, narrowed to the run's models. Every
-refusal is the gateway's own JSON answer,
-``{"error": {"type": "gateway_refused", "reason": ...}}``, and the tap records it like
-any other response.
+``x-api-key``, ``api-key``, ``x-goog-api-key`` or a ``key=`` query parameter,
+whichever the client sends), its run has tokens left, it uses an allow-listed
+endpoint (:mod:`control.gateway.policy`), names one of its run's models and declares
+no provider-side tool. It then goes to that model's provider, the one its grant
+names, at the provider's own path for the endpoint's wire format; if that provider
+does not serve the endpoint, the request is refused, never sent to another. Its body
+goes byte for byte, with only allow-listed headers: the run key and every
+client-sent credential stay behind, and the provider's own key is added in the
+provider's header style. The answer streams back chunk by chunk, also byte for byte,
+so the tap records exactly what the provider sent; on the side, the gateway reads
+the answer's usage report and charges its tokens to the run (:mod:`.usage`). Model
+lists (``/api/tags``, ``/v1/models``, ``/v1beta/openai/models``, ``/v1beta/models``)
+are the one exception: the gateway answers them itself, narrowed to the run's models.
+So is Claude Code's keyless ``HEAD /`` warm-up, which gets an empty 200 and costs
+nothing. Every refusal is the gateway's own JSON answer,
+``{"error": {"type": "gateway_refused", "reason": ...}}``, logged with its reason, and
+the tap records it like any other response.
 
 Limits that keep a hostile client or a stuck upstream from holding the gateway: a
 request body cap and a deadline for receiving it, caps on open calls and large bodies
 per run and in total (:mod:`control.gateway.limits`), connect and per-read timeouts to
-Ollama, and an overall deadline per request that also ends a stream that drips. The
-model check of a large body runs in a worker thread, so the event loop keeps serving
-other streams meanwhile. The client leaving at any point after its request, also
-while Ollama is still reading a long prompt, cancels the call to Ollama. A stream cut
-short is never ended cleanly: the client sees a broken response, not a
-complete-looking one.
+the provider, and an overall deadline per request that also ends a stream that
+drips. The model check of a large body runs in a worker thread, so the event loop
+keeps serving other streams meanwhile. The client leaving at any point after its
+request, also while the provider is still reading a long prompt, cancels the call. A
+stream cut short is never ended cleanly: the client sees a broken response, not a
+complete-looking one. A response that would carry the provider's key back is cut off
+the same way before that byte leaves.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable
 from typing import Final
+from urllib.parse import unquote_plus
 
 import anyio
 import httpx
@@ -40,7 +51,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
 from control.gateway.asgi import UPSTREAM_ERROR, BodyReader, Refused, serve_lifespan
-from control.gateway.config import LARGE_BODY_BYTES, GatewayConfig
+from control.gateway.config import LARGE_BODY_BYTES, GatewayConfig, Upstream
 from control.gateway.keys import RunGrant, RunKeys
 from control.gateway.limits import Call, CallLimits
 from control.gateway.policy import (
@@ -51,39 +62,33 @@ from control.gateway.policy import (
     Listing,
     ModelPolicy,
     ModelRefused,
+    Provider,
+    ProviderSidePolicy,
+    ProviderSideRefused,
+    Ruling,
+    Wire,
 )
+from control.gateway.relay import Relay, SentOnce
+from control.gateway.usage import UsageMeter
 
-__all__ = ["FORWARD_HEADERS", "HOP_BY_HOP", "KEY_HEADERS", "ModelProxy"]
+__all__ = ["FORWARD_HEADERS", "KEY_HEADERS", "WIRE_HEADERS", "ModelProxy"]
 
 log = logging.getLogger(__name__)
 
-#: The headers a client may pass on to Ollama. Everything else stays behind: the run
-#: key, cookies, forwarding and hop-by-hop headers.
-FORWARD_HEADERS: Final = (
-    "content-type",
-    "accept",
-    "user-agent",
-    "anthropic-version",
-    "anthropic-beta",
-    "openai-beta",
-)
-#: Where a client may put its run key.
-KEY_HEADERS: Final = ("authorization", "x-api-key", "api-key")
-#: Response headers that describe one connection, not the body.
-HOP_BY_HOP: Final = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-        "content-length",
-    }
-)
+#: The headers a client may pass on to a provider. Everything else stays behind: the
+#: run key and any other credential, cookies, the OpenAI organisation and project
+#: (they pick whose account pays), forwarding and hop-by-hop headers.
+FORWARD_HEADERS: Final = ("content-type", "accept", "user-agent")
+#: The headers only one wire's provider reads, passed on to it alone. A beta header's
+#: every feature is checked first (:meth:`ProviderSidePolicy.check_betas`); OpenAI's
+#: beta header is never needed for chat, so it is refused rather than passed on.
+WIRE_HEADERS: Final[dict[Wire, tuple[str, ...]]] = {
+    Wire.ANTHROPIC: ("anthropic-version", "anthropic-beta"),
+}
+#: Where a client may put its run key (Gemini clients may also use ``?key=``).
+KEY_HEADERS: Final = ("authorization", "x-api-key", "api-key", "x-goog-api-key")
+#: How long the gateway waits to mirror a run's usage to the database.
+SAVE_USAGE_TIMEOUT_S: Final = 5.0
 #: The most a model list from Ollama may weigh.
 MAX_LISTING_BYTES: Final = 4 << 20
 #: A body up to this size is checked on the event loop, a larger one in a worker
@@ -98,100 +103,13 @@ INLINE_CHECK_BYTES: Final = 64 << 10
 #: run's stream was delayed up to 0.12 s with two threads and 0.05 s with one. The
 #: queue is first come, first served and each run waits for one check at a time, so
 #: the runs take turns and none can hold the thread. One check takes up to 40 MiB,
-#: or 80 MiB for a 16 MiB body with one character outside the BMP (its decoded text
-#: then takes 4 bytes a character).
+#: or 128 MiB (holding the GIL about 70 ms) for a 16 MiB string with one character
+#: outside the BMP in it: the decoded text and the parsed string then both take 4
+#: bytes a character.
 PARSE_THREADS: Final = 1
 PARSE_THREADS_PER_RUN: Final = 1
 #: Idle connections the pool to Ollama keeps for reuse.
 KEEPALIVE_CONNECTIONS: Final = 16
-
-Opener = Callable[[], Awaitable[tuple[httpx.Response, float]]]
-
-
-def _response_headers(upstream: httpx.Response) -> list[tuple[bytes, bytes]]:
-    """Ollama's response headers without the hop-by-hop ones (and those it names)."""
-    named = {
-        token.strip().lower()
-        for value in upstream.headers.get_list("connection")
-        for token in value.split(",")
-    }
-    return [
-        (name.lower(), value)
-        for name, value in upstream.headers.raw
-        if name.lower().decode("latin-1") not in HOP_BY_HOP | named
-    ]
-
-
-class _Relay:
-    """An ASGI response that calls Ollama and relays its answer chunk by chunk.
-
-    The client is watched from the moment the call is made, so a client that leaves
-    while Ollama is still reading a long prompt cancels the call at once, as does one
-    that leaves mid-stream; Ollama then stops generating. Past the deadline, or when
-    Ollama breaks off, the relay stops without ending the body: the server then drops
-    the connection and the client sees an incomplete response.
-    """
-
-    def __init__(self, opener: Opener, label: str) -> None:
-        self._opener = opener
-        self._label = label
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async with anyio.create_task_group() as group:
-            group.start_soon(self._watch, receive, group.cancel_scope)
-            await self._run(scope, receive, send)
-            group.cancel_scope.cancel()
-
-    async def _watch(self, receive: Receive, scope: anyio.CancelScope) -> None:
-        while (await receive())["type"] != "http.disconnect":
-            pass
-        log.info("gateway: %s: the client went away; cancelling the upstream call", self._label)
-        scope.cancel()
-
-    async def _run(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            upstream, deadline = await self._opener()
-        except Refused as refused:
-            log.warning("gateway: %s refused %d: %s", self._label, refused.status, refused.reason)
-            await refused.response()(scope, receive, send)
-            return
-        try:
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": upstream.status_code,
-                    "headers": _response_headers(upstream),
-                }
-            )
-            await self._relay(upstream, deadline, send)
-        finally:
-            with anyio.CancelScope(shield=True):
-                await upstream.aclose()
-
-    async def _relay(self, upstream: httpx.Response, deadline: float, send: Send) -> None:
-        chunks = upstream.aiter_raw()
-        sent = 0
-        while True:
-            remaining = max(deadline - anyio.current_time(), 0.0)
-            try:
-                with anyio.fail_after(remaining):
-                    chunk = await anext(chunks)
-            except StopAsyncIteration:
-                break
-            except TimeoutError:
-                log.warning("gateway: %s: request deadline passed mid-stream; cut off", self._label)
-                return
-            except httpx.HTTPError as exc:
-                log.warning("gateway: %s: upstream broke off: %s", self._label, type(exc).__name__)
-                return
-            if chunk:
-                sent += len(chunk)
-                try:
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                except OSError:
-                    return  # the client is gone
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
-        log.info("gateway: %s -> %d (%d bytes)", self._label, upstream.status_code, sent)
 
 
 class ModelProxy:
@@ -206,7 +124,7 @@ class ModelProxy:
     ) -> None:
         self._config = config
         self._keys = keys
-        self._policy = policy or EndpointPolicy()
+        self._policy = policy or EndpointPolicy(providers=config.providers)
         self._bodies = BodyReader(config.max_body_bytes, config.body_timeout_s, LARGE_BODY_BYTES)
         self._limits = CallLimits(config)
         self._client: httpx.AsyncClient | None = None
@@ -222,15 +140,31 @@ class ModelProxy:
                 pool=self._config.connect_timeout_s,
             )
             # as many connections as calls may be open, so the pool never queues; no
-            # redirects and no proxy settings from the environment: Ollama only
+            # redirects and no proxy settings from the environment: the configured
+            # providers only
             pool = httpx.Limits(
                 max_connections=self._config.max_upstream_connections,
                 max_keepalive_connections=min(
                     KEEPALIVE_CONNECTIONS, self._config.max_upstream_connections
                 ),
             )
+            # https providers go through the egress proxy when one is configured; TLS
+            # is verified end to end through its tunnel
+            mounts = None
+            if self._config.egress_proxy is not None:
+                mounts = {
+                    "https://": httpx.AsyncHTTPTransport(
+                        proxy=self._config.egress_proxy, limits=pool, trust_env=False, verify=True
+                    ),
+                    "http://": httpx.AsyncHTTPTransport(limits=pool, trust_env=False, verify=True),
+                }
             self._client = httpx.AsyncClient(
-                timeout=timeout, limits=pool, follow_redirects=False, trust_env=False
+                timeout=timeout,
+                limits=pool,
+                follow_redirects=False,
+                trust_env=False,
+                verify=True,
+                mounts=mounts,
             )
         if self._parsers is None:
             self._parsers = anyio.CapacityLimiter(PARSE_THREADS)
@@ -256,30 +190,56 @@ class ModelProxy:
             for call in calls:
                 call.close()
 
-    async def _handle(self, request: Request, calls: list[Call]) -> Response | _Relay:
+    async def _handle(self, request: Request, calls: list[Call]) -> Response | Relay:
         """The answer to one request; the call it opens is appended to ``calls``."""
         raw = request.scope.get("raw_path")
         path = raw.partition(b"?")[0].decode("latin-1") if isinstance(raw, bytes) else ""
+        if self._is_warm_up(request, raw):
+            return Response(status_code=200)
         label = f"{request.method} {path[:100]!r}"
         try:
-            grant = self._authenticate(request.headers)
+            grant = self._authenticate(request)
             label = f"run {grant.run_id} {label}"
-            endpoint = self._route(request, path, grant)
+            ruling, endpoint = self._route(request, path, grant)
+            self._check_budget(grant)
             self._check_encoding(request.headers)
+            self._check_betas(request.headers, endpoint.wire)
             call = self._limits.open(grant.run_id)
             calls.append(call)
             body = await self._bodies.read(request, on_large=call.hold_large)
+            model = None
             if endpoint.names_model:
-                await self._check_model(grant, endpoint, body)
+                model = await self._check_model(grant, endpoint, ruling.path_model, body)
             if endpoint.listing is not None:
                 return await self._listing(endpoint, grant)
-            return self._forward(endpoint, request, body, label)
+            return self._forward(ruling, endpoint, request, body, label, grant, model, call)
         except Refused as refused:
             log.warning("gateway: %s refused %d: %s", label, refused.status, refused.reason)
             return refused.response()
 
-    def _authenticate(self, headers: Headers) -> RunGrant:
+    @staticmethod
+    def _is_warm_up(request: Request, raw: object) -> bool:
+        """Claude Code's connection warm-up: a bare ``HEAD /`` on its base URL, with no
+        key, query or body, sent once per process before its first model call. The
+        gateway answers it itself with an empty 200: it needs no key, reaches no
+        provider, opens no call and costs the run nothing. Any other ``HEAD`` (or one
+        with a query or a body) goes through the usual checks and is refused."""
+        headers = request.headers
+        return (
+            request.method == "HEAD"
+            and raw == b"/"
+            and not request.scope.get("query_string")
+            and headers.get("content-length", "0") == "0"
+            and "transfer-encoding" not in headers
+        )
+
+    def _authenticate(self, request: Request) -> RunGrant:
+        headers = request.headers
         keys: set[str] = set()
+        query = request.scope.get("query_string", b"").decode("latin-1")
+        for name, value in EndpointPolicy.query_pairs(query):
+            if EndpointPolicy.is_key_parameter(name) and value.strip():
+                keys.add(unquote_plus(value).strip())
         for name in KEY_HEADERS:
             for raw in headers.getlist(name):
                 value = raw.strip()
@@ -299,12 +259,22 @@ class ModelProxy:
             raise Refused(401, "unknown, revoked or expired run key")
         return grant
 
-    def _route(self, request: Request, path: str, grant: RunGrant) -> Endpoint:
+    def _route(self, request: Request, path: str, grant: RunGrant) -> tuple[Ruling, Endpoint]:
         query = request.scope.get("query_string", b"").decode("latin-1")
         ruling = self._policy.decide(request.method, path, query, embeddings=grant.embeddings)
         if ruling.decision is Decision.DENY or ruling.endpoint is None:
             raise Refused(404, ruling.reason)
-        return ruling.endpoint
+        return ruling, ruling.endpoint
+
+    def _check_budget(self, grant: RunGrant) -> None:
+        """A run that has used its token budget gets no further call."""
+        used = self._keys.used(grant.run_id)
+        if used >= grant.token_budget:
+            raise Refused(
+                429,
+                f"token_budget_exhausted: this run has used {used} of its "
+                f"{grant.token_budget} tokens",
+            )
 
     @staticmethod
     def _check_encoding(headers: Headers) -> None:
@@ -317,18 +287,38 @@ class ModelProxy:
         if any(coding != "identity" for coding in codings):
             raise Refused(415, "compressed request bodies are not accepted")
 
-    async def _check_model(self, grant: RunGrant, endpoint: Endpoint, body: bytes) -> None:
-        """The body names the run's model; a larger body is checked off the event loop.
+    @staticmethod
+    def _check_betas(headers: Headers, wire: Wire) -> None:
+        """Every beta feature the request turns on is one that only changes how the
+        model answers (403 otherwise, like a provider-side tool)."""
+        for name in ("anthropic-beta", "openai-beta"):
+            values = headers.getlist(name)
+            if not values:
+                continue
+            on_wire = {Wire.ANTHROPIC: "anthropic-beta", Wire.OPENAI: "openai-beta"}.get(wire)
+            try:
+                if name == on_wire:
+                    ProviderSidePolicy(wire).check_betas(values)
+            except ProviderSideRefused as refusal:
+                raise Refused(403, refusal.reason) from None
+
+    async def _check_model(
+        self, grant: RunGrant, endpoint: Endpoint, path_model: str | None, body: bytes
+    ) -> str:
+        """The run's model the request names, its tools checked too; a larger body is
+        checked off the event loop.
 
         A body too complex to parse is 413, never 403: it is not a model refusal, and
         must not read like a model swap.
         """
-        policy = ModelPolicy(grant.models)
+        policy = ModelPolicy(grant.models, grant.max_output_tokens)
+        generates = endpoint.decision is Decision.ALLOW and not endpoint.embeddings
+        args = (body, endpoint.path, endpoint.wire, path_model, generates)
         try:
             if len(body) > INLINE_CHECK_BYTES:
-                model = await self._in_parse_thread(grant.run_id, policy, body, endpoint.path)
+                model = await self._in_parse_thread(grant.run_id, policy, args)
             else:
-                model = policy.check(body, endpoint.path)
+                model = policy.check(*args[:4], generates=generates)
         except (BodyTooComplex, ModelRefused) as refusal:
             # Raised in a parse thread, the refusal and the thread runner's frame (which
             # holds the body) reference each other: without its traceback the body is
@@ -339,17 +329,24 @@ class ModelProxy:
             raise Refused(status, refusal.reason) from None
         if model is None:
             raise Refused(403, "the request names no model")
+        return model
 
     async def _in_parse_thread(
-        self, run_id: str, policy: ModelPolicy, body: bytes, path: str
+        self,
+        run_id: str,
+        policy: ModelPolicy,
+        args: tuple[bytes, str, Wire, str | None, bool],
     ) -> str | None:
         """``policy.check`` in a worker thread, within the run's share of the threads."""
         share = self._parse_shares.setdefault(run_id, anyio.CapacityLimiter(PARSE_THREADS_PER_RUN))
+        body, path, wire, path_model, generates = args
+
+        def check() -> str | None:
+            return policy.check(body, path, wire, path_model, generates=generates)
+
         try:
             async with share:
-                return await anyio.to_thread.run_sync(
-                    policy.check, body, path, limiter=self._parsers
-                )
+                return await anyio.to_thread.run_sync(check, limiter=self._parsers)
         finally:
             if share.borrowed_tokens == 0 and share.statistics().tasks_waiting == 0:
                 self._parse_shares.pop(run_id, None)
@@ -360,7 +357,7 @@ class ModelProxy:
         return self._client
 
     async def _open(self, request: httpx.Request) -> tuple[httpx.Response, float]:
-        """Send ``request`` to Ollama; the response with its body still to read."""
+        """Send ``request`` to a provider; the response with its body still to read."""
         deadline = anyio.current_time() + self._config.max_request_s
         try:
             with anyio.fail_after(self._config.max_request_s):
@@ -371,22 +368,151 @@ class ModelProxy:
             raise Refused(502, "the model server is unavailable", UPSTREAM_ERROR) from None
         return response, deadline
 
-    def _forward(self, endpoint: Endpoint, request: Request, body: bytes, label: str) -> _Relay:
-        headers = {n: v for n in FORWARD_HEADERS if (v := request.headers.get(n)) is not None}
+    def _upstream(
+        self, grant: RunGrant, endpoint: Endpoint, model: str | None, path: str
+    ) -> tuple[Upstream, str]:
+        """The configured upstream of the provider the grant names for ``model``
+        (Ollama for a model list of its own), and its path for the client's ``path``.
+        A provider that does not serve the endpoint is a refusal: no other provider
+        is ever tried."""
+        if endpoint.listing is Listing.OLLAMA_TAGS:
+            provider: Provider | None = Provider.OLLAMA
+        else:
+            provider = grant.provider_of(model) if model is not None else None
+        upstream = self._config.upstream(provider) if provider is not None else None
+        target = provider.upstream_path(endpoint.wire, path) if provider is not None else None
+        if endpoint.provider is not None and provider is not endpoint.provider:
+            target = None  # a path of one provider (Gemini's /v1beta/openai/) is its alone
+        if upstream is None or target is None:
+            raise Refused(
+                404,
+                f"endpoint not allowed: this model's provider ({provider}) does not serve "
+                "it through the model gateway",
+            )
+        return upstream, target
+
+    def _forward(
+        self,
+        ruling: Ruling,
+        endpoint: Endpoint,
+        request: Request,
+        body: bytes,
+        label: str,
+        grant: RunGrant,
+        model: str | None,
+        call: Call,
+    ) -> Relay:
+        """The call to the provider: its URL built here from the configuration and the
+        allow-list alone, the client's allowed headers, and the provider's own key."""
+        upstream, path = self._upstream(grant, endpoint, model, ruling.path)
+        names = FORWARD_HEADERS + WIRE_HEADERS.get(endpoint.wire, ())
+        headers = {n: ", ".join(v) for n in names if (v := request.headers.getlist(n))}
         headers["accept-encoding"] = "identity"
-        query = request.scope.get("query_string", b"").decode("latin-1")
-        url = self._config.upstream_base + endpoint.path + (f"?{query}" if query else "")
-        upstream = self._http().build_request(endpoint.method, url, headers=headers, content=body)
-        return _Relay(lambda: self._open(upstream), label)
+        headers["content-length"] = str(len(body))
+        headers.update(upstream.credentials(endpoint.wire))
+        url = upstream.root + path + (f"?{ruling.query}" if ruling.query else "")
+        outgoing = self._http().build_request(
+            endpoint.method, url, headers=headers, content=SentOnce(body, call.release_large)
+        )
+        meter = UsageMeter(endpoint.wire, len(body))
+        return Relay(
+            lambda: self._open(outgoing),
+            label,
+            meter=meter,
+            charge=lambda used: self._charge(grant, label, used),
+            mirror=lambda: self._mirror(grant),
+            secret=upstream.key,
+        )
+
+    async def _charge(self, grant: RunGrant, label: str, meter: UsageMeter) -> None:
+        """Charge a finished call's tokens to its run (in memory, at once)."""
+        if meter.needs_thread():
+            usage = await anyio.to_thread.run_sync(meter.result)
+        else:
+            usage = meter.result()
+        total = self._keys.charge(grant.run_id, usage.tokens)
+        if usage.estimated:
+            log.warning(
+                "gateway: %s: counted %d tokens by estimate (%s); run total %d of %d",
+                label,
+                usage.tokens,
+                usage.reason,
+                total,
+                grant.token_budget,
+            )
+        else:
+            log.info(
+                "gateway: %s: %d tokens; run total %d of %d",
+                label,
+                usage.tokens,
+                total,
+                grant.token_budget,
+            )
+        if total >= grant.token_budget and total - usage.tokens < grant.token_budget:
+            log.warning("gateway: run %s has used its token budget", grant.run_id)
+
+    async def _mirror(self, grant: RunGrant) -> None:
+        """Mirror the run's total to the database (best effort, bounded in time)."""
+        with anyio.move_on_after(SAVE_USAGE_TIMEOUT_S):
+            try:
+                await anyio.to_thread.run_sync(
+                    self._keys.save_usage, grant.run_id, abandon_on_cancel=True
+                )
+            except Exception:
+                log.exception("gateway: cannot mirror run %s's token usage", grant.run_id)
 
     async def _listing(self, endpoint: Endpoint, grant: RunGrant) -> Response:
-        """Ollama's model list, narrowed to the run's models (the gateway's own answer)."""
-        upstream = self._http().build_request(
+        """The run's models as a model list (the gateway's own answer): Ollama's own
+        list narrowed to them, or, for the other lists, the grant itself.
+
+        ``/v1/models`` lists every model of the grant, whatever its provider: LiteLLM
+        based clients ask it once on every route, Anthropic's and Gemini's included,
+        and an empty list would read as "no model". Each entry carries both OpenAI's
+        fields and Anthropic's, so either kind of client reads it. A list under one
+        provider's path (``/v1beta/openai/models``) names that provider's models only.
+        """
+        if endpoint.listing is Listing.OPENAI_MODELS:
+            data = [
+                {
+                    "id": model,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": provider.value,
+                    "type": "model",
+                    "display_name": model,
+                    "created_at": "1970-01-01T00:00:00Z",
+                }
+                for model, provider in grant.providers
+                if endpoint.provider is None or provider is endpoint.provider
+            ]
+            ids = [entry["id"] for entry in data]
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": data,
+                    "has_more": False,
+                    "first_id": ids[0] if ids else None,
+                    "last_id": ids[-1] if ids else None,
+                }
+            )
+        if endpoint.listing is Listing.GEMINI_MODELS:
+            models = [
+                {
+                    "name": f"models/{model}",
+                    "displayName": model,
+                    "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                }
+                for model, provider in grant.providers
+                if provider is Provider.GEMINI
+            ]
+            return JSONResponse({"models": models})
+        upstream, path = self._upstream(grant, endpoint, None, endpoint.path)
+        outgoing = self._http().build_request(
             "GET",
-            self._config.upstream_base + endpoint.path,
+            upstream.root + path,
             headers={"accept": "application/json", "accept-encoding": "identity"},
         )
-        response, _ = await self._open(upstream)
+        response, _ = await self._open(outgoing)
         try:
             if response.status_code != 200:
                 raise Refused(
@@ -401,15 +527,13 @@ class ModelProxy:
             raise Refused(502, "the model server broke off", UPSTREAM_ERROR) from None
         finally:
             await response.aclose()
-        field_name = "models" if endpoint.listing is Listing.OLLAMA_TAGS else "data"
-        id_name = "name" if endpoint.listing is Listing.OLLAMA_TAGS else "id"
         try:
             document = json.loads(content)
-            entries = document[field_name]
+            entries = document["models"]
             if not isinstance(entries, list):
-                raise TypeError(field_name)
+                raise TypeError("models")
         except (ValueError, TypeError, KeyError):
             raise Refused(502, "the model server's list is malformed", UPSTREAM_ERROR) from None
-        policy = ModelPolicy(grant.models)
-        kept = [e for e in entries if isinstance(e, dict) and policy.lists(str(e.get(id_name, "")))]
-        return JSONResponse({**document, field_name: kept})
+        policy = ModelPolicy(frozenset(m for m, p in grant.providers if p is Provider.OLLAMA))
+        kept = [e for e in entries if isinstance(e, dict) and policy.lists(str(e.get("name", "")))]
+        return JSONResponse({**document, "models": kept})

@@ -751,18 +751,33 @@ class GatewayGrant(Base):
     Only the SHA-256 of the run key is stored, never the key. The gateway keeps its
     grants in memory and mirrors them here, so a restart keeps working runs going.
     ``run_id`` is deliberately not a foreign key: the gateway is its own service, and
-    a grant only lives as long as its run's agent.
+    a grant only lives as long as its run's agent. ``providers[i]`` serves
+    ``models[i]``; ``tokens_used`` only ever grows, up to the run's ``token_budget``
+    and past it by at most the calls that were in flight.
     """
 
     __tablename__ = "gateway_grants"
     __table_args__ = (
         CheckConstraint("key_sha256 ~ '^[0-9a-f]{64}$'", name="key_sha256_format"),
         CheckConstraint("cardinality(models) >= 1", name="models_nonempty"),
+        CheckConstraint(
+            "cardinality(providers) = cardinality(models)", name="providers_match_models"
+        ),
+        CheckConstraint("token_budget > 0", name="token_budget_positive"),
+        CheckConstraint(
+            "max_output_tokens IS NULL OR max_output_tokens > 0",
+            name="max_output_tokens_positive",
+        ),
+        CheckConstraint("tokens_used >= 0", name="tokens_used_nonnegative"),
     )
 
     run_id: Mapped[str] = mapped_column(_ID, primary_key=True)
     key_sha256: Mapped[str] = mapped_column(_SHA256, unique=True)
     models: Mapped[list[str]] = mapped_column(ARRAY(_NAME))
+    providers: Mapped[list[str]] = mapped_column(ARRAY(String(32)))
+    token_budget: Mapped[int] = mapped_column(BigInteger)
+    max_output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    tokens_used: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))
     embeddings: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     expires_at: Mapped[datetime] = mapped_column(_TS)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())

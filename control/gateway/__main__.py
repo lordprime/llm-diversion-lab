@@ -1,7 +1,8 @@
 """The model gateway process: ``python -m control.gateway``.
 
-Configuration comes from the environment (:meth:`GatewayConfig.from_env`):
-``LAB_OLLAMA_URL``, ``LAB_GATEWAY_LISTEN`` (the cell-facing address),
+Configuration comes from the environment (:meth:`GatewayConfig.from_env`): the
+providers (``LAB_GATEWAY_<PROVIDER>_URL`` with ``LAB_GATEWAY_<PROVIDER>_KEY_FILE``, and
+``LAB_OLLAMA_URL``), ``LAB_GATEWAY_LISTEN`` (the cell-facing address),
 ``LAB_GATEWAY_ADMIN_LISTEN`` (a control-plane address), ``LAB_GATEWAY_ADMIN_SECRET``
 (from lab.env) and the optional limits. Grants are mirrored to ``$DATABASE_URL`` and
 reloaded at start, so a restart keeps the running runs' grants. The redacted JSON

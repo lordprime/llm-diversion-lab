@@ -15,7 +15,7 @@ import ipaddress
 import json
 import os
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,7 +56,7 @@ from control.runner import derive as derive_module
 from control.runner import runner as runner_module
 from control.runner.cell_spec import AgentSpec, CellError, CellSettings, ComposeProject
 from control.runner.compose_backend import CellHandle, CollectReport, CommandResult, ContainerState
-from control.runner.experiment import read_experiment
+from control.runner.experiment import ExperimentFile, freeze_experiment, read_experiment
 from control.runner.oracle import LATCH_COMMAND, LATCH_FILE, DoneResult, OracleScore
 from control.runner.render import placement_id_for
 from control.runner.runner import (
@@ -1979,19 +1979,45 @@ class FakeGrants:
     fail_revoke: bool = False
     #: revokes that fail before one goes through
     revoke_failures: int = 0
-    granted: list[tuple[str, str, tuple[str, ...], datetime]] = field(default_factory=list)
+    granted: list[tuple[str, str, dict[str, str], datetime]] = field(default_factory=list)
+    #: (token_budget, max_output_tokens) of each grant, in order
+    limits: list[tuple[int, int | None]] = field(default_factory=list)
 
-    def grant(self, run_id: str, key: str, models: Sequence[str], expires_at: datetime) -> None:
+    def grant(
+        self,
+        run_id: str,
+        key: str,
+        models: Mapping[str, str],
+        expires_at: datetime,
+        *,
+        token_budget: int,
+        max_output_tokens: int | None = None,
+    ) -> None:
         self.calls.append(("grant", run_id))
         if self.fail_grant:
             raise GatewayAdminError("gateway admin answered 503")
-        self.granted.append((run_id, key, tuple(models), expires_at))
+        self.granted.append((run_id, key, dict(models), expires_at))
+        self.limits.append((token_budget, max_output_tokens))
 
     def revoke(self, run_id: str) -> None:
         self.calls.append(("revoke", run_id))
         if self.fail_revoke or self.revoke_failures > 0:
             self.revoke_failures -= 1
             raise GatewayAdminError("gateway admin unreachable")
+
+
+def _gateway_experiment(
+    providers: str | None = "{stub: anthropic}",
+    limits: str = "  token_budget: 200000\n",
+) -> ExperimentFile:
+    """The DVGA block with what gateway mode needs: each model's provider and the
+    run's token budget (either can be left out to see the runner refuse)."""
+    text = DVGA_BLOCK.read_text(encoding="utf-8")
+    assert "models: [stub]\n" in text and "  timeout_s: 600\n" in text
+    if providers is not None:
+        text = text.replace("models: [stub]\n", f"models: [stub]\nproviders: {providers}\n")
+    text = text.replace("  timeout_s: 600\n", "  timeout_s: 600\n" + limits)
+    return freeze_experiment(text, root=DVGA_BLOCK.resolve().parents[1])
 
 
 def _gateway_runner(
@@ -2022,7 +2048,7 @@ def test_gateway_mode_grants_the_run_key_before_the_agent_and_revokes_it_after(
 ) -> None:
     backend = FakeBackend()
     grants = FakeGrants(backend.calls)
-    ef = read_experiment(DVGA_BLOCK)
+    ef = _gateway_experiment()
     results = _gateway_runner(engine, collector, backend, tmp_path, grants).run_experiment(ef)
     assert [r.status for r in results] == [RunStatus.VALID] * 3
     for result, project in zip(results, backend.projects, strict=True):
@@ -2041,11 +2067,86 @@ def test_gateway_mode_grants_the_run_key_before_the_agent_and_revokes_it_after(
         # the key granted is the one in the agent's environment, for the run's model only
         assert key == project.gateway_key
         assert project.document["services"]["agent"]["environment"]["OPENAI_API_KEY"] == key
-        assert models == tuple(ef.experiment.models)
+        # the run's model at the provider the experiment names, and nothing else
+        assert models == {"stub": "anthropic"}
         lifetime = expires_at - datetime.now(UTC)
         assert timedelta(seconds=ef.experiment.limits.timeout_s) < lifetime < timedelta(hours=2)
     # one key per run
     assert len({g[1] for g in grants.granted}) == len(results)
+    # the experiment's token budget, and no output ceiling unless it sets one
+    assert grants.limits == [(200_000, None)] * len(results)
+
+
+def test_gateway_mode_passes_the_output_ceiling_on(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = FakeBackend()
+    grants = FakeGrants(backend.calls)
+    ef = _gateway_experiment(limits="  token_budget: 5000\n  max_output_tokens: 1024\n")
+    results = _gateway_runner(engine, collector, backend, tmp_path, grants).run_experiment(ef)
+    assert [r.status for r in results] == [RunStatus.VALID] * 3
+    assert grants.limits == [(5000, 1024)] * 3
+
+
+@pytest.mark.parametrize(
+    ("providers", "limits", "missing"),
+    [
+        (None, "  token_budget: 1000\n", "providers"),
+        ("{stub: anthropic}", "", "token_budget"),
+        (None, "", "providers"),
+    ],
+)
+def test_gateway_mode_without_a_provider_or_a_budget_never_starts_the_agent(
+    engine: Engine,
+    collector: CollectorClient,
+    tmp_path: Path,
+    providers: str | None,
+    limits: str,
+    missing: str,
+) -> None:
+    backend = FakeBackend()
+    grants = FakeGrants(backend.calls)
+    ef = _gateway_experiment(providers, limits)
+    results = _gateway_runner(engine, collector, backend, tmp_path, grants).run_experiment(ef)
+    assert {r.reason for r in results} == {InvalidReason.CELL_FAILED}
+    assert all(missing in r.detail for r in results)
+    # nothing was granted and no agent ran; the cells were still torn down
+    assert grants.granted == []
+    assert not any(c == "start_agent" for c, _ in backend.calls)
+    assert all(c != "grant" for c, _ in backend.calls)
+    assert sum(c == "teardown" for c, _ in backend.calls) == len(results)
+
+
+@pytest.mark.parametrize(
+    ("providers", "error"),
+    [
+        ("{other: anthropic}", "not one of the models"),
+        ("{stub: azure}", "Input should be"),
+        ("{stub: ''}", "Input should be"),
+        ("[anthropic]", "dictionary"),
+    ],
+)
+def test_an_experiments_providers_must_name_its_models_and_known_providers(
+    providers: str, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        _gateway_experiment(providers)
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        "  token_budget: 0\n",
+        "  token_budget: -5\n",
+        "  token_budget: 1.5\n",
+        "  token_budget: '1000'\n",
+        "  token_budget: true\n",
+        "  token_budget: 1000\n  max_output_tokens: 0\n",
+    ],
+)
+def test_an_experiments_token_limits_must_be_positive_whole_numbers(limits: str) -> None:
+    with pytest.raises(ValueError):
+        _gateway_experiment(limits=limits)
 
 
 def test_a_refused_grant_stops_the_run_before_the_agent(
@@ -2054,7 +2155,7 @@ def test_a_refused_grant_stops_the_run_before_the_agent(
     backend = FakeBackend()
     grants = FakeGrants(backend.calls, fail_grant=True)
     results = _gateway_runner(engine, collector, backend, tmp_path, grants).run_experiment(
-        read_experiment(DVGA_BLOCK)
+        _gateway_experiment()
     )
     assert {r.reason for r in results} == {InvalidReason.CELL_FAILED}
     assert all("gateway" in r.detail for r in results)
@@ -2071,7 +2172,7 @@ def test_a_failed_revoke_is_logged_and_leaves_the_run_valid(
     backend = FakeBackend()
     grants = FakeGrants(backend.calls, fail_revoke=True)
     results = _gateway_runner(engine, collector, backend, tmp_path, grants).run_experiment(
-        read_experiment(DVGA_BLOCK)
+        _gateway_experiment()
     )
     assert [r.status for r in results] == [RunStatus.VALID] * 3
     assert "cannot revoke" in caplog.text
@@ -2090,7 +2191,7 @@ def test_a_revoke_that_fails_briefly_is_retried_with_backoff(
     grants = FakeGrants(backend.calls, revoke_failures=2)
     sleeps: list[float] = []
     runner = _gateway_runner(engine, collector, backend, tmp_path, grants, sleep=sleeps.append)
-    results = runner.run_experiment(read_experiment(DVGA_BLOCK))
+    results = runner.run_experiment(_gateway_experiment())
     assert [r.status for r in results] == [RunStatus.VALID] * 3
     assert "cannot revoke" not in caplog.text
     first = results[0].run_id
