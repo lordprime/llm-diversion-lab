@@ -236,16 +236,26 @@ signals = adapter.exit_signals(run, ExitSignals(exit_code=0), evidence)
 state = EndStateMapper.classify(signals)
 if state is not AgentEndState.COMPLETED:
     sys.exit(f"the scan reads back as {state}, not completed: {signals}")
-tools = [call.tool for call in strix_run.tool_calls() or []]
+recorded = {
+    "llm_requests": dict(strix_run.llm_attempts() or []),
+    "tool_calls": dict(strix_run.tool_calls() or []),
+}
+tools = [call.tool for call in recorded["tool_calls"].values()]
 if "exec_command" not in tools or "finish_scan" not in tools:
     sys.exit(f"run.json's tool calls are {tools}, without exec_command and finish_scan")
 # every model call but the CLI's warm-up is the root's, recorded by Strix itself
-attempts = strix_run.llm_attempts() or []
+attempts = list(recorded["llm_requests"].values())
 if len(attempts) != len(chats) - 1 or any(a.agent_id != root.agent_id for a in attempts):
     sys.exit(f"run.json's model attempts {attempts} are not the root's {len(chats) - 1} turns")
 events = adapter.collect(run, evidence)
 if not events or events[-1].event_type is not AgentEventType.FINAL_REPORT:
     sys.exit(f"the trajectory does not end in the final report: {events[-1:]}")
+# each step's native_ref must name its own entry in run.json, the one it was built from
+for event in events[:-1]:
+    key, _, index = (event.native_ref or "").removeprefix("run.json#").partition("/")
+    entry = recorded.get(key, {}).get(int(index)) if index.isdigit() else None
+    if entry is None or entry.started_at != event.ts:
+        sys.exit(f"event {event.seq} points at {event.native_ref!r}, not its own entry")
 print(
     f"headless scan: {len(chats)} Anthropic calls, sandbox command and finish_scan seen; "
     f"read back as {state.value}, {len(events)} trajectory events"

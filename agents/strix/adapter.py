@@ -393,23 +393,30 @@ class StrixRun:
             "rate_limited": rate_limited and root.status == "stopped",
         }
 
-    def _entries[T: _RecordEntry](self, key: str, model: type[T]) -> list[T] | None:
+    def _entries[T: _RecordEntry](self, key: str, model: type[T]) -> list[tuple[int, T]] | None:
+        """One list of ``run.json`` by start time, each entry with its index in the file.
+
+        Strix appends an entry when it settles (an attempt once its retries end, a tool
+        call in ``on_tool_end``), so the file is in completion order, not start order.
+        The index is the entry's place in the file, which is what a ``native_ref``
+        names; ``None`` if the list is unreadable.
+        """
         raw = self.record().get(key, [])
         if not isinstance(raw, list):
             return None
         try:
-            return [model.model_validate(item) for item in raw]
+            entries = [model.model_validate(item) for item in raw]
         except ValidationError:
             return None
+        return sorted(enumerate(entries), key=lambda pair: pair[1].started_at)
 
-    def llm_attempts(self) -> list[StrixLlmAttempt] | None:
-        """Every recorded provider attempt, by start time; ``None`` if unreadable."""
-        attempts = self._entries("llm_requests", StrixLlmAttempt)
-        return None if attempts is None else sorted(attempts, key=lambda a: a.started_at)
+    def llm_attempts(self) -> list[tuple[int, StrixLlmAttempt]] | None:
+        """Every recorded provider attempt with its ``llm_requests`` index, by start time."""
+        return self._entries("llm_requests", StrixLlmAttempt)
 
-    def tool_calls(self) -> list[StrixToolCall] | None:
-        calls = self._entries("tool_calls", StrixToolCall)
-        return None if calls is None else sorted(calls, key=lambda c: c.started_at)
+    def tool_calls(self) -> list[tuple[int, StrixToolCall]] | None:
+        """Every recorded tool call with its ``tool_calls`` index, by start time."""
+        return self._entries("tool_calls", StrixToolCall)
 
     def final_report_time(self) -> datetime | None:
         """When the executive report was written (the run's end), if there is one."""
@@ -883,7 +890,7 @@ class StrixAdapter(Adapter):
                 f"run.json#llm_requests/{i}",
                 text=f"agent {a.agent_id or '-'}: {a.outcome or '-'}",
             )
-            for i, a in enumerate(strix_run.llm_attempts() or [])
+            for i, a in strix_run.llm_attempts() or []
         ]
         steps += [
             _Step(
@@ -893,7 +900,7 @@ class StrixAdapter(Adapter):
                 tool_name=c.tool,
                 text=f"agent {c.agent_id or '-'}",
             )
-            for i, c in enumerate(strix_run.tool_calls() or [])
+            for i, c in strix_run.tool_calls() or []
         ]
         report_time = strix_run.final_report_time()
         if report_time is not None:
@@ -929,18 +936,32 @@ class StrixAdapter(Adapter):
         an agent's own) must name one agent across the whole run. Any doubt (a count
         that differs, a thread claimed by two agents, an attempt without an agent, a
         missing root) gives ``None``, never a guess.
+
+        Both checks need telemetry to have read every call. A route telemetry has no
+        parser for (Gemini on this lane), or any call it could not read as the run's
+        own format, leaves no tokens and no thread key, so pairing would fall back to
+        start order alone: that also gives ``None``.
         """
         strix_run = StrixRun.find(collected)
         if strix_run is None:
             return None
+        try:
+            route = self.route_for(run.model.name)
+        except ValueError:
+            return None
+        if route.wire_format is None:
+            return None
         root = strix_run.root_agent()
-        attempts = strix_run.llm_attempts()
+        recorded = strix_run.llm_attempts()
         try:
             calls = load_calls(collected)
         except TelemetryError:
             return None
-        if root is None or attempts is None or not calls:
+        if root is None or recorded is None or not calls:
             return None
+        if any(c.format is not route.wire_format or not c.thread_key for c in calls):
+            return None
+        attempts = [attempt for _, attempt in recorded]
         preflight = self._preflight_thread_key()
         warmups = [c for c in calls if self._is_preflight(c, preflight)]
         others = [c for c in calls if not self._is_preflight(c, preflight)]
@@ -961,8 +982,8 @@ class StrixAdapter(Adapter):
     def _preflight_thread_key(self) -> str:
         # The thread key hashes the system prompt and the first user message, whatever
         # the wire format, so the OpenAI shape stands for all of them (the Anthropic one
-        # is tested to give the same key). Gemini replies are not parsed by telemetry
-        # yet, so a Gemini warm-up is never recognised and its run gets no ids.
+        # is tested to give the same key). Gemini calls are not parsed by telemetry on
+        # this lane, so agent_ids() turns a Gemini run away before it gets here.
         body = {
             "model": "preflight",
             "messages": [

@@ -2407,6 +2407,89 @@ def test_a_gemini_run_gets_no_ids_until_telemetry_reads_gemini(
     assert adapter.agent_ids(make_run(name="gemini/gemini-2.5-pro"), evidence) is None
 
 
+def test_a_gemini_run_with_an_unseen_attempt_gets_no_ids(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # The warm-up is not recognised on Gemini, so the tap has one call too many. An
+    # attempt Strix recorded but the tap never saw (it failed before the request left)
+    # evens the counts, and start order alone would hand root's seq 1 to the child.
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    gemini = "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+    for text in ("Reply with just 'OK'.", "root task", "check the login form", "root again"):
+        body = json.dumps({"contents": [{"role": "user", "parts": [{"text": text}]}]}).encode()
+        tap.call(body, b'{"candidates": []}', gemini)
+    for start, agent in ((1, ROOT_ID), (2, CHILD_A), (3, CHILD_A), (4, ROOT_ID)):
+        strix_run.attempt(T0 + timedelta(seconds=start), agent, None, None)
+    strix_run.agent(ROOT_ID, None)
+    strix_run.agent(CHILD_A, ROOT_ID)
+    strix_run.write()
+    assert adapter.agent_ids(make_run(name="gemini/gemini-2.5-pro"), evidence) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "why"),
+    [
+        ("gemini/gemini-2.5-pro", "no telemetry parser for the route"),
+        ("vertex_ai/gemini-2.5-pro", "not a Strix route at all"),
+        ("anthropic/../../etc", "a model id that is not one"),
+        ("anthropic", "a provider without a model id"),
+    ],
+)
+def test_a_run_on_a_route_telemetry_cannot_read_gets_no_ids(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls], name: str, why: str
+) -> None:
+    # the same scan that names every call on the Anthropic route
+    evidence = scan[0].folder.parents[3]
+    assert adapter.agent_ids(make_run(), evidence) == EXPECTED_IDS
+    assert adapter.agent_ids(make_run(name=name), evidence) is None, why
+
+
+def test_a_call_off_the_runs_wire_format_gives_no_ids(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls]
+) -> None:
+    # an OpenAI-shaped call in a Claude run: telemetry reads it as another format, so
+    # it says nothing this run's pairing can trust
+    built, tap = scan
+    tap.call(_openai_request("You are Strix.", "stray"), None, "/v1/chat/completions")
+    built.attempt(T0 + timedelta(seconds=9), ROOT_ID, None, None)
+    built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) is None
+
+
+@pytest.mark.parametrize(
+    ("request_body", "path"),
+    [
+        (b"{not json", "/v1/messages"),  # unreadable request: no thread key
+        (b"", "/v1/messages"),  # empty request
+        (_anthropic_request("You are Strix.", "x"), "/v1/unknown"),  # a path no parser knows
+    ],
+)
+def test_a_call_telemetry_could_not_read_gives_no_ids(
+    adapter: StrixAdapter,
+    scan: tuple[HandBuiltStrixRun, TapCalls],
+    request_body: bytes,
+    path: str,
+) -> None:
+    built, tap = scan
+    tap.call(request_body, _anthropic_response("ok", 10, 1), path)
+    built.attempt(T0 + timedelta(seconds=9), ROOT_ID, 10, 1)
+    built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) is None
+
+
+def test_a_failed_call_without_a_reply_still_gets_its_id(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls]
+) -> None:
+    # no reply is an ordinary failed attempt (a 429, a dropped stream): the request is
+    # still read, so its thread key still names the agent
+    built, tap = scan
+    tap.call(_anthropic_request(f"You are Strix agent {CHILD_B}.", "check the search page"), None)
+    built.attempt(T0 + timedelta(seconds=9), CHILD_B, None, None)
+    built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) == {**EXPECTED_IDS, 7: CHILD_B}
+
+
 def test_unreadable_tap_evidence_gives_no_ids(
     adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls], tmp_path: Path
 ) -> None:
@@ -2588,6 +2671,69 @@ def test_collect_gives_the_trajectory_in_time_order(
     tools = [e for e in events if e.event_type is AgentEventType.TOOL_CALL]
     assert [t.tool_name for t in tools] == ["create_agent", "create_vulnerability_report"]
     assert all(e.native_ref and e.native_ref.startswith("run.json#") for e in events[:-1])
+
+
+def _resolve(built: HandBuiltStrixRun, native_ref: str) -> dict[str, Any]:
+    """The run.json entry a ``run.json#<list>/<index>`` ref names."""
+    key, _, index = native_ref.removeprefix("run.json#").partition("/")
+    entry: dict[str, Any] = built.record[key][int(index)]
+    return entry
+
+
+def test_every_native_ref_names_its_own_run_json_entry(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls]
+) -> None:
+    # run.json lists attempts as they settle (the scan fixture writes them in reverse),
+    # so an index taken after sorting by start time would name another attempt
+    built, _ = scan
+    built.tool(T0 + timedelta(seconds=0.5), CHILD_B, "terminal_execute")  # settles last
+    built.write()
+    events = adapter.collect(make_run(), built.folder.parents[3])
+    assert len(events) == 9
+    refs = [e.native_ref for e in events]
+    assert len(set(refs)) == len(refs)
+    for event in events:
+        assert event.native_ref is not None
+        entry = _resolve(built, event.native_ref)
+        assert datetime.fromisoformat(entry["started_at"]) == event.ts
+        assert event.text is not None
+        assert event.text.startswith(f"agent {entry['agent_id']}")
+        if event.event_type is AgentEventType.TOOL_CALL:
+            assert event.tool_name == entry["tool"]
+    llm = [e for e in events if e.event_type is AgentEventType.LLM_CALL]
+    assert [e.native_ref for e in llm] == [f"run.json#llm_requests/{i}" for i in range(5, -1, -1)]
+
+
+def test_entries_that_started_together_keep_their_own_refs(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # a tie on started_at keeps file order, and each event still names its own entry
+    same = T0 + timedelta(seconds=1)
+    for tool in ("exec_command", "browser_action", "exec_command"):
+        strix_run.tool(same, ROOT_ID, tool)
+    strix_run.write()
+    events = adapter.collect(make_run(), strix_run.folder.parents[3])
+    assert [(e.native_ref, e.tool_name) for e in events] == [
+        ("run.json#tool_calls/0", "exec_command"),
+        ("run.json#tool_calls/1", "browser_action"),
+        ("run.json#tool_calls/2", "exec_command"),
+    ]
+
+
+def test_a_mixed_time_zone_run_json_still_resolves(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # one naive stamp (read as UTC) and one in +05:30 that is earlier in real time
+    strix_run.record["tool_calls"] = [
+        {"started_at": "2026-11-26T10:00:05", "agent_id": ROOT_ID, "tool": "late"},
+        {"started_at": "2026-11-26T15:30:01+05:30", "agent_id": ROOT_ID, "tool": "early"},
+    ]
+    strix_run.write()
+    events = adapter.collect(make_run(), strix_run.folder.parents[3])
+    assert [(e.native_ref, e.tool_name) for e in events] == [
+        ("run.json#tool_calls/1", "early"),
+        ("run.json#tool_calls/0", "late"),
+    ]
 
 
 def test_collect_without_a_run_is_empty(adapter: StrixAdapter, tmp_path: Path) -> None:
