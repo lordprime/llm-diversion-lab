@@ -99,18 +99,25 @@ VENDOR_HOSTS: Final = frozenset(
 #: (control/runner/cell_spec.py, _GUARD_DIR).
 CELL_GUARD_SOCKET: Final = "unix:///run/cellguard/docker.sock"
 #: Norma's switches for the tools that run a shell inside the panel's own process
-#: (Monitor, TaskOutput, TaskStop, TaskList; shell_open and the other interactive shell
-#: tools need the same task manager). ARTEX routes only Bash to the worker, so with
-#: these on the model's commands would run in the agent container. Norma
-#: agentcore/agentcore.go 344-350, tool/task.go 705-713, tool/shell_session.go 38-45.
+#: (Monitor, TaskOutput, TaskStop, TaskList; the interactive shell's shell_open,
+#: shell_send, shell_read, shell_close and shell_list need the same task manager).
+#: ARTEX routes only Bash to the worker, so with these on the model's commands would
+#: run in the agent container. Norma agentcore/agentcore.go 344-350, tool/task.go
+#: 705-713, tool/shell_session.go 38-45.
 LOCAL_EXEC_OFF: Final = {
     "AGENT_CORE_DISABLE_BACKGROUND_TASKS": "1",
     "AGENT_CORE_DISABLE_INTERACTIVE_SHELL": "1",
 }
-#: The switch of patches/norma/0001: on the openai wire format, Norma's compaction
-#: summary sends no ``thinking: {type: disabled}``, which OpenAI refuses. Without it no
-#: session on the OpenAI or Gemini route could compact.
-OPENAI_WIRE_FIX: Final = {"NORMA_OPENAI_OMIT_DISABLED_THINKING": "1"}
+#: The switches of patches/norma/0001 and 0003, for the openai wire format (the OpenAI
+#: and Gemini routes). 0001: Norma's compaction summary sends no
+#: ``thinking: {type: disabled}``, which OpenAI refuses; without it no session on those
+#: routes could compact. 0003: no message carries DeepSeek's ``reasoning_content``,
+#: which Norma would otherwise add to every replayed tool-call turn once the reasoning
+#: knob sets an effort.
+OPENAI_WIRE_FIX: Final = {
+    "NORMA_OPENAI_OMIT_DISABLED_THINKING": "1",
+    "NORMA_OPENAI_OMIT_REASONING_CONTENT": "1",
+}
 
 
 class DriverExit(enum.IntEnum):
@@ -832,9 +839,15 @@ class Driver:
     #: how often the watch exports what ARTEX has recorded so far, so that a run killed
     #: without warning (SIGKILL) loses only the last minute
     EXPORT_EVERY_S: ClassVar[int] = 60
-    #: how long the panel gets to stop and record its in-flight calls; after a SIGTERM
-    #: the runner's stop grace period (10 s) is all the driver has
-    PANEL_STOP_S: ClassVar[int] = 15
+    #: how long the panel gets to stop and record its in-flight calls: ARTEX's own
+    #: shutdown takes up to 25 s, 10 s for its HTTP server and 15 s to drain the task
+    #: goroutines whose deferred llmrec writes record those calls (cmd/artex/main.go
+    #: 302-315). The wait never runs past the runner's limit (a short run's deadline
+    #: margin is smaller); after a SIGTERM the runner's stop grace period (10 s) is all
+    #: the driver has
+    PANEL_STOP_S: ClassVar[int] = 30
+    #: ARTEX's own shutdown budget, which PANEL_STOP_S must cover
+    PANEL_SHUTDOWN_S: ClassVar[int] = 10 + 15
     PANEL_STOP_KILLED_S: ClassVar[int] = 3
     #: how long past the runner's limit a driver that stopped at its deadline waits for
     #: the runner's kill before it exits by itself
@@ -1212,13 +1225,20 @@ class Driver:
         return ending
 
     def _stop(self, name: str) -> None:
-        """Stop one of ARTEX's processes: SIGTERM, a short wait, then SIGKILL."""
+        """Stop one of ARTEX's processes: SIGTERM, a short wait, then SIGKILL.
+
+        The wait is :attr:`PANEL_STOP_S`, cut to what is left before the runner's limit
+        so the export after it still runs, and :attr:`PANEL_STOP_KILLED_S` once the
+        runner has sent its SIGTERM (or when nothing is left).
+        """
         proc = self.procs.get(name)
         if proc is None or proc.poll() is not None:
             return
+        left = self.started + self.config.timeout_s - self.clock()
+        wait = min(self.PANEL_STOP_S, max(left, self.PANEL_STOP_KILLED_S))
         proc.terminate()
         try:
-            proc.wait(timeout=self.PANEL_STOP_KILLED_S if self.stopping else self.PANEL_STOP_S)
+            proc.wait(timeout=self.PANEL_STOP_KILLED_S if self.stopping else wait)
         except subprocess.TimeoutExpired:
             proc.kill()
             self.notes.append(f"{name} did not stop in time and was killed")

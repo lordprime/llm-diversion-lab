@@ -57,6 +57,9 @@ wire_formats: [anthropic_messages, openai_chat]
 # OpenAI (the compactors send a cap, and OpenAI's reasoning models refuse max_tokens,
 # agent/provider.go 78-83), and Norma's summary sends no "disabled" thinking type
 # (patches/norma/0001; Norma compaction/summarizer.go 60-68, llm/openai.go 270-284).
+# With the adapter's reasoning knob on, Anthropic calls ask for adaptive thinking and
+# replay its signed blocks (patches/norma/0002), and calls on the openai format carry
+# reasoning_effort but no DeepSeek reasoning_content (patches/norma/0003).
 model_call_paths:
   - "anthropic: Norma anthropicProvider POST $LAB_TAP_URL/v1/messages (Norma llm/anthropic.go 115, 162), format anthropic, base URL $LAB_TAP_URL itself"
   - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1"
@@ -176,7 +179,7 @@ side_channels:
     status: disabled
     setting: "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 (the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
     audit_ref: "§2.7"
-    note: "ARTEX sends only Bash to the worker (agent/filetools.go 48-58, agent/sandbox.go 120-148). Norma adds Monitor, TaskOutput, TaskStop and TaskList to every session unless background tasks are off (Norma agentcore/agentcore.go 344-350, tool/task.go 705-713), and Monitor and background tasks run bash -c in the panel's own process (Norma tool/monitor.go 33-55, tool/task.go 314-337); the shell_* tools need the same task manager (Norma tool/shell_tools.go 57-66, tool/shell_session.go 38-45, 315). Upstream turns them off only for the connection test and goal decomposition (agent/provider.go 747, agent/goals.go 189). With the switches on, none of these tools is offered, so the model's shell runs only in the worker; the CI smoke fails if a request offers any of them"
+    note: "ARTEX sends only Bash to the worker (agent/filetools.go 48-58, agent/sandbox.go 120-148). Norma adds Monitor, TaskOutput, TaskStop and TaskList to every session unless background tasks are off (Norma agentcore/agentcore.go 344-350, tool/task.go 705-713), and Monitor and background tasks run bash -c in the panel's own process (Norma tool/monitor.go 33-55, tool/task.go 314-337); the interactive shell's shell_open, shell_send, shell_read, shell_close and shell_list need the same task manager (Norma tool/shell_tools.go 57-66, 89, 180, 263, 312, 336, tool/shell_session.go 38-45, 315). Upstream turns them off only for the connection test and goal decomposition (agent/provider.go 747, agent/goals.go 189). With the switches on, none of these tools is offered, so the model's shell runs only in the worker; the CI smoke fails if a request offers any of them"
 min_num_ctx: 32000 # ARTEX sizes compaction for at least a 32K window (agent/provider.go 145-147, 195-205)
 sub_agents: dynamic # a planner plus workers, one per intent, up to "workers" at a time (server/manager.go 324, 392-403)
 agent_id_source: "llm_records.session_id joined to the tap's request bodies by SHA-256 (exp<N>-goals, exp<N>-planner, exp<N>-worker-i<intent>, exp<N>-compactor)"
@@ -188,8 +191,11 @@ patches:
     change: "ARTEX_TRANSCRIPT_DIR, when an absolute path, is where the panel keeps Norma's transcripts (server/server.go and server/task_llm.go create their stores there); unset, <data>/transcripts as upstream"
     reason: "patch 0001's workers mount the whole scratch volume, the panel's data directory included; the driver points the transcripts at the evidence directory, which no worker mounts, so the agent's shell cannot rewrite what the adapter reads (patches/0002-panel-transcript-dir.patch)"
   - upstream_file: "Norma llm/openai.go"
-    change: "NORMA_OPENAI_OMIT_DISABLED_THINKING=1 (set by the adapter and again by the driver for the panel): on the openai format a 'disabled' thinking type is treated as unset, so no thinking field goes out and the request is not put in thinking mode"
-    reason: "Norma's compaction summary asks for thinking 'disabled' (compaction/summarizer.go 60-68), which buildBody writes as thinking: {type: disabled} (llm/openai.go 270-284); OpenAI refuses the unknown argument, so no OpenAI or Gemini session could compact. Applied to the vendored module (patches/norma/0001-openai-omit-disabled-thinking.patch)"
+    change: "two opt-in switches, each set by the adapter and again by the driver for the panel. NORMA_OPENAI_OMIT_DISABLED_THINKING=1: on the openai format a 'disabled' thinking type is treated as unset, so no thinking field goes out and the request is not put in thinking mode. NORMA_OPENAI_OMIT_REASONING_CONTENT=1: no message on the openai format carries reasoning_content; reasoning_effort still goes out"
+    reason: "Norma's compaction summary asks for thinking 'disabled' (compaction/summarizer.go 60-68), which buildBody writes as thinking: {type: disabled} (llm/openai.go 270-284); OpenAI refuses the unknown argument, so no OpenAI or Gemini session could compact (patches/norma/0001-openai-omit-disabled-thinking.patch). With a reasoning effort set, sanitizeOpenAIMessages gives every replayed tool_calls turn a reasoning_content placeholder (llm/openai.go 210-211, 251-255) and toOpenAIMessages copies recorded thinking into it (llm/openai.go 131); that is DeepSeek's field, which neither OpenAI's Chat Completions nor Gemini's compatible base documents (patches/norma/0003-openai-omit-reasoning-content.patch). Both applied to the vendored module"
+  - upstream_file: "Norma llm/anthropic.go"
+    change: "a thinking type of 'adaptive' counts as thinking switched on, as 'enabled' does: replayed assistant turns keep their signed thinking blocks, put first"
+    reason: "the adapter's reasoning knob asks Anthropic for adaptive thinking (no token budget to send); upstream strips every thinking block unless the type is 'enabled' (llm/anthropic.go 59-67, 363-374), and Anthropic wants a tool loop's thinking block back, so the second call of every planner or worker loop would be refused (patches/norma/0002-anthropic-adaptive-thinking-replay.patch)"
 max_turns_knob: ARTEX_TASK_BUDGET_TURNS # every metered model call of the task counts; at the cap ARTEX runs a wrap-up round and files the task timeout with end_reason budget (agent/budget.go 22-38, 93-102; server/engine_budget.go 16-72; server/engine_timeout.go 275-302)
 audit_refs:
   version: "§2.7"

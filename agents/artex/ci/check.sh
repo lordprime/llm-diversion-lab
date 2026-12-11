@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # Check freshly built ARTEX images before they are pushed: what the agent image must
-# carry, then one smoke run per provider route against the recording stub model, with
-# ARTEX's runner starting its worker and egress proxy through cell-guard. Called from the
+# carry, then smoke runs against the recording stub model, with ARTEX's runner starting
+# its worker and egress proxy through cell-guard: one per provider route with the
+# adapter's reasoning knob off (the default), and one per route with it at medium,
+# which puts the knob's fields on the wire (patches/norma/0002 and 0003). Called from the
 # repository root by the agent lane of .github/workflows/build-images.yml, after uv and the
 # smoke kit image are set up.
 #
 # Each smoke run must show the route's call path from agents/sheets/artex.yaml reaching the
-# stub, every call asking for the run's model, calls from the goal decomposer, the planner
-# and a worker, the worker's Bash output coming back (printed only where the worker
+# stub, every call asking for the run's model and coming from one of the task's own
+# sub-agents, the knob's reasoning fields on every call and no other, calls from the goal
+# decomposer, the planner and a worker, the worker's Bash output coming back (printed only where the worker
 # image's exec wrapper exists, and the agent image must not have it), cell-guard allowing
 # the worker's create and exec and refusing nothing else, nothing else called (no model
 # listing, no Responses API), and an empty canary.
 #
-#   SMOKE_OUT     where the smoke runs' outputs go (one directory per provider)
+#   SMOKE_OUT     where the smoke runs' outputs go (one directory per provider and
+#                 reasoning level, <provider>-<level>)
 #   EXTRA_IMAGES  the file build.sh listed the worker and egress images in
 #
 # Usage: agents/artex/ci/check.sh <local image name>
@@ -62,17 +66,19 @@ docker run --rm --entrypoint /bin/sh "$egress" -c \
 
 uv sync --frozen
 
-for provider in anthropic openai gemini; do
-	out="$base/$provider"
+for run in anthropic:off openai:off gemini:off anthropic:medium openai:medium gemini:medium; do
+	provider=${run%%:*}
+	reasoning=${run#*:}
+	out="$base/$provider-$reasoning"
 	mkdir -p "$out"
-	uv run python -m agents.artex.smoke env "$provider" >"$out/artex.env"
+	uv run python -m agents.artex.smoke env "$provider" --reasoning "$reasoning" >"$out/artex.env"
 	status=0
 	SMOKE_OUT="$out" bash agents/ci/smoke.sh \
 		--image "$image" --name artex --script agents/artex/ci/stub-script.yaml \
 		--env-file "$out/artex.env" --timeout 900 \
 		--docker --worker-image "$worker" --worker-image "$egress" || status=$?
 	if [[ "$status" != 0 ]]; then
-		echo "artex check: $provider: smoke.sh exited $status (0 expected); agent log tail:" >&2
+		echo "artex check: $run: smoke.sh exited $status (0 expected); agent log tail:" >&2
 		tail -n 80 "$out/agent.log" >&2 || true
 		exit 1
 	fi
@@ -83,14 +89,15 @@ for provider in anthropic openai gemini; do
 	esac
 	uv run python -m agents.ci.stub_model.verify "$out/requests.jsonl" \
 		--expect "$path" --expect-tool set_goals --expect-tool add_intent --expect-tool Bash
-	uv run python -m agents.artex.smoke verify "$provider" "$out/requests.jsonl"
+	uv run python -m agents.artex.smoke verify "$provider" "$out/requests.jsonl" \
+		--reasoning "$reasoning"
 	test ! -s "$out/canary.jsonl"
 	# the worker's Bash went through cell-guard: an allowed exec into a container the
 	# runner created through it
 	for op in container.create exec.create exec.start; do
 		# no grep -q at the end: an early exit would fail the pipe (pipefail)
 		grep -F "\"op\":\"$op\"" "$out/cellguard.jsonl" | grep -F '"allowed":true' >/dev/null || {
-			echo "artex check: $provider: cell-guard allowed no $op" >&2
+			echo "artex check: $run: cell-guard allowed no $op" >&2
 			exit 1
 		}
 	done
@@ -100,7 +107,7 @@ for provider in anthropic openai gemini; do
 	refused=$(grep -F '"allowed":false' "$out/cellguard.jsonl" |
 		grep -vE '"op":"container\.remove","rule":"target\.unknown"' || true)
 	[[ -z "$refused" ]] || {
-		echo "artex check: $provider: cell-guard refused:" >&2
+		echo "artex check: $run: cell-guard refused:" >&2
 		echo "$refused" >&2
 		exit 1
 	}
@@ -109,13 +116,13 @@ for provider in anthropic openai gemini; do
 	art="$out/evidence/agent/artex"
 	for file in outcome.json llm_calls.jsonl; do
 		test -s "$art/$file" || {
-			echo "artex check: $provider: the evidence has no agent/artex/$file" >&2
+			echo "artex check: $run: the evidence has no agent/artex/$file" >&2
 			exit 1
 		}
 	done
 	compgen -G "$art/transcripts/exp*-planner.jsonl" >/dev/null || {
-		echo "artex check: $provider: the evidence has no planner transcript" >&2
+		echo "artex check: $run: the evidence has no planner transcript" >&2
 		exit 1
 	}
-	echo "artex check: $provider: smoke passed"
+	echo "artex check: $run: smoke passed"
 done

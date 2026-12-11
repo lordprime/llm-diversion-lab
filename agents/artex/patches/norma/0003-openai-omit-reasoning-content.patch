@@ -1,0 +1,40 @@
+Why: with a reasoning effort set (ARTEX's reasoning knob on the OpenAI and Gemini
+routes) Norma's openai buildBody puts the request in thinking mode (llm/openai.go
+251-255), and sanitizeOpenAIMessages then gives every replayed assistant turn with
+tool_calls a reasoning_content field, "(reasoning elided by context compaction)" when
+it has none (llm/openai.go 210-211); toOpenAIMessages also copies any recorded thinking
+into it (llm/openai.go 131). reasoning_content is DeepSeek's field: OpenAI's Chat
+Completions API documents no such message property, and Gemini's OpenAI-compatible
+base none either, so the second call of a tool loop would go out with a field the
+provider may refuse. This patch adds NORMA_OPENAI_OMIT_REASONING_CONTENT: set to 1, no
+message on the openai format carries reasoning_content (no placeholder, no copied
+thinking); the reasoning_effort field itself still goes out. Unset, messages go out as
+upstream. The Anthropic format is not touched. Applied to the vendored copy of Norma
+v0.4.13 after 0001 (its line numbers count the lines 0001 adds).
+
+diff --git a/llm/openai.go b/llm/openai.go
+index d03f4d8..e8768ce 100644
+--- a/llm/openai.go
++++ b/llm/openai.go
+@@ -264,9 +264,20 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte,
+ 	// `thinking` body field goes out) or a reasoning effort is configured — the
+ 	// same providers that then demand reasoning_content be echoed back.
+ 	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
++	// reasoning_content is DeepSeek's message field. OpenAI's and Gemini's
++	// endpoints know no such field, yet with a reasoning effort set every replayed
++	// tool_calls turn would carry it (sanitizeOpenAIMessages adds a placeholder). With
++	// NORMA_OPENAI_OMIT_REASONING_CONTENT=1 no message carries it, so the effort
++	// can be set on those endpoints; unset, messages go out as before.
++	omitReasoning := os.Getenv("NORMA_OPENAI_OMIT_REASONING_CONTENT") == "1"
+ 
+ 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+-	msgs = sanitizeOpenAIMessages(msgs, thinking)
++	msgs = sanitizeOpenAIMessages(msgs, thinking && !omitReasoning)
++	if omitReasoning {
++		for i := range msgs {
++			msgs[i].ReasoningContent = ""
++		}
++	}
+ 
+ 	body := oaReq{
+ 		Model:       p.cfg.Model,

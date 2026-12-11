@@ -223,7 +223,11 @@ class ReasoningLevel(StrEnum):
     Anthropic ``thinking: {type: adaptive}`` plus ``output_config.effort``
     (llm/anthropic.go 77-82); OpenAI and Gemini ``reasoning_effort``
     (llm/openai.go 282-285). Anthropic's ``enabled`` type would need a token budget that
-    ARTEX cannot send, so ``adaptive`` is used.
+    ARTEX cannot send, so ``adaptive`` is used. Upstream Norma mishandles both on the
+    wire: it strips adaptive thinking blocks from a tool loop's replayed turns, and puts
+    DeepSeek's ``reasoning_content`` on OpenAI and Gemini messages once an effort is set;
+    patches/norma/0002 and 0003 fix that, and the CI smoke runs every route at
+    ``medium`` as well as ``off``.
     """
 
     OFF = "off"

@@ -394,6 +394,7 @@ def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
         "sandbox/docker.go",
         "server/manager.go",
         "Norma llm/openai.go",
+        "Norma llm/anthropic.go",
     ]
     assert all(c.audit_ref == "§2.7" for c in sheet.side_channels.values())
     assert set(sheet.audit_refs.values()) == {"§2.7"}

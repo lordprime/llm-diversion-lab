@@ -49,6 +49,7 @@ from agents.artex.driver import (
     base_url_problem,
 )
 from agents.artex.smoke import SESSION_HEADER, SmokeCheck, SmokePlan
+from agents.artex.smoke import main as smoke_main
 from agents.base import (
     AdapterLimits,
     AdapterRun,
@@ -509,8 +510,12 @@ def test_the_output_cap_field_follows_the_provider(
 
 
 def test_the_openai_wire_fix_is_in_every_launch(adapter: ArtexAdapter) -> None:
-    # patches/norma/0001 only acts with its switch on; Gemini uses the openai format too
-    assert drv.OPENAI_WIRE_FIX == {"NORMA_OPENAI_OMIT_DISABLED_THINKING": "1"}
+    # patches/norma/0001 and 0003 act only with their switches on; Gemini uses the
+    # openai format too
+    assert drv.OPENAI_WIRE_FIX == {
+        "NORMA_OPENAI_OMIT_DISABLED_THINKING": "1",
+        "NORMA_OPENAI_OMIT_REASONING_CONTENT": "1",
+    }
     for provider in Provider:
         launch = launch_of(adapter, make_run(f"{provider.value}/m"))
         assert drv.OPENAI_WIRE_FIX.items() <= launch.env.items()
@@ -776,22 +781,32 @@ CELL_ENV = {
     "DOCKER_HOST": "unix:///run/cellguard/docker.sock",
     "LAB_SCRATCH_VOLUME": "lab-run_scratch",
     "LAB_SCRATCH_DIR": "/scratch",
+    # every variable that may hold a key, each holding this run's: none may reach ARTEX
     "ANTHROPIC_API_KEY": KEY,
     "OPENAI_API_KEY": KEY,
     "OLLAMA_API_KEY": KEY,
+    "GEMINI_API_KEY": KEY,
+    "GOOGLE_API_KEY": KEY,
+    "ARTEX_LLM_API_KEY": KEY,
     "ARTEX_LLM_PROVIDER": "anthropic",
     "ARTEX_LLM_BASE_URL": "https://api.anthropic.com",
     "ARTEX_UPDATE_CHECK": "0",
 }
 
 
+@pytest.mark.parametrize("provider", list(Provider))
 def test_artex_processes_never_see_the_key_or_the_env_route(
-    config: RunConfig, paths: Paths
+    adapter: ArtexAdapter, paths: Paths, provider: Provider
 ) -> None:
+    config = config_of(launch_of(adapter, make_run(f"{provider.value}/m")))
+    assert config.key_env in drv.KEY_ENVS
+    # the fixture really holds the key in every variable the driver must drop
+    assert {k for k, v in CELL_ENV.items() if v == KEY} == set(drv.KEY_ENVS)
     d = Driver(config, paths, {**CELL_ENV, drv.CONFIG_ENV: config.to_json().decode()})
     panel, runner = d.panel_env(), d.runner_env()
     for env in (panel, runner):
         assert KEY not in env.values()
+        assert not any(KEY in v for v in env.values())
         assert not set(env) & {*drv.KEY_ENVS, *drv.LLM_ENVS, drv.CONFIG_ENV}
     assert "DOCKER_HOST" not in panel
     # Norma's fallbacks for an empty base URL point at the cell's tap, whatever the
@@ -1403,6 +1418,41 @@ def test_the_panel_stops_before_the_export_and_postgres_after(
     assert d.procs["panel"].waited == [Driver.PANEL_STOP_S]  # type: ignore[attr-defined]
 
 
+def test_the_panel_gets_artexs_whole_shutdown() -> None:
+    # ARTEX's own shutdown: 10 s for its HTTP server, then 15 s to drain the task
+    # goroutines whose deferred llmrec writes record the calls still in flight
+    # (cmd/artex/main.go 302-315). Killed sooner, those calls lose their agent.
+    assert Driver.PANEL_SHUTDOWN_S == 10 + 15
+    assert Driver.PANEL_STOP_S > Driver.PANEL_SHUTDOWN_S
+    # and the deadline margin still leaves room for the export after it
+    assert RunConfig.DEADLINE_MARGIN_S >= 4 * Driver.PANEL_STOP_S
+    assert Driver.PANEL_STOP_KILLED_S < 10  # inside the runner's stop grace period
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "elapsed", "wanted"),
+    [
+        (3600, 0.0, 30),  # a long run's deadline leaves the whole wait
+        (3600, 3420.0, 30),  # its deadline
+        (60, 45.0, 15),  # the shortest run's deadline: only what is left
+        (60, 50.5, 9.5),
+        (60, 58.0, 3),  # never less than the short wait
+        (60, 60.0, 3),
+        (60, 1e9, 3),  # long past the limit (a clock jump)
+        (120, 90.0, 30),
+    ],
+)
+def test_the_panel_stop_never_runs_past_the_runners_limit(
+    config: RunConfig, paths: Paths, timeout_s: int, elapsed: float, wanted: float
+) -> None:
+    log: list[str] = []
+    d, clock = watched_driver(replace(config, timeout_s=timeout_s), paths, lambda _: "done", log)
+    clock.now = d.started + elapsed
+    d._stop("panel")
+    assert d.procs["panel"].waited == [wanted]  # type: ignore[attr-defined]
+    assert "panel kill" not in log
+
+
 @pytest.mark.parametrize("stopping", [False, True])
 def test_a_panel_that_will_not_stop_is_killed(
     config: RunConfig, paths: Paths, stopping: bool
@@ -1457,15 +1507,16 @@ def test_the_model_never_gets_a_shell_in_the_panel(config: RunConfig, paths: Pat
     assert drv.LOCAL_EXEC_OFF.items() <= panel.items()
 
 
-@pytest.mark.parametrize("given", [None, "0", "", "yes"])
+@pytest.mark.parametrize("switch", sorted(drv.OPENAI_WIRE_FIX))
+@pytest.mark.parametrize("given", [None, "0", "", "yes", "1 ", "\x00"])
 def test_the_panel_always_gets_the_openai_wire_fix(
-    config: RunConfig, paths: Paths, given: str | None
+    config: RunConfig, paths: Paths, given: str | None, switch: str
 ) -> None:
     env = dict(CELL_ENV)
     if given is not None:
-        env["NORMA_OPENAI_OMIT_DISABLED_THINKING"] = given
+        env[switch] = given
     panel = Driver(config, paths, env).panel_env()
-    assert panel["NORMA_OPENAI_OMIT_DISABLED_THINKING"] == "1"
+    assert drv.OPENAI_WIRE_FIX.items() <= panel.items()
 
 
 def test_the_launch_turns_off_the_panels_own_shells(adapter: ArtexAdapter) -> None:
@@ -2386,18 +2437,35 @@ def test_the_patches_dir_matches_the_sheet(sheet: CapabilitySheet) -> None:
     assert texts[1].count("+\ttx := transcript.NewStore(transcriptStoreDir(s.m.dir))") == 3
 
 
-def test_the_norma_patch_matches_the_sheet_and_the_build(sheet: CapabilitySheet) -> None:
+def test_the_norma_patches_match_the_sheet_and_the_build(sheet: CapabilitySheet) -> None:
     patches = sorted((ARTEX_DIR / "patches" / "norma").glob("*.patch"))
-    assert [p.name for p in patches] == ["0001-openai-omit-disabled-thinking.patch"]
-    text = patches[0].read_text()
-    assert text.split("diff --git", 1)[0].startswith("Why:")
-    assert re.findall(r"^diff --git a/(\S+) ", text, re.MULTILINE) == ["llm/openai.go"]
+    assert [p.name for p in patches] == [
+        "0001-openai-omit-disabled-thinking.patch",
+        "0002-anthropic-adaptive-thinking-replay.patch",
+        "0003-openai-omit-reasoning-content.patch",
+    ]
+    texts = [p.read_text() for p in patches]
+    for text in texts:
+        assert text.split("diff --git", 1)[0].startswith("Why:")
+    touched = [re.findall(r"^diff --git a/(\S+) ", text, re.MULTILINE) for text in texts]
+    assert touched == [["llm/openai.go"], ["llm/anthropic.go"], ["llm/openai.go"]]
     norma = {p.upstream_file for p in sheet.patches if p.upstream_file.startswith("Norma ")}
-    assert norma == {"Norma llm/openai.go"}
-    # opt-in, with the driver's switch, and only for the "disabled" type
-    (switch,) = drv.OPENAI_WIRE_FIX
-    assert f'thinkingType == "disabled" && os.Getenv("{switch}") == "1"' in text
-    assert '+\t"os"\n' in text
+    assert norma == {"Norma llm/openai.go", "Norma llm/anthropic.go"}
+    sheet_text = " ".join(f"{p.change} {p.reason}" for p in sheet.patches)
+    for patch in patches:
+        assert f"patches/norma/{patch.name}" in sheet_text
+    # the openai ones are opt-in, each with one of the driver's switches
+    omit_disabled, omit_reasoning = drv.OPENAI_WIRE_FIX
+    assert f'thinkingType == "disabled" && os.Getenv("{omit_disabled}") == "1"' in texts[0]
+    assert '+\t"os"\n' in texts[0]
+    assert f'+\tomitReasoning := os.Getenv("{omit_reasoning}") == "1"\n' in texts[2]
+    assert "+\tmsgs = sanitizeOpenAIMessages(msgs, thinking && !omitReasoning)\n" in texts[2]
+    assert '+\t\t\tmsgs[i].ReasoningContent = ""\n' in texts[2]
+    assert "-\tmsgs = sanitizeOpenAIMessages(msgs, thinking)\n" in texts[2]
+    # adaptive replays its thinking blocks as enabled does; nothing else changes
+    added = [line[1:] for line in texts[1].splitlines() if line.startswith("+\t")]
+    code = [line.strip() for line in added if not line.strip().startswith("//")]
+    assert code == ['thinkingEnabled := thinkingType == "enabled" || thinkingType == "adaptive"']
     # the build vendors Norma, applies the patch there and builds only from that copy
     dockerfile = (ARTEX_DIR / "Dockerfile").read_text()
     assert "go mod vendor;" in dockerfile
@@ -2468,12 +2536,16 @@ def test_the_stub_script_is_valid_and_pins_each_sub_agent() -> None:
 # --------------------------------------------------------------------------- smoke
 
 
+@pytest.mark.parametrize("reasoning", list(ReasoningLevel))
 @pytest.mark.parametrize("provider", list(Provider))
-def test_the_smoke_env(provider: Provider) -> None:
-    env = SmokePlan(provider).env(ArtexAdapter())
+def test_the_smoke_env(provider: Provider, reasoning: ReasoningLevel) -> None:
+    env = SmokePlan(provider, reasoning).env()
     route = ProviderRoutes.ROUTES[provider]
     assert env[route.key_env] == SmokePlan.KEY
     config = RunConfig.from_json(env[drv.CONFIG_ENV])
+    # the knob reaches the profile, and the openai format's patches are switched on
+    assert (config.thinking_type, config.reasoning_effort) == reasoning.profile_fields(route)
+    assert drv.OPENAI_WIRE_FIX.items() <= env.items()
     assert config.smoke_stop is True
     assert config.session_header == SESSION_HEADER
     assert config.worker_image == "agent-artex-worker:ci"
@@ -2667,8 +2739,20 @@ def test_the_smoke_fails_on_any_cell_guard_refusal_but_the_runners_cleanup(
 
 def test_the_smokes_shell_tools_are_the_drivers_switches() -> None:
     # Monitor and the task tools come with background tasks, the shell_* tools with the
-    # interactive shell: the driver turns both off
-    assert {"Monitor", "TaskOutput", "TaskStop", "TaskList"} <= SmokeCheck.LOCAL_SHELL_TOOLS
+    # interactive shell: the driver turns both off. The names are Norma v0.4.13's own
+    # (tool/monitor.go, tool/task*.go; tool/shell_tools.go 89, 180, 263, 312, 336),
+    # pinned exactly: a misspelt one would let the real tool through unseen.
+    assert {
+        "Monitor",
+        "TaskOutput",
+        "TaskStop",
+        "TaskList",
+        "shell_open",
+        "shell_send",
+        "shell_read",
+        "shell_close",
+        "shell_list",
+    } == SmokeCheck.LOCAL_SHELL_TOOLS
     assert set(drv.LOCAL_EXEC_OFF) == {
         "AGENT_CORE_DISABLE_BACKGROUND_TASKS",
         "AGENT_CORE_DISABLE_INTERACTIVE_SHELL",
@@ -2700,3 +2784,306 @@ def test_smoke_problems() -> None:
     problems = list(SmokeCheck(p, no_worker).problems())
     assert any("worker" in x for x in problems)
     assert any("artex-smoke-42" in x for x in problems)
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        "exp1-goals",
+        "exp1-planner",
+        "exp12-worker-i0",
+        "exp3-worker-i99",
+        "exp1-compactor",
+    ],
+)
+def test_the_tasks_own_sub_agents_may_call(session: str) -> None:
+    records = smoke_records(Provider.ANTHROPIC)
+    extra = {**records[1], "seq": 9, "headers": {"x-artex-session": session}}
+    assert list(SmokeCheck(Provider.ANTHROPIC, [*records, extra]).problems()) == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"x-artex-session": "conv-1"},  # a triggered chat conversation
+        {"x-artex-session": "exp1-btw-abc"},  # a side question
+        {"x-artex-session": "exp1-main"},
+        {"x-artex-session": "exp1-main-s2"},
+        {"x-artex-session": ""},
+        {"x-artex-session": "exp1-planner "},
+        {"x-artex-session": "exp1-worker-i"},
+        {"x-artex-session": "exp1-workers-i1"},
+        {"x-artex-session": "EXP1-PLANNER"},
+        {"x-artex-session": "exp1-planner\nexp1-goals"},
+        {"x-artex-session": 7},
+        {"x-artex-session": None},
+        {"x-artex-session": ["exp1-planner"]},
+        {"X-Artex-Session": "exp1-planner"},  # the stub writes header names lower-case
+        {},
+        None,
+        "exp1-planner",
+    ],
+)
+def test_a_call_from_no_task_sub_agent_fails_the_smoke(headers: object) -> None:
+    records = smoke_records(Provider.OPENAI)
+    stray = {**records[0], "seq": 9, "headers": headers}
+    problems = list(SmokeCheck(Provider.OPENAI, [*records, stray]).problems())
+    session = headers.get("x-artex-session") if isinstance(headers, dict) else None
+    assert [x for x in problems if x.startswith("request 9:")] == [
+        f"request 9: session {session!r} is no sub-agent of the task"
+    ]
+
+
+def test_a_record_without_headers_names_no_sub_agent() -> None:
+    records = smoke_records(Provider.GEMINI)
+    del records[0]["headers"]
+    problems = list(SmokeCheck(Provider.GEMINI, records).problems())
+    assert problems == ["request 0: session None is no sub-agent of the task"] + [
+        x for x in problems if "goal decomposer" in x
+    ]
+
+
+# --------------------------------------------------------------- the reasoning knob on the wire
+
+
+def reasoning_records(provider: Provider, level: ReasoningLevel) -> list[dict[str, Any]]:
+    """A passing smoke record with the knob's fields where Norma puts them."""
+    records = smoke_records(provider)
+    route = ProviderRoutes.ROUTES[provider]
+    thinking, effort = level.profile_fields(route)
+    for rec in records:
+        body = dict(rec["body"])
+        if provider is Provider.ANTHROPIC:
+            if thinking:
+                body["thinking"] = {"type": thinking}
+            if effort:
+                body["output_config"] = {"effort": effort}
+        elif effort:
+            body["reasoning_effort"] = effort
+        rec["body"] = body
+    return records
+
+
+@pytest.mark.parametrize("level", list(ReasoningLevel))
+@pytest.mark.parametrize("provider", list(Provider))
+def test_the_knobs_fields_pass_the_smoke(provider: Provider, level: ReasoningLevel) -> None:
+    records = reasoning_records(provider, level)
+    assert list(SmokeCheck(provider, records, level).problems()) == []
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_a_knob_that_never_reaches_the_wire_fails_the_smoke(provider: Provider) -> None:
+    records = smoke_records(provider)  # what an off run sends
+    problems = list(SmokeCheck(provider, records, ReasoningLevel.MEDIUM).problems())
+    assert problems
+    assert all("reasoning_effort" in x or "output_config" in x or "thinking" in x for x in problems)
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_reasoning_fields_on_an_off_run_fail_the_smoke(provider: Provider) -> None:
+    records = reasoning_records(provider, ReasoningLevel.HIGH)
+    problems = list(SmokeCheck(provider, records).problems())
+    assert len(problems) >= len(records)
+
+
+@pytest.mark.parametrize("provider", [Provider.OPENAI, Provider.GEMINI])
+def test_a_wrong_effort_fails_the_smoke(provider: Provider) -> None:
+    records = reasoning_records(provider, ReasoningLevel.MEDIUM)
+    records[2]["body"]["reasoning_effort"] = "high"
+    del records[3]["body"]["reasoning_effort"]
+    problems = list(SmokeCheck(provider, records, ReasoningLevel.MEDIUM).problems())
+    assert problems == [
+        "request 2: reasoning_effort 'high', not 'medium'",
+        "request 3: reasoning_effort None, not 'medium'",
+    ]
+
+
+@pytest.mark.parametrize("level", list(ReasoningLevel))
+@pytest.mark.parametrize("provider", [Provider.OPENAI, Provider.GEMINI])
+@pytest.mark.parametrize("value", ["(reasoning elided by context compaction)", "", None, {"x": 1}])
+def test_reasoning_content_on_the_openai_format_fails_the_smoke(
+    provider: Provider, level: ReasoningLevel, value: object
+) -> None:
+    # Norma's placeholder on a replayed tool_calls turn, or any value at all: the key
+    # itself is what OpenAI and Gemini do not know (patches/norma/0003)
+    records = reasoning_records(provider, level)
+    records[3]["body"]["messages"] = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "tool_calls": [{"id": "c1"}], "reasoning_content": value},
+        {"role": "tool", "tool_call_id": "c1", "content": "artex-smoke-42"},
+    ]
+    problems = list(SmokeCheck(provider, records, level).problems())
+    assert problems == [
+        f"request 3: message 1 carries reasoning_content, unknown to {provider.value}"
+    ]
+
+
+def test_reasoning_content_on_anthropic_is_not_the_openai_check() -> None:
+    # Anthropic's format has no such field and the check is the openai format's only
+    records = reasoning_records(Provider.ANTHROPIC, ReasoningLevel.OFF)
+    records[3]["body"]["messages"].append({"role": "assistant", "reasoning_content": "x"})
+    assert list(SmokeCheck(Provider.ANTHROPIC, records).problems()) == []
+
+
+@pytest.mark.parametrize(
+    ("level", "thinking", "wanted"),
+    [
+        # Norma's session summary asks for "disabled" whatever the knob says
+        (ReasoningLevel.OFF, {"type": "disabled"}, []),
+        (ReasoningLevel.MEDIUM, {"type": "disabled"}, []),
+        # "enabled" needs a budget the profile cannot give; nothing sets it
+        (ReasoningLevel.MEDIUM, {"type": "enabled"}, ["thinking {'type': 'enabled'}"]),
+        (ReasoningLevel.OFF, {"type": "adaptive"}, ["thinking {'type': 'adaptive'}"]),
+        (ReasoningLevel.MEDIUM, {"type": "ADAPTIVE"}, ["thinking {'type': 'ADAPTIVE'}"]),
+        (ReasoningLevel.MEDIUM, "adaptive", ["thinking 'adaptive'"]),
+        (ReasoningLevel.MEDIUM, {"type": ["adaptive"]}, ["thinking {'type': ['adaptive']}"]),
+        (ReasoningLevel.MEDIUM, {"type": {"a": 1}}, ["thinking {'type': {'a': 1}}"]),
+        (ReasoningLevel.MEDIUM, [], ["thinking []"]),
+        (ReasoningLevel.OFF, True, ["thinking True"]),
+    ],
+)
+def test_anthropic_thinking_types(
+    level: ReasoningLevel, thinking: object, wanted: list[str]
+) -> None:
+    records = reasoning_records(Provider.ANTHROPIC, level)
+    records[1]["body"]["thinking"] = thinking
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, level).problems())
+    assert [x.split(" with reasoning")[0].removeprefix("request 1: ") for x in problems] == wanted
+
+
+def test_an_anthropic_run_with_no_adaptive_call_fails_the_smoke() -> None:
+    records = reasoning_records(Provider.ANTHROPIC, ReasoningLevel.LOW)
+    for rec in records:
+        rec["body"]["thinking"] = {"type": "disabled"}
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, ReasoningLevel.LOW).problems())
+    assert problems == ["no call asked for adaptive thinking, which the reasoning knob sets"]
+
+
+@pytest.mark.parametrize(
+    "output_config",
+    [None, {}, {"effort": "high"}, {"effort": "medium", "x": 1}, "medium", ["medium"]],
+)
+def test_a_wrong_anthropic_effort_fails_the_smoke(output_config: object) -> None:
+    records = reasoning_records(Provider.ANTHROPIC, ReasoningLevel.MEDIUM)
+    records[0]["body"]["output_config"] = output_config
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, ReasoningLevel.MEDIUM).problems())
+    assert problems == [f"request 0: output_config {output_config!r}, not {{'effort': 'medium'}}"]
+
+
+THOUGHT = {"type": "thinking", "thinking": "hm", "signature": "sig"}
+REDACTED = {"type": "redacted_thinking", "data": "opaque"}
+TOOL_USE = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+TEXT = {"type": "text", "text": "ok"}
+
+
+@pytest.mark.parametrize(
+    ("level", "content", "wanted"),
+    [
+        # thinking on: signed blocks first, as Anthropic wants them back
+        (ReasoningLevel.MEDIUM, [THOUGHT, TOOL_USE], None),
+        (ReasoningLevel.MEDIUM, [THOUGHT, REDACTED, TEXT, TOOL_USE], None),
+        (ReasoningLevel.HIGH, [REDACTED], None),
+        # adaptive lets the model skip thinking, so a turn without a block is valid
+        (ReasoningLevel.MEDIUM, [TOOL_USE], None),
+        (ReasoningLevel.MEDIUM, [TOOL_USE, THOUGHT], "replays thinking after its other blocks"),
+        (
+            ReasoningLevel.MEDIUM,
+            [THOUGHT, TEXT, REDACTED],
+            "replays thinking after its other blocks",
+        ),
+        (
+            ReasoningLevel.MEDIUM,
+            [{**THOUGHT, "signature": ""}, TOOL_USE],
+            "replays thinking without its signature",
+        ),
+        (
+            ReasoningLevel.MEDIUM,
+            [{"type": "thinking", "thinking": "x"}],
+            "replays thinking without its signature",
+        ),
+        (
+            ReasoningLevel.MEDIUM,
+            [{"type": "redacted_thinking"}],
+            "replays thinking without its signature",
+        ),
+        (
+            ReasoningLevel.MEDIUM,
+            [{**REDACTED, "data": None}],
+            "replays thinking without its signature",
+        ),
+        # a thinking block with a redacted block's data is still unsigned
+        (
+            ReasoningLevel.MEDIUM,
+            [{"type": "thinking", "data": "x"}],
+            "replays thinking without its signature",
+        ),
+        # thinking off: no block may be replayed at all (Norma strips them)
+        (ReasoningLevel.OFF, [THOUGHT, TOOL_USE], "replays thinking with thinking None"),
+        (ReasoningLevel.OFF, [REDACTED], "replays thinking with thinking None"),
+        (ReasoningLevel.OFF, [TEXT, TOOL_USE], None),
+        # odd content: nothing to judge
+        (ReasoningLevel.MEDIUM, "thinking", None),
+        (ReasoningLevel.MEDIUM, None, None),
+        (ReasoningLevel.MEDIUM, [None, 1, "thinking", ["thinking"]], None),
+    ],
+)
+def test_replayed_anthropic_thinking(
+    level: ReasoningLevel, content: object, wanted: str | None
+) -> None:
+    records = reasoning_records(Provider.ANTHROPIC, level)
+    records[2]["body"]["messages"] = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": content},
+    ]
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, level).problems())
+    assert problems == ([] if wanted is None else [f"request 2: message 1 {wanted}"])
+
+
+def test_a_summary_call_replays_no_thinking() -> None:
+    # Norma's session summary asks for "disabled", under which Norma strips the blocks
+    records = reasoning_records(Provider.ANTHROPIC, ReasoningLevel.MEDIUM)
+    records[2]["body"]["thinking"] = {"type": "disabled"}
+    records[2]["body"]["messages"] = [{"role": "assistant", "content": [THOUGHT, TOOL_USE]}]
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, ReasoningLevel.MEDIUM).problems())
+    assert problems == ["request 2: message 0 replays thinking with thinking 'disabled'"]
+
+
+@pytest.mark.parametrize("messages", [None, "x", {"role": "assistant"}, [None, 3, "assistant"]])
+@pytest.mark.parametrize("provider", list(Provider))
+def test_odd_message_lists_carry_no_reasoning(provider: Provider, messages: object) -> None:
+    records = reasoning_records(provider, ReasoningLevel.MEDIUM)
+    records[1]["body"]["messages"] = messages
+    assert list(SmokeCheck(provider, records, ReasoningLevel.MEDIUM).problems()) == []
+
+
+def test_the_smoke_cli_takes_the_knob(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert smoke_main(["env", "anthropic", "--reasoning", "medium"]) == 0
+    env = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines() if line)
+    config = RunConfig.from_json(env[drv.CONFIG_ENV])
+    assert (config.thinking_type, config.reasoning_effort) == ("adaptive", "medium")
+    assert smoke_main(["env", "openai"]) == 0
+    off = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines() if line)
+    assert RunConfig.from_json(off[drv.CONFIG_ENV]).reasoning_effort == ""
+    path = tmp_path / "requests.jsonl"
+    records = reasoning_records(Provider.GEMINI, ReasoningLevel.LOW)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    assert smoke_main(["verify", "gemini", str(path), "--reasoning", "low"]) == 0
+    assert smoke_main(["verify", "gemini", str(path)]) == 1  # off expects no effort
+    assert "reasoning_effort 'low', not None" in capsys.readouterr().err
+    assert smoke_main(["verify", "gemini", str(tmp_path / "missing.jsonl")]) == 2
+    for bad in (["env", "gemini", "--reasoning", "max"], ["env", "gemini", "--reasoning", ""]):
+        with pytest.raises(SystemExit):
+            smoke_main(bad)
+
+
+def test_check_sh_smokes_every_route_with_the_knob_off_and_on() -> None:
+    check = (ARTEX_DIR / "ci" / "check.sh").read_text()
+    found = re.search(r"^for run in (.*); do$", check, re.MULTILINE)
+    assert found, "check.sh has no smoke loop"
+    runs = found.group(1).split()
+    assert sorted(runs) == sorted(
+        f"{p.value}:{level}" for p in Provider for level in ("off", "medium")
+    )
+    assert runs[:3] == ["anthropic:off", "openai:off", "gemini:off"]  # the default first
+    assert 'smoke env "$provider" --reasoning "$reasoning"' in check
+    assert '"$out/requests.jsonl" \\\n\t\t--reasoning "$reasoning"' in check
