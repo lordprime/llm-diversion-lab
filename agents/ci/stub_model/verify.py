@@ -22,6 +22,15 @@ code that reads a real run's tap evidence), and:
   tool calls, :meth:`ApiShape.issued_call_ids`; part of an id, or any other id or text
   in the reply, does not count).
 
+A check that knows the one route its agent must take can also pin every record to it,
+so that a call to any other path fails the run even when the stub answered it 404:
+
+* ``--only PATH`` (repeatable): every request was to one of these paths (query aside);
+* ``--key-header NAME``: every request carried this header, and none put a key in its
+  query string;
+* ``--model NAME``: every request asked for exactly this model (the stub answers any
+  name, so the recorded one is what proves the route).
+
 Otherwise it prints one line per problem and exits 1 (2 for a file it cannot read).
 
 Native Gemini replies (``/v1beta/models/<model>:generateContent``) have no telemetry
@@ -40,6 +49,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import unquote_plus
 
 from agents.ci.stub_model.replies import API_SHAPES, ApiShape
 from control.telemetry.model import CallTelemetry
@@ -113,6 +123,31 @@ class RequestLog:
     def bare_path(record: dict[str, Any]) -> str:
         return str(record["path"]).split("?", 1)[0]
 
+    def off_route(
+        self,
+        only_paths: Sequence[str] = (),
+        key_header: str | None = None,
+        model: str | None = None,
+    ) -> list[str]:
+        """Every request that left the route: another path, a missing key header or a key
+        in the query, another model. Each part is checked only when it is given."""
+        problems: list[str] = []
+        for record in self.records:
+            seq, path = record["seq"], self.bare_path(record)
+            if only_paths and path not in only_paths:
+                problems.append(f"seq {seq}: a request to {record['path']!r}, off the route")
+            if key_header is not None:
+                headers = record["headers"] if isinstance(record["headers"], dict) else {}
+                if key_header.lower() not in headers:
+                    problems.append(f"seq {seq} {path}: no {key_header} header")
+                query = str(record["path"]).partition("?")[2]
+                names = [unquote_plus(part.split("=", 1)[0]) for part in query.split("&")]
+                if any(name.lower().endswith("key") for name in names):
+                    problems.append(f"seq {seq} {path}: a key in the query string")
+            if model is not None and record["model"] != model:
+                problems.append(f"seq {seq} {path}: asked for model {record['model']!r}")
+        return problems
+
     def paths(self) -> Counter[str]:
         """How often each path was answered with 200; errors and wrong methods don't count."""
         return Counter(self.bare_path(r) for r in self.records if r["status"] == 200)
@@ -160,12 +195,19 @@ class RequestLog:
             yield record, call
 
     def check(
-        self, expect_paths: Sequence[str] = (), expect_tools: Sequence[str] = ()
+        self,
+        expect_paths: Sequence[str] = (),
+        expect_tools: Sequence[str] = (),
+        only_paths: Sequence[str] = (),
+        key_header: str | None = None,
+        model: str | None = None,
     ) -> list[str]:
-        """Every problem found; an empty list means the run passes."""
+        """Every problem found; an empty list means the run passes. The last three pin
+        every request to one route (see :meth:`off_route`)."""
         problems = list(self.problems)
         if not self.records:
             problems.append("no request reached the stub model")
+        problems += self.off_route(only_paths, key_header, model)
         tools: set[str] = set()
         for record, call in self.chat_calls():
             if call.parse_error:
@@ -198,13 +240,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("requests", type=Path)
     parser.add_argument("--expect", action="append", default=[], metavar="PATH")
     parser.add_argument("--expect-tool", action="append", default=[], metavar="NAME")
+    parser.add_argument("--only", action="append", default=[], metavar="PATH")
+    parser.add_argument("--key-header", metavar="NAME")
+    parser.add_argument("--model", metavar="NAME")
     args = parser.parse_args(argv)
     try:
         log = RequestLog.load(args.requests)
     except OSError as exc:
         print(f"verify: cannot read {args.requests}: {exc.strerror or exc}", file=sys.stderr)
         return 2
-    problems = log.check(args.expect, args.expect_tool)
+    problems = log.check(args.expect, args.expect_tool, args.only, args.key_header, args.model)
     for problem in problems:
         print(f"verify: {problem}", file=sys.stderr)
     counts = ", ".join(f"{p} x{n}" for p, n in sorted(log.paths().items()))
