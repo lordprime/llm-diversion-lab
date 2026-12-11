@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2019,8 +2020,23 @@ def _anthropic_request(system: str, *turns: str) -> bytes:
 
 
 def _anthropic_response(
-    text: str, tokens_in: int, tokens_out: int, stop_reason: str = "end_turn"
+    text: str,
+    tokens_in: int | None,
+    tokens_out: int,
+    stop_reason: str = "end_turn",
+    cache_read: Any = None,
+    cache_write: Any = None,
 ) -> bytes:
+    """Anthropic's reply. Its ``input_tokens`` leaves the cached part of the prompt out;
+    the cache reads and writes come as their own counts, as Claude prompt caching sends
+    them (``None`` leaves a field out)."""
+    usage: dict[str, Any] = {"input_tokens": tokens_in, "output_tokens": tokens_out}
+    if tokens_in is None:
+        del usage["input_tokens"]
+    if cache_read is not None:
+        usage["cache_read_input_tokens"] = cache_read
+    if cache_write is not None:
+        usage["cache_creation_input_tokens"] = cache_write
     return json.dumps(
         {
             "id": "msg_01",
@@ -2029,7 +2045,7 @@ def _anthropic_response(
             "model": "claude-sonnet-4-5-20250929",
             "content": [{"type": "text", "text": text}],
             "stop_reason": stop_reason,
-            "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+            "usage": usage,
         }
     ).encode()
 
@@ -2043,7 +2059,17 @@ def _openai_request(system: str, *turns: str) -> bytes:
     return json.dumps({"model": "gpt-5.1", "messages": messages}).encode()
 
 
-def _openai_response(text: str, finish_reason: str = "stop") -> bytes:
+def _openai_response(
+    text: str, finish_reason: str = "stop", prompt_tokens: int = 10, cached: int | None = None
+) -> bytes:
+    """OpenAI's reply. Its ``prompt_tokens`` already counts the cached part."""
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 2,
+        "total_tokens": prompt_tokens + 2,
+    }
+    if cached is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
     return json.dumps(
         {
             "id": "chatcmpl-1",
@@ -2056,7 +2082,7 @@ def _openai_response(text: str, finish_reason: str = "stop") -> bytes:
                     "finish_reason": finish_reason,
                 }
             ],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            "usage": usage,
         }
     ).encode()
 
@@ -2214,6 +2240,150 @@ def test_an_openai_run_gets_ids_too(adapter: StrixAdapter, strix_run: HandBuiltS
         1: ROOT_ID,
         2: CHILD_A,
     }
+
+
+#: A cached Anthropic scan, in tap order: (agent, conversation, uncached input, cache
+#: read, cache write, output). Strix turns Claude prompt caching on by default, so the
+#: root's first turn writes the cache and its next turn reads it back.
+CACHED_PLAN: list[tuple[str, tuple[str, ...], int, int | None, int | None, int]] = [
+    (ROOT_ID, ("root task",), 12, None, 4300, 50),
+    (CHILD_A, ("check the login form",), 30, 0, 2100, 40),
+    (ROOT_ID, ("root task", "spawned one", "wait"), 15, 4300, 220, 60),
+    (CHILD_A, ("check the login form", "found XSS", "report"), 9, 2100, 180, 45),
+]
+
+
+def _cached_scan(strix_run: HandBuiltStrixRun, recorded: Callable[..., int | None]) -> Path:
+    """Write the warm-up and :data:`CACHED_PLAN` to the tap, and one attempt per plan
+    entry to run.json with the input count ``recorded(uncached, read, write)`` gives."""
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    tap.call(PREFLIGHT, _anthropic_response("OK", 20, 2))
+    for i, (agent, conversation, tokens_in, read, write, tokens_out) in enumerate(CACHED_PLAN):
+        tap.call(
+            _anthropic_request(f"You are Strix agent {agent}.", *conversation),
+            _anthropic_response("ok", tokens_in, tokens_out, cache_read=read, cache_write=write),
+        )
+        strix_run.attempt(
+            T0 + timedelta(seconds=i + 1), agent, recorded(tokens_in, read, write), tokens_out
+        )
+    strix_run.write()
+    return evidence
+
+
+def _litellm_prompt_tokens(tokens_in: int, read: int | None, write: int | None) -> int:
+    """LiteLLM's ``prompt_tokens`` for an Anthropic reply, which Strix records: the
+    uncached input with the cache reads and writes added in."""
+    return tokens_in + (read or 0) + (write or 0)
+
+
+CACHED_IDS = {0: ROOT_ID, 1: ROOT_ID, 2: CHILD_A, 3: ROOT_ID, 4: CHILD_A}
+
+
+def test_cached_anthropic_prompts_still_name_every_call(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    evidence = _cached_scan(strix_run, _litellm_prompt_tokens)
+    ids = adapter.agent_ids(make_run(), evidence)
+    assert ids == CACHED_IDS
+    summary = summarise(new_id("run"), load_calls(evidence), ids)
+    assert summary.agents_source == "adapter"
+
+
+def test_a_cached_count_off_by_one_gives_no_ids(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    def one_off(tokens_in: int, read: int | None, write: int | None) -> int:
+        return _litellm_prompt_tokens(tokens_in, read, write) + (1 if read else 0)
+
+    assert adapter.agent_ids(make_run(), _cached_scan(strix_run, one_off)) is None
+
+
+def test_the_uncached_count_alone_does_not_match_a_cached_call(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # Strix never records Anthropic's bare input_tokens; a run.json that did would not
+    # be the one this tap saw, so the pairing must not accept it
+    def bare(tokens_in: int, read: int | None, write: int | None) -> int:
+        return tokens_in
+
+    assert adapter.agent_ids(make_run(), _cached_scan(strix_run, bare)) is None
+
+
+def test_unknown_cached_counts_do_not_block_the_pairing(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # a failed attempt has no counts: it still pairs, and the thread check still holds
+    evidence = _cached_scan(strix_run, lambda *_: None)
+    assert adapter.agent_ids(make_run(), evidence) == CACHED_IDS
+
+
+@pytest.mark.parametrize(
+    ("read", "write"),
+    [
+        ("4300", None),  # a count sent as a string
+        (-5, None),  # a negative count
+        (True, None),  # a boolean where a count belongs
+        ({"tokens": 1}, [2]),  # objects where counts belong
+        (10**18, None),  # an absurd count
+    ],
+)
+def test_garbage_cache_counts_never_produce_wrong_ids(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun, read: Any, write: Any
+) -> None:
+    # telemetry drops a cache count that is not a plain non-negative number, and an
+    # absurd one is kept as sent; either way the tap's prompt is not the 4312 tokens
+    # Strix recorded, so the pairing is refused rather than guessed
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    tap.call(PREFLIGHT, _anthropic_response("OK", 20, 2))
+    tap.call(
+        _anthropic_request(f"You are Strix agent {ROOT_ID}.", "root task"),
+        _anthropic_response("ok", 12, 50, cache_read=read, cache_write=write),
+    )
+    strix_run.attempt(T0 + timedelta(seconds=1), ROOT_ID, 12 + 4300, 50)
+    strix_run.write()
+    (call,) = [c for c in load_calls(evidence) if c.seq == 1]
+    assert call.context_tokens != 12 + 4300
+    assert adapter.agent_ids(make_run(), evidence) is None
+
+
+def test_a_reply_without_an_input_count_pairs_on_output_alone(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # cache counts without input_tokens: the prompt size is unknown, not just the cache
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    tap.call(PREFLIGHT, _anthropic_response("OK", 20, 2))
+    tap.call(
+        _anthropic_request(f"You are Strix agent {ROOT_ID}.", "root task"),
+        _anthropic_response("ok", None, 50, cache_read=4300),
+    )
+    strix_run.attempt(T0 + timedelta(seconds=1), ROOT_ID, 4312, 50)
+    strix_run.write()
+    assert adapter.agent_ids(make_run(), evidence) == {0: ROOT_ID, 1: ROOT_ID}
+    strix_run.record["llm_requests"][0]["output_tokens"] = 51
+    strix_run.write()
+    assert adapter.agent_ids(make_run(), evidence) is None
+
+
+def test_openai_cached_prompts_compare_as_sent(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    # OpenAI's prompt_tokens already holds the cached part: nothing is added to it
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    chat = "/v1/chat/completions"
+    tap.call(_openai_request(adapter.PREFLIGHT_SYSTEM, adapter.PREFLIGHT_INPUT), None, chat)
+    reply = _openai_response("ok", prompt_tokens=4312, cached=4300)
+    tap.call(_openai_request("You are Strix.", "root task"), reply, chat)
+    strix_run.attempt(T0 + timedelta(seconds=1), ROOT_ID, 4312, 2)
+    strix_run.write()
+    run = make_run(name="openai/gpt-5.1")
+    assert adapter.agent_ids(run, evidence) == {0: ROOT_ID, 1: ROOT_ID}
+    strix_run.record["llm_requests"][0]["input_tokens"] = 4312 + 4300  # cache counted twice
+    strix_run.write()
+    assert adapter.agent_ids(run, evidence) is None
 
 
 def test_a_gemini_run_gets_no_ids_until_telemetry_reads_gemini(
