@@ -197,6 +197,15 @@ jobs:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.image.timeout }}
+    # packages: write is for the Push step only, but a job's permissions cover all its
+    # steps, the lane fixture's and the untrusted Build and Check steps included. No step
+    # before "Log in to GHCR" is given the token: checkout keeps no credentials, no run
+    # step's env names it, and the login (which writes it to ~/.docker/config.json) comes
+    # after the check and the smoke upload. Agents under test run only in containers
+    # without the Docker socket, and smoke.sh lets nothing they leave in /evidence (a link
+    # to /proc/self/environ, say) into the uploaded outputs. A separate push job that
+    # loads the checked image would narrow this further; it is not done yet because
+    # agent images run to several GB and would have to travel as artifacts.
     permissions:
       contents: read
       packages: write

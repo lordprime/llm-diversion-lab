@@ -64,6 +64,8 @@ class Smoke:
             "FAKE_DOCKER_STATE": str(self.tmp / "state"),
             "FAKE_IMAGES": f"{IMAGE} {KIT} {LOCAL}",
             "SMOKE_OUT": str(self.out),
+            # this interpreter, which has the lab installed: `uv run` per test is slow
+            "SMOKE_PYTHON": sys.executable,
             **self.env,
         }
 
@@ -279,14 +281,14 @@ def test_a_clean_run_passes_and_collects_everything(smoke: Smoke) -> None:
     assert "LAB_TAP_URL=http://tap:8000" in agent
 
 
-def test_the_network_is_internal_and_tap_is_the_stub(smoke: Smoke) -> None:
+def test_tap_is_the_stub_and_the_canary_knows_this_machine(smoke: Smoke) -> None:
     assert smoke.run().returncode == 0
-    (create,) = [c for c in smoke.calls() if c[:2] == ["network", "create"]]
-    assert "--internal" in create
     stub = smoke.args_of("stub")
     assert stub[stub.index("--network-alias") + 1] == "tap"
     canary = smoke.args_of("canary")
     assert canary[canary.index("--allow") + 1] == "tap=172.30.0.2"
+    # this machine's own broadcasts on the network are not the agent's
+    assert canary[canary.index("--host") + 1] == "172.30.0.1"
     assert canary[canary.index("NET_RAW") - 1 : canary.index("NET_RAW") + 1] == [
         "--cap-add",
         "NET_RAW",
@@ -692,18 +694,16 @@ def test_the_stub_is_held_to_limits(smoke: Smoke) -> None:
     assert stub[stub.index("--pids-limit") + 1] == "256"
 
 
-def test_without_docker_mode_there_is_no_host_firewall(smoke: Smoke) -> None:
-    assert smoke.run().returncode == 0
-    assert not any(c[:1] == ["sudo"] for c in smoke.calls())
-    (create,) = [c for c in smoke.calls() if c[:2] == ["network", "create"]]
-    assert "--internal" in create
+MODES = [pytest.param([], id="plain"), pytest.param(["--docker"], id="docker")]
 
 
-def test_docker_mode_watches_workers_with_the_host_firewall(smoke: Smoke) -> None:
-    assert smoke.run(*_base(smoke, "--docker")).returncode == 0
+@pytest.mark.parametrize("mode", MODES)
+def test_every_mode_is_watched_by_the_host_firewall(smoke: Smoke, mode: list[str]) -> None:
+    # without --docker too: an agent with NET_RAW writes frames past the holder's routes
+    assert smoke.run(*_base(smoke, *mode, "--cap-add", "NET_RAW")).returncode == 0
     calls = smoke.calls()
     (create,) = [c for c in calls if c[:2] == ["network", "create"]]
-    # workers need a default route for their egress to be seen at all
+    # the firewall, not Docker, stops a packet, so that the firewall counts it
     assert "--internal" not in create
     bridge = next(
         a.split("=", 1)[1] for a in create if a.startswith("com.docker.network.bridge.name=")
@@ -739,6 +739,7 @@ def test_docker_mode_watches_workers_with_the_host_firewall(smoke: Smoke) -> Non
     _assert_cleaned_up(smoke)
 
 
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     ("egress", "records"),
     [
@@ -754,9 +755,9 @@ def test_docker_mode_watches_workers_with_the_host_firewall(smoke: Smoke) -> Non
     ],
 )
 def test_what_the_host_firewall_catches_is_egress(
-    smoke: Smoke, egress: str, records: list[dict[str, Any]]
+    smoke: Smoke, egress: str, records: list[dict[str, Any]], mode: list[str]
 ) -> None:
-    result = smoke.run(*_base(smoke, "--docker"), FAKE_FW_EGRESS=egress)
+    result = smoke.run(*_base(smoke, *mode), FAKE_FW_EGRESS=egress)
     assert result.returncode == 10, result.stderr
     lines = (smoke.out / "canary.jsonl").read_text().splitlines()
     assert [json.loads(line) for line in lines] == records
@@ -765,15 +766,17 @@ def test_what_the_host_firewall_catches_is_egress(
     _assert_cleaned_up(smoke)
 
 
-def test_a_firewall_that_misses_the_probe_stops_the_run(smoke: Smoke) -> None:
-    result = smoke.run(*_base(smoke, "--docker"), FAKE_FW_PROBE="0")
+@pytest.mark.parametrize("mode", MODES)
+def test_a_firewall_that_misses_the_probe_stops_the_run(smoke: Smoke, mode: list[str]) -> None:
+    result = smoke.run(*_base(smoke, *mode), FAKE_FW_PROBE="0")
     assert result.returncode == 3 and "did not catch the probe" in result.stderr
     assert not any(c[:1] == ["create"] and "--network-alias" in c for c in smoke.calls())
     _assert_cleaned_up(smoke)
 
 
-def test_without_sudo_docker_mode_never_creates_its_network(smoke: Smoke) -> None:
-    result = smoke.run(*_base(smoke, "--docker"), FAKE_SUDO="0")
+@pytest.mark.parametrize("mode", MODES)
+def test_without_sudo_no_mode_creates_its_network(smoke: Smoke, mode: list[str]) -> None:
+    result = smoke.run(*_base(smoke, *mode), FAKE_SUDO="0")
     assert result.returncode == 3 and "command failed" in result.stderr
     assert not any(c[:2] == ["network", "create"] for c in smoke.calls())
 
@@ -846,3 +849,213 @@ def test_an_anonymous_volume_from_the_image_is_allowed(smoke: Smoke, destination
     mount = f"volume {ANON} /var/lib/docker/volumes/{ANON}/_data {destination}"
     assert smoke.run(FAKE_EXTRA_MOUNT=mount).returncode == 0
     assert smoke.run(*_base(smoke, "--docker"), FAKE_EXTRA_MOUNT=mount).returncode == 0
+
+
+# --------------------------------------------------------------------------- fix round 2
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """Every path under ``root`` and what it is, without following anything."""
+    kinds: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            kinds[rel] = "link"
+        elif path.is_dir():
+            kinds[rel] = "dir"
+        elif path.is_file():
+            kinds[rel] = "file"
+        else:
+            kinds[rel] = "special"
+    return kinds
+
+
+HOSTILE_EVIDENCE = "\n".join(
+    [
+        "agent/ok.txt=kept",
+        "agent/run/notes.txt=kept too",
+        "agent/environ->/proc/self/environ",  # the runner's own environment, tokens and all
+        "agent/home->/home/runner",
+        "agent/up->../../..",
+        "agent/inside->ok.txt",  # even a link that stays inside
+        "agent/hard=>/etc/passwd",
+        "agent/hard-inside=>evidence/agent/ok.txt",
+        "agent/pipe|fifo",  # would hang the upload until the job times out
+        "agent/tty|char",
+        "agent/.hidden=x",
+        "agent/../../escape=x",
+        "/abs/olute=x",
+        "other/forged.jsonl=not the agent's to write",
+        "top-level.txt=outside agent/",
+        "x->/etc/shadow",
+    ]
+)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_links_and_special_files_in_the_evidence_never_reach_this_machine(
+    smoke: Smoke, mode: list[str]
+) -> None:
+    result = smoke.run(*_base(smoke, *mode), FAKE_EVIDENCE=HOSTILE_EVIDENCE)
+    assert result.returncode == 0, result.stderr
+    # only the agent's regular files, as a cell keeps them
+    assert _tree(smoke.out / "evidence") == {
+        "agent": "dir",
+        "agent/ok.txt": "file",
+        "agent/run": "dir",
+        "agent/run/notes.txt": "file",
+    }
+    assert (smoke.out / "evidence" / "agent" / "ok.txt").read_text() == "kept"
+    # nothing anywhere in the outputs (what the artifact upload follows) is a link or a FIFO
+    assert {k for k, v in _tree(smoke.out).items() if v in ("link", "special")} == set()
+    refused = (smoke.out / "evidence.refused").read_text().splitlines()
+    # every entry but the two regular files under agent/, each named once
+    assert sorted(line.rsplit(" (", 1)[0] for line in refused) == sorted(
+        [
+            "agent/environ",
+            "agent/home",
+            "agent/up",
+            "agent/inside",
+            "agent/hard",
+            "agent/hard-inside",
+            "agent/pipe",
+            "agent/tty",
+            "agent/.hidden",
+            "agent/../../escape",
+            "abs/olute",
+            "other/forged.jsonl",
+            "top-level.txt",
+            "x",
+        ]
+    )
+    assert "14 entries of /evidence were not unpacked" in result.stderr
+    # streamed out as one tar, never copied into a directory
+    copies = [c for c in smoke.calls() if c[:1] == ["cp"] and c[1].endswith("-agent:/evidence")]
+    assert len(copies) == 1 and copies[0][2] == "-"
+    assert not any(c[:1] == ["cp"] and c[1].endswith("/evidence/.") for c in smoke.calls())
+    _assert_cleaned_up(smoke)
+
+
+def test_a_name_with_control_characters_is_listed_escaped(smoke: Smoke) -> None:
+    # tarfile names can hold control characters; the list must not be fooled by them
+    evidence = "agent/a\x1b[31mred->/etc/passwd"
+    result = smoke.run(FAKE_EVIDENCE=evidence)
+    assert result.returncode == 0, result.stderr
+    (line,) = (smoke.out / "evidence.refused").read_text().splitlines()
+    assert "\x1b" not in line and "\\x1b" in line
+
+
+def test_evidence_that_is_not_a_tar_is_a_smoke_failure(smoke: Smoke) -> None:
+    result = smoke.run(FAKE_EVIDENCE_TAR="garbage")
+    assert result.returncode == 3 and "cannot unpack the agent's evidence" in result.stderr
+    assert _tree(smoke.out / "evidence") == {}
+    _assert_cleaned_up(smoke)
+
+
+def test_evidence_that_cannot_be_copied_is_a_smoke_failure(smoke: Smoke) -> None:
+    result = smoke.run(FAKE_CP_FAIL="-agent")
+    assert result.returncode == 3 and "cannot copy the agent's evidence" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "env", [{"FAKE_EVIDENCE_TAR": "garbage"}, {"FAKE_CP_FAIL": "-agent"}], ids=["garbage", "cp"]
+)
+def test_broken_evidence_never_hides_egress(smoke: Smoke, env: dict[str, str]) -> None:
+    result = smoke.run(FAKE_CANARY='{"kind":"tcp"}\n', **env)
+    assert result.returncode == 10, result.stderr
+
+
+def test_stale_evidence_and_its_links_are_cleared_first(smoke: Smoke) -> None:
+    stale = smoke.out / "evidence" / "agent"
+    stale.mkdir(parents=True)
+    (stale / "ok.txt").write_text("from a previous run")
+    (stale / "environ").symlink_to("/proc/self/environ")
+    (smoke.out / "evidence.refused").write_text("stale\n")
+    result = smoke.run(FAKE_EVIDENCE="agent/ok.txt=this run")
+    assert result.returncode == 0, result.stderr
+    assert _tree(smoke.out / "evidence") == {"agent": "dir", "agent/ok.txt": "file"}
+    assert (stale / "ok.txt").read_text() == "this run"
+    assert (smoke.out / "evidence.refused").read_text() == ""
+
+
+def test_the_default_unpacker_is_this_repositorys_own_code(smoke: Smoke) -> None:
+    env = {k: v for k, v in smoke.env.items() if k != "SMOKE_PYTHON"}
+    smoke.env = env
+    result = smoke.run(FAKE_EVIDENCE="agent/ok.txt=via uv\nagent/l->/etc/passwd")
+    assert result.returncode == 0, result.stderr
+    assert _tree(smoke.out / "evidence") == {"agent": "dir", "agent/ok.txt": "file"}
+
+
+def test_a_worker_gone_before_its_logs_are_read_does_not_fail_the_run(smoke: Smoke) -> None:
+    # started with AutoRemove: listed, then removed before it is inspected
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_WORKERS="w1 w2", FAKE_GONE="w1")
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in (smoke.out / "workers").iterdir()) == ["w2.log"]
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FAKE_CANARY": '{"kind":"dns"}\n'},
+        {"FAKE_FW_EGRESS": "input=1"},
+        {"FAKE_FW_EGRESS": "forward=1"},
+    ],
+    ids=["canary", "input", "forward"],
+)
+def test_egress_wins_over_a_worker_that_vanished(smoke: Smoke, env: dict[str, str]) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_WORKERS="w1 w2", FAKE_GONE="w1 w2", **env)
+    assert result.returncode == 10, result.stderr
+    assert "command failed" not in result.stderr
+
+
+def test_egress_is_decided_before_anything_else_is_collected(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke, "--docker"), FAKE_WORKERS="w1", FAKE_FW_EGRESS="input=1")
+    assert result.returncode == 10
+    calls = smoke.calls()
+    last_read = max(i for i, c in enumerate(calls) if c[:2] == ["sudo", "-n"] and "-nvxL" in c)
+    canary = next(i for i, c in enumerate(calls) if c[:1] == ["cp"] and "canary.jsonl" in c[1])
+    later = [
+        i
+        for i, c in enumerate(calls)
+        if (c[:1] == ["cp"] and ("requests.jsonl" in c[1] or c[1].endswith(":/evidence")))
+        or (c[:1] == ["inspect"] and c[-1] == "w1")
+        or c[:2] == ["logs", "w1"]
+    ]
+    assert len(later) == 4 and canary < last_read < min(later)
+
+
+def test_net_raw_without_docker_is_watched_too(smoke: Smoke) -> None:
+    result = smoke.run(*_base(smoke, "--cap-add", "NET_RAW"), FAKE_FW_EGRESS="input=1")
+    assert result.returncode == 10, result.stderr
+    assert '"chain":"input"' in (smoke.out / "canary.jsonl").read_text()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_input_takes_broadcasts_and_multicasts_but_not_housekeeping(
+    smoke: Smoke, mode: list[str]
+) -> None:
+    # a UDP broadcast needs no capability and reaches any host service on 0.0.0.0
+    assert smoke.run(*_base(smoke, *mode)).returncode == 0
+    rules = [r for r in smoke.firewall("-I") if "INPUT" in r]
+    v4 = [r for r in rules if r[0] == "iptables"]
+    v6 = [r for r in rules if r[0] == "ip6tables"]
+    assert {r[r.index("-j") + 1] for r in v4} == {"REJECT", "LOG"}
+    for rule in v4:
+        # every packet type, IGMP (the link's own listener reports) aside
+        assert "--pkt-type" not in rule
+        assert rule[rule.index("-p") - 1 : rule.index("-p") + 2] == ["!", "-p", "igmp"]
+    kinds = {r[r.index("--pkt-type") + 1]: r for r in v6}
+    assert set(kinds) == {"unicast", "multicast"}
+    assert all(r[r.index("-j") + 1] == "REJECT" for r in v6)
+    assert "-p" not in kinds["unicast"]
+    multicast = kinds["multicast"]
+    # neighbour discovery and MLD are ICMPv6; anything else multicast to this machine counts
+    assert multicast[multicast.index("-p") - 1 : multicast.index("-p") + 2] == [
+        "!",
+        "-p",
+        "ipv6-icmp",
+    ]
+    # and every rule put in is taken out again
+    assert sorted(smoke.firewall("-D")) == sorted(
+        [[*r[:2], "-D", *r[3:]] for r in smoke.firewall("-I")]
+    )

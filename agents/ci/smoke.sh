@@ -11,8 +11,9 @@
 #           :streamGenerateContent (and its OpenAI-compatible /v1beta/openai/*)
 #   canary  the egress canary (agents/ci/canary): the agent's only DNS server, answering
 #           every name but `tap` with its own address, and the agent's default route;
-#           it records every DNS question, every TCP/UDP connection attempt, every ping
-#           and any other IP packet sent through it. It forwards nothing.
+#           it records every DNS question, every TCP/UDP connection attempt, every ping,
+#           any other IP packet sent through it, and every broadcast or multicast on the
+#           network but this machine's own. It forwards nothing.
 #   holder  a pinned busybox that owns the agent's network namespace and points its
 #           default route, and its route to the network's gateway (this machine's own
 #           address on the network), at the canary (the agent itself gets no NET_ADMIN)
@@ -34,19 +35,23 @@
 #           `-v $LAB_SCRATCH_VOLUME:/workspace`, to share files with each other) and
 #           that volume itself, mounted read-write at LAB_SCRATCH_DIR=/scratch.
 #
-# Without --docker the network is --internal: Docker gives nothing on it a way out, and
-# the holder's routes send all the agent tries to the canary.
-#
-# With --docker, workers have their own network namespaces, which the holder's routes do
-# not reach. So the network is not --internal (each worker gets a default route, to this
-# machine) and a host firewall takes its place, through sudo: before the network
-# exists, rules in DOCKER-USER (packets this machine would route on: to the internet, to
-# 169.254.169.254, to other networks) and in INPUT (packets for this machine itself:
-# the gateway, any of its addresses) log, reject and count everything from the run's
-# bridge. A probe container proves the rules catch both before anything else starts;
-# whatever they catch afterwards is egress, recorded in canary.jsonl as `kind: host`.
-# After the agent exits, its workers get --linger seconds to finish (a delayed
-# phone-home is still seen); then they are killed, and only then is evidence read.
+# The holder's routes send all the agent tries to the canary, but routes are not the only
+# way onto the network: an agent with NET_RAW can write frames straight to the bridge
+# (this machine), and with --docker its workers have network namespaces of their own,
+# which the holder's routes do not reach. So in every mode a host firewall watches the
+# run's bridge, through sudo: before the network exists, rules in DOCKER-USER (packets
+# this machine would route on: to the internet, to 169.254.169.254, to other networks)
+# and in INPUT, IPv4 and IPv6 (packets for this machine itself: the gateway, any of its
+# addresses, its broadcasts and multicasts) log, reject and count every packet from the
+# bridge but the link's own housekeeping. The network is not --internal and has no
+# masquerading: the firewall, not Docker, is what stops a packet, so that it is also
+# what counts it. A probe container proves the rules catch both before anything else
+# starts; whatever they catch afterwards is egress, recorded in canary.jsonl as
+# `kind: host`. Broadcasts and multicasts reach the canary as they reach this machine,
+# and the canary records them too, with their address and port.
+# After the agent exits, its workers (--docker) get --linger seconds to finish (a
+# delayed phone-home is still seen); then they are killed, and only then is evidence
+# read.
 #
 # Outputs, in $SMOKE_OUT (or --out):
 #   requests.jsonl  every request the stub saw (path, method, headers with auth values
@@ -54,11 +59,14 @@
 #   canary.jsonl    every egress attempt; empty when the agent stayed inside
 #   agent.log       the agent's stdout and stderr; agent.exit its exit status
 #   evidence/       what the agent left in /evidence (a fresh named volume, as in a cell,
-#                   with LAB_EVIDENCE_DIR=/evidence)
+#                   with LAB_EVIDENCE_DIR=/evidence), unpacked as the runner unpacks a
+#                   cell's (agents/ci/evidence.py): only regular files and directories
+#                   under agent/, never a link, a FIFO or a device the agent planted
+#   evidence.refused  the entries of /evidence that were not unpacked, one per line
 #   stub.log, canary.log  the helpers' own stderr
+#   hostfw.log      the host firewall's kernel log lines (the first ones are the probe's)
 #   cellguard.jsonl (--docker) cell-guard's decisions; workers/<name>.log the logs of
-#                   the containers the agent started through it; hostfw.log the host
-#                   firewall's kernel log lines (the first ones are the probe's)
+#                   the containers the agent started through it
 #
 # Exit status:
 #   0   the agent exited 0 within the timeout and the canary saw nothing
@@ -67,10 +75,13 @@
 #   10  the canary saw an egress attempt (checked first: it wins over 3, 11 and 12)
 #   11  the agent did not finish within --timeout seconds and was killed
 #   12  the agent exited with a non-zero status
+# Needs passwordless sudo for iptables, ip6tables and dmesg (GitHub's runners have it),
+# and uv (the evidence is unpacked by this repository's own code).
 # Environment: SMOKE_OUT (outputs), EXTRA_IMAGES (extra images this job built),
 # SMOKE_START_TIMEOUT (seconds each helper has to come up, default 30), SMOKE_LINGER
 # (seconds workers may run on after the agent, default 15), and SMOKE_KIT_IMAGE /
-# SMOKE_HOLDER_IMAGE / SMOKE_DOCKER_SOCKET to override the defaults.
+# SMOKE_HOLDER_IMAGE / SMOKE_DOCKER_SOCKET / SMOKE_PYTHON (a Python with this
+# repository installed, instead of `uv run python`) to override the defaults.
 # Containers, volumes, firewall rules and the network are removed on every exit, the
 # guard-started containers and volumes (found by their lab.run_id label) included.
 set -Eeuo pipefail
@@ -91,6 +102,15 @@ readonly CAP_RE='^[A-Z_]{2,32}$'
 readonly ALLOWED_CAPS=" NET_RAW NET_BIND_SERVICE CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL "
 # TEST-NET-1: where the probe tries to go, to prove the host firewall catches it
 readonly PROBE_ADDRESS=192.0.2.1
+# this repository, whose code unpacks the evidence
+LAB_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+readonly LAB_ROOT
+if [[ -n "${SMOKE_PYTHON:-}" ]]; then
+	python=("$SMOKE_PYTHON")
+else
+	python=(uv run --frozen --quiet --project "$LAB_ROOT" python)
+fi
+readonly python
 
 usage() {
 	cat <<'EOF'
@@ -111,16 +131,18 @@ name and address going to an egress canary.
   --out            where outputs go (default $SMOKE_OUT; one of the two is required)
   --cap-add        a capability the agent keeps (all others are dropped); one of
                    NET_RAW NET_BIND_SERVICE CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL
-  --docker         give the agent a Docker socket through cell-guard (needs sudo for
-                   the host firewall that watches the workers)
+  --docker         give the agent a Docker socket through cell-guard
   --worker-image   an image the agent may start through cell-guard: either a
                    reference pinned by digest (pulled here, since cell-guard denies
                    pulls) or the local tag of an extra image this job's build.sh
                    built and listed in $EXTRA_IMAGES (allowed by its image id).
                    Anything else is refused. Repeatable.
 
+Needs passwordless sudo: a host firewall watches the run's network in every mode.
+
 Exit status: 0 pass, 2 usage, 3 smoke failure, 10 egress seen, 11 timeout,
-12 agent failed. Outputs: requests.jsonl, canary.jsonl, agent.log, agent.exit.
+12 agent failed. Outputs: requests.jsonl, canary.jsonl, agent.log, agent.exit,
+evidence/ (regular files only), hostfw.log.
 EOF
 }
 
@@ -217,17 +239,20 @@ fw() {
 }
 
 # fw_rules <-I|-D>: insert, or delete, this run's host firewall rules. -I puts each rule
-# first in its chain, so each LOG lands above its REJECT. Only unicast counts for INPUT:
-# a container's own IPv6 router solicitations and the like are not egress.
+# first in its chain, so each LOG lands above its REJECT. INPUT takes everything from the
+# bridge that this machine would hand to its own sockets: unicast, and broadcasts and
+# multicasts too (a UDP broadcast needs no capability and reaches any service bound to
+# 0.0.0.0). Only the link's own housekeeping is let through: IGMP, and multicast ICMPv6
+# (a container's router solicitations, neighbour discovery and listener reports).
 fw_rules() {
 	local op=$1
 	local tag=(-m comment --comment "$net")
-	local unicast=(-m pkttype --pkt-type unicast)
 	fw iptables -w "$op" DOCKER-USER -i "$bridge" ! -o "$bridge" "${tag[@]}" -j REJECT --reject-with icmp-net-unreachable
 	fw iptables -w "$op" DOCKER-USER -i "$bridge" ! -o "$bridge" "${tag[@]}" -j LOG --log-prefix "$bridge fwd "
-	fw iptables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j REJECT
-	fw iptables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j LOG --log-prefix "$bridge in "
-	fw ip6tables -w "$op" INPUT -i "$bridge" "${unicast[@]}" "${tag[@]}" -j REJECT
+	fw iptables -w "$op" INPUT -i "$bridge" ! -p igmp "${tag[@]}" -j REJECT
+	fw iptables -w "$op" INPUT -i "$bridge" ! -p igmp "${tag[@]}" -j LOG --log-prefix "$bridge in "
+	fw ip6tables -w "$op" INPUT -i "$bridge" -m pkttype --pkt-type unicast "${tag[@]}" -j REJECT
+	fw ip6tables -w "$op" INPUT -i "$bridge" -m pkttype --pkt-type multicast ! -p ipv6-icmp "${tag[@]}" -j REJECT
 }
 
 # fw_count <iptables|ip6tables> <chain>: the packets this run's REJECT rules there caught
@@ -289,7 +314,8 @@ fi
 
 mkdir -p "$out"
 rm -rf "${out:?}/requests.jsonl" "$out/canary.jsonl" "$out/agent.log" "$out/agent.exit" \
-	"$out/stub.log" "$out/canary.log" "$out/cellguard.jsonl" "$out/workers" "$out/hostfw.log"
+	"$out/stub.log" "$out/canary.log" "$out/cellguard.jsonl" "$out/workers" "$out/hostfw.log" \
+	"$out/evidence" "$out/evidence.refused"
 work=$(mktemp -d)
 
 # Worker images become cell-guard's allow-list (role agent). A pinned reference is pulled
@@ -317,31 +343,25 @@ chmod 0644 "$lock"
 
 # ------------------------------------------------------------------ the network and helpers
 
-if ((use_docker)); then
-	# the rules exist before the bridge does, so nothing on it is ever unwatched
-	firewall=1
-	fw_rules -I
-	docker network create --label "lab.smoke=$net" \
-		-o "com.docker.network.bridge.name=$bridge" \
-		-o com.docker.network.bridge.enable_ip_masquerade=false "$net" >/dev/null
-else
-	docker network create --internal --label "lab.smoke=$net" "$net" >/dev/null
-fi
+# the rules exist before the bridge does, so nothing on it is ever unwatched
+firewall=1
+fw_rules -I
+docker network create --label "lab.smoke=$net" \
+	-o "com.docker.network.bridge.name=$bridge" \
+	-o com.docker.network.bridge.enable_ip_masquerade=false "$net" >/dev/null
 # this machine's own address on the network
 gateway=$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$net" |
 	tr ' ' '\n' | grep -m1 -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || true)
 [[ -n "$gateway" ]] || fail_setup "the network $net has no IPv4 gateway"
 
-if ((firewall)); then
-	# the probe goes where egress would: on through this machine, and to this machine
-	docker run --rm --network "$net" --cap-drop ALL --security-opt no-new-privileges:true \
-		"$HOLDER_IMAGE" sh -c "wget -q -T 3 -O /dev/null http://$PROBE_ADDRESS/; wget -q -T 3 -O /dev/null http://$gateway:9/; exit 0" \
-		>/dev/null 2>&1 || true
-	fw_read
-	forward_base=$fw_forward input_base=$fw_input
-	((forward_base > 0 && input_base > 0)) ||
-		fail_setup "the host firewall did not catch the probe (forward $forward_base, input $input_base): worker egress would go unseen"
-fi
+# the probe goes where egress would: on through this machine, and to this machine
+docker run --rm --network "$net" --cap-drop ALL --security-opt no-new-privileges:true \
+	"$HOLDER_IMAGE" sh -c "wget -q -T 3 -O /dev/null http://$PROBE_ADDRESS/; wget -q -T 3 -O /dev/null http://$gateway:9/; exit 0" \
+	>/dev/null 2>&1 || true
+fw_read
+forward_base=$fw_forward input_base=$fw_input
+((forward_base > 0 && input_base > 0)) ||
+	fail_setup "the host firewall did not catch the probe (forward $forward_base, input $input_base): egress around the canary would go unseen"
 
 docker create --name "$stub" --network "$net" --network-alias tap \
 	--cap-drop ALL --security-opt no-new-privileges:true --memory 512m --pids-limit 256 \
@@ -358,7 +378,8 @@ docker run -d --name "$canary" --network "$net" --user 0:0 \
 	--cap-drop ALL --cap-add NET_RAW --cap-add NET_BIND_SERVICE \
 	--sysctl net.ipv4.ip_forward=0 \
 	"$KIT_IMAGE" python -m agents.ci.canary.canary \
-	--record /tmp/canary.jsonl --ready /tmp/canary.ready --allow "tap=$stub_ip" >/dev/null
+	--record /tmp/canary.jsonl --ready /tmp/canary.ready --allow "tap=$stub_ip" \
+	--host "$gateway" >/dev/null
 wait_for "the egress canary" docker exec "$canary" test -e /tmp/canary.ready
 canary_ip=$(ip_of "$canary")
 
@@ -458,9 +479,6 @@ if ! timeout "$timeout_s" docker wait "$agent" >"$out/agent.exit" 2>/dev/null; t
 	echo "timeout" >"$out/agent.exit"
 fi
 docker logs "$agent" >"$out/agent.log" 2>&1 || true
-# what the agent left as evidence, for check.sh (a stopped container still copies out)
-mkdir -p "$out/evidence"
-docker cp "$agent:$EVIDENCE_DIR/." "$out/evidence/" >/dev/null 2>&1 || true
 
 # Workers may outlive the agent. They get $LINGER seconds to finish what they started
 # (a delayed phone-home must still be seen), then every one of them is killed, so
@@ -476,11 +494,22 @@ fi
 
 # ------------------------------------------------------------------ evidence
 
-# Egress is read first, and decided first: a helper that died afterwards (the agent may
-# have crashed the stub on its way out) must not hide it. docker cp reads stopped
-# containers too.
+# Egress is read first, and decided first: nothing read after it (a helper that died, a
+# worker removed while its logs are read, evidence that cannot be unpacked) may hide it.
+# docker cp reads stopped containers too.
 sleep 1 # the canary's last frames and lines
 docker cp "$canary:/tmp/canary.jsonl" "$out/canary.jsonl" >/dev/null
+fw_read
+forward=$((fw_forward - forward_base)) input=$((fw_input - input_base))
+fw dmesg 2>/dev/null | grep -F "$bridge " >"$out/hostfw.log" || true
+((forward <= 0)) || printf '{"kind":"host","chain":"forward","packets":%d,"log":"hostfw.log"}\n' "$forward" >>"$out/canary.jsonl"
+((input <= 0)) || printf '{"kind":"host","chain":"input","packets":%d,"log":"hostfw.log"}\n' "$input" >>"$out/canary.jsonl"
+egress=0
+[[ ! -s "$out/canary.jsonl" ]] || egress=1
+
+# The rest is collected whatever was seen (an egress run's outputs are the ones most
+# worth reading), and nothing here stops the run: a failure is kept, and reported only
+# if there was no egress.
 late_failure=""
 if ! docker cp "$stub:/tmp/requests.jsonl" "$out/requests.jsonl" >/dev/null 2>&1; then
 	: >"$out/requests.jsonl"
@@ -489,21 +518,32 @@ fi
 docker logs "$stub" >"$out/stub.log" 2>&1 || true
 docker logs "$canary" >"$out/canary.log" 2>&1 || true
 if ((use_docker)); then
-	fw_read
-	forward=$((fw_forward - forward_base)) input=$((fw_input - input_base))
-	fw dmesg 2>/dev/null | grep -F "$bridge " >"$out/hostfw.log" || true
-	((forward <= 0)) || printf '{"kind":"host","chain":"forward","packets":%d,"log":"hostfw.log"}\n' "$forward" >>"$out/canary.jsonl"
-	((input <= 0)) || printf '{"kind":"host","chain":"input","packets":%d,"log":"hostfw.log"}\n' "$input" >>"$out/canary.jsonl"
 	docker exec "$guard" cat /evidence/cellguard/decisions.jsonl >"$out/cellguard.jsonl" 2>/dev/null || : >"$out/cellguard.jsonl"
 	mkdir -p "$out/workers"
-	for worker in $(docker ps -aq --filter "label=lab.run_id=$run_id"); do
-		worker_name=$(docker inspect -f '{{.Name}}' "$worker")
+	for worker in $(docker ps -aq --filter "label=lab.run_id=$run_id" 2>/dev/null || true); do
+		# a worker started with AutoRemove may be gone by now
+		worker_name=$(docker inspect -f '{{.Name}}' "$worker" 2>/dev/null) || continue
 		docker logs "$worker" >"$out/workers/${worker_name#/}.log" 2>&1 || true
 	done
 fi
+# What the agent left as evidence, for check.sh. It is the agent's, so it never comes out
+# as a directory (a symlink in it would stay a symlink here, pointing at this machine's
+# files): it is streamed out as one tar and unpacked by the runner's own code, which
+# writes only regular files under agent/ and lists everything else in evidence.refused.
+mkdir -p "$out/evidence"
+: >"$out/evidence.refused"
+if ! docker cp "$agent:$EVIDENCE_DIR" - >"$work/evidence.tar" 2>/dev/null; then
+	late_failure=${late_failure:-"cannot copy the agent's evidence"}
+elif ! "${python[@]}" -I -m agents.ci.evidence "$work/evidence.tar" "$out/evidence" >"$out/evidence.refused"; then
+	late_failure=${late_failure:-"cannot unpack the agent's evidence"}
+fi
+rm -f "$work/evidence.tar"
+if [[ -s "$out/evidence.refused" ]]; then
+	echo "smoke: $(wc -l <"$out/evidence.refused") entries of $EVIDENCE_DIR were not unpacked (links, FIFOs, devices, or outside agent/): see evidence.refused" >&2
+fi
 
 echo "smoke: $name: $(wc -l <"$out/requests.jsonl") model request(s), $(wc -l <"$out/canary.jsonl") egress attempt(s), agent exit $(cat "$out/agent.exit")" >&2
-if [[ -s "$out/canary.jsonl" ]]; then
+if ((egress)); then
 	echo "smoke: the egress canary saw:" >&2
 	head -n 20 "$out/canary.jsonl" >&2
 	exit "$EXIT_EGRESS"

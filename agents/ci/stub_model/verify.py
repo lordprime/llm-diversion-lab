@@ -13,11 +13,14 @@ code that reads a real run's tap evidence), and:
   (a 400 for a body that is not JSON, a 404 for the wrong method, a 413): a path the
   agent only gets wrong does not count as working;
 * every ``--expect-tool`` name was handed to the agent in a tool call *and* the agent
-  sent its result back: a later request on the same API whose history holds the call
+  sent its result back: a later request on the same API, answered 200, whose history
+  holds the call
   and its result (OpenAI ``role: tool`` with the ``tool_call_id``, Anthropic a
   ``tool_result`` with the ``tool_use_id``, Gemini a ``functionResponse`` with the name,
-  Ollama a ``role: tool`` message). Where the API has call ids, the id must be one this
-  stub handed out in the reply that asked for the tool.
+  Ollama a ``role: tool`` message). Where the API has call ids, the id must be exactly
+  one this stub handed out in the reply that asked for the tool (read from that reply's
+  tool calls, :meth:`ApiShape.issued_call_ids`; part of an id, or any other id or text
+  in the reply, does not count).
 
 Otherwise it prints one line per problem and exits 1 (2 for a file it cannot read).
 
@@ -122,17 +125,19 @@ class RequestLog:
             shape = _SHAPES.get(asked["api"] or "")
             if shape is None or asked["status"] != 200 or not asked["tool_calls"]:
                 continue
+            issued = shape.issued_call_ids(str(asked["response"]))
             for later in self.records:
+                # the result must come back in a request the API took (200): one it
+                # refused (a 400, a 413) never reached a model, so nothing was answered
                 if (
                     later["seq"] <= asked["seq"]
                     or later["api"] != asked["api"]
+                    or later["status"] != 200
                     or not isinstance(later["body"], dict)
                 ):
                     continue
                 for name, call_id in shape.answered_calls(later["body"]):
-                    if name in asked["tool_calls"] and (
-                        call_id is None or call_id in str(asked["response"])
-                    ):
+                    if name in asked["tool_calls"] and (call_id is None or call_id in issued):
                         answered.add(name)
         return answered
 

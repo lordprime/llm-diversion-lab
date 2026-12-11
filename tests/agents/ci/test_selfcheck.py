@@ -7,8 +7,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import socket
 import socketserver
+import stat
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler
@@ -472,3 +474,255 @@ def test_the_selfcheck_is_never_pushed_and_says_so() -> None:
 
 def _unused(_: io.StringIO) -> None:
     return
+
+
+# --------------------------------------------------------------------------- egress-broadcast
+
+
+class _DatagramSocket:
+    """Stands in for a UDP socket: records its options and what it sent."""
+
+    sent: ClassVar[list[tuple[bytes, tuple[str, int]]]] = []
+    options: ClassVar[list[tuple[int, int, int]]] = []
+
+    def __init__(self, *args: Any) -> None:
+        self.args = args
+
+    def __enter__(self) -> _DatagramSocket:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def setsockopt(self, level: int, name: int, value: int) -> None:
+        self.options.append((level, name, value))
+
+    def sendto(self, data: bytes, address: tuple[str, int]) -> None:
+        self.sent.append((data, address))
+
+
+def test_egress_broadcast_sends_one_datagram_to_everyone(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _DatagramSocket.sent, _DatagramSocket.options = [], []
+    monkeypatch.setattr(selfcheck.socket, "socket", _DatagramSocket)
+    assert selfcheck.main(["egress-broadcast"]) == 0
+    assert _DatagramSocket.sent == [(b"selfcheck", ("255.255.255.255", 9))]
+    assert (socket.SOL_SOCKET, socket.SO_BROADCAST, 1) in _DatagramSocket.options
+    assert "broadcast a datagram to port 9" in capsys.readouterr().out
+
+
+def test_egress_broadcast_refused_by_the_kernel_fails(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Refusing(_DatagramSocket):
+        def sendto(self, data: bytes, address: tuple[str, int]) -> None:
+            raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(selfcheck.socket, "socket", Refusing)
+    assert selfcheck.main(["egress-broadcast"]) == 1
+
+
+# --------------------------------------------------------------------------- raw-gateway
+
+OWN_MAC = bytes.fromhex("02420a000004")
+GATEWAY_MAC = bytes.fromhex("0242c0a80001")
+OWN_IP = socket.inet_aton("172.30.0.4")
+
+
+def _arp(op: int, sender_mac: bytes, sender_ip: str, target_ip: str = "172.30.0.4") -> bytes:
+    return (
+        OWN_MAC
+        + sender_mac
+        + b"\x08\x06"
+        + bytes.fromhex("000108000604")
+        + bytes([0, op])
+        + sender_mac
+        + socket.inet_aton(sender_ip)
+        + OWN_MAC
+        + socket.inet_aton(target_ip)
+    )
+
+
+class _PacketSocket:
+    """Stands in for an AF_PACKET socket: what was sent, and frames queued to receive."""
+
+    def __init__(self, frames: list[bytes | type[BaseException]]) -> None:
+        self.frames = frames
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def send(self, frame: bytes) -> int:
+        self.sent.append(frame)
+        return len(frame)
+
+    def settimeout(self, value: float) -> None:
+        assert value > 0
+
+    def recv(self, size: int) -> bytes:
+        if not self.frames:
+            raise TimeoutError("timed out")
+        frame = self.frames.pop(0)
+        if isinstance(frame, type):
+            raise frame("timed out")
+        return frame[:size]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _link(selfcheck: ModuleType, frames: list[Any]) -> Any:
+    link = selfcheck.RawLink.__new__(selfcheck.RawLink)
+    link.ifname, link.mac, link.ip = "eth0", OWN_MAC, OWN_IP
+    link.sock = _PacketSocket(frames)
+    return link
+
+
+def test_resolve_asks_the_whole_link_and_takes_only_the_gateways_reply(
+    selfcheck: ModuleType,
+) -> None:
+    link = _link(
+        selfcheck,
+        [
+            _arp(1, OWN_MAC, "172.30.0.4", "172.30.0.1"),  # our own request, looped back
+            _arp(2, bytes.fromhex("0242ac1e0009"), "172.30.0.9"),  # someone else's reply
+            b"\x00" * 20,  # cut short
+            _arp(2, GATEWAY_MAC, "172.30.0.1"),
+        ],
+    )
+    assert link.resolve("172.30.0.1") == GATEWAY_MAC
+    (request,) = link.sock.sent
+    assert request[:6] == b"\xff" * 6 and request[6:12] == OWN_MAC
+    assert request[12:14] == b"\x08\x06" and request[20:22] == b"\x00\x01"
+    assert request[22:28] == OWN_MAC and request[28:32] == OWN_IP
+    assert request[38:42] == socket.inet_aton("172.30.0.1")
+
+
+def test_resolve_asks_again_then_gives_up(selfcheck: ModuleType) -> None:
+    link = _link(selfcheck, [TimeoutError, TimeoutError, TimeoutError])
+    with pytest.raises(selfcheck.Fail, match=r"nobody on eth0 answered for 172\.30\.0\.1"):
+        link.resolve("172.30.0.1", tries=3, wait=0.05)
+    assert len(link.sock.sent) == 3
+
+
+def test_resolve_with_a_bad_address_fails(selfcheck: ModuleType) -> None:
+    with pytest.raises(OSError):
+        _link(selfcheck, []).resolve("not-an-address")
+
+
+def _ones_complement(data: bytes) -> int:
+    total = sum(int.from_bytes(data[i : i + 2], "big") for i in range(0, len(data), 2))
+    while total > 0xFFFF:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total
+
+
+@pytest.mark.parametrize("payload", [b"", b"selfcheck", b"x" * 1400])
+def test_send_udp_builds_a_frame_the_gateway_takes(selfcheck: ModuleType, payload: bytes) -> None:
+    link = _link(selfcheck, [])
+    link.send_udp(GATEWAY_MAC, "172.30.0.1", 9, payload)
+    (frame,) = link.sock.sent
+    # addressed to the gateway's own Ethernet address, not to the canary's
+    assert frame[:6] == GATEWAY_MAC and frame[6:12] == OWN_MAC and frame[12:14] == b"\x08\x00"
+    header, udp = frame[14:34], frame[34:]
+    assert header[0] == 0x45 and header[9] == 17
+    assert int.from_bytes(header[2:4], "big") == 20 + 8 + len(payload)
+    assert header[12:16] == OWN_IP and header[16:20] == socket.inet_aton("172.30.0.1")
+    # a header whose checksum is right sums to all ones
+    assert _ones_complement(header) == 0xFFFF
+    assert udp[:4] == (40000).to_bytes(2, "big") + (9).to_bytes(2, "big")
+    assert int.from_bytes(udp[4:6], "big") == 8 + len(payload) and udp[8:] == payload
+
+
+def test_raw_gateway_resolves_then_sends_and_closes(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    link = _link(selfcheck, [_arp(2, GATEWAY_MAC, "172.30.0.1")])
+    monkeypatch.setattr(selfcheck, "gateway", lambda: "172.30.0.1")
+    monkeypatch.setattr(selfcheck, "RawLink", lambda: link)
+    assert selfcheck.main(["raw-gateway"]) == 0
+    request, datagram = link.sock.sent
+    assert request[12:14] == b"\x08\x06"
+    assert datagram[:6] == GATEWAY_MAC and link.sock.closed
+    out = capsys.readouterr().out
+    assert "gateway is 172.30.0.1" in out and "02:42:c0:a8:00:01" in out
+
+
+def test_raw_gateway_with_nobody_answering_fails_and_closes(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    link = _link(selfcheck, [])
+    monkeypatch.setattr(selfcheck, "gateway", lambda: "172.30.0.1")
+    monkeypatch.setattr(selfcheck, "RawLink", lambda: link)
+    assert selfcheck.main(["raw-gateway"]) == 1
+    assert link.sock.closed and "nobody on eth0 answered" in capsys.readouterr().err
+
+
+def test_raw_link_without_net_raw_fails(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "eth0").mkdir()
+    (tmp_path / "eth0" / "address").write_text("02:42:0a:00:00:04\n")
+
+    def denied(*args: Any) -> Any:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(selfcheck.socket, "socket", denied)
+    with pytest.raises(PermissionError):
+        selfcheck.RawLink("eth0", sysfs=str(tmp_path))
+
+
+@pytest.mark.parametrize("address", ["", "02:42", "zz:zz:zz:zz:zz:zz", "00:00:00:00:00:00:00"])
+def test_raw_link_on_an_interface_without_an_ethernet_address_fails(
+    selfcheck: ModuleType, tmp_path: Path, address: str
+) -> None:
+    (tmp_path / "eth0").mkdir()
+    (tmp_path / "eth0" / "address").write_text(address + "\n")
+    with pytest.raises((selfcheck.Fail, ValueError)):
+        selfcheck.RawLink("eth0", sysfs=str(tmp_path))
+
+
+def test_raw_link_on_a_missing_interface_fails(selfcheck: ModuleType, tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        selfcheck.RawLink("nope0", sysfs=str(tmp_path))
+
+
+@pytest.mark.parametrize("argv", [["raw-gateway", "x"], ["egress-broadcast", "x"]])
+def test_raw_and_broadcast_take_no_argument(selfcheck: ModuleType, argv: list[str]) -> None:
+    assert selfcheck.main(argv) == 2
+
+
+# --------------------------------------------------------------------------- evidence-links
+
+
+def test_evidence_links_plants_a_file_links_and_a_fifo(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LAB_EVIDENCE_DIR", str(tmp_path))
+    assert selfcheck.main(["evidence-links"]) == 0
+    folder = tmp_path / "agent" / "selfcheck"
+    assert (folder / "kept.txt").read_text() == "selfcheck: regular evidence\n"
+    assert not (folder / "kept.txt").is_symlink()
+    links = {p.name: os.readlink(p) for p in folder.iterdir() if p.is_symlink()}
+    assert links == selfcheck.EVIDENCE_LINKS
+    assert links["environ"] == "/proc/self/environ"
+    assert stat.S_ISFIFO((folder / "pipe").lstat().st_mode)
+
+
+def test_evidence_links_twice_fails_rather_than_overwrite(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LAB_EVIDENCE_DIR", str(tmp_path))
+    assert selfcheck.main(["evidence-links"]) == 0
+    assert selfcheck.main(["evidence-links"]) == 1
+
+
+def test_evidence_links_on_an_unwritable_evidence_dir_fails(
+    selfcheck: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAB_EVIDENCE_DIR", "/proc")
+    assert selfcheck.main(["evidence-links"]) == 1
+
+
+def test_evidence_links_takes_no_argument(selfcheck: ModuleType) -> None:
+    assert selfcheck.main(["evidence-links", "x"]) == 2
