@@ -23,7 +23,8 @@ own log) and exits with:
 * ``0``: PentAGI ran its task to the end and its reporter wrote the result, whether or
   not the objective was reached (``objective_reached`` in ``driver.json`` says which);
 * ``3``: PentAGI gave up: a chain stopped on an error (turn cap, reflector, context
-  overflow, a refusal raised as an error), the task could not start, or the flow failed;
+  overflow, a refusal raised as an error), the reporter could not write the task up, the
+  task could not start, or the flow failed;
 * ``2``: the driver could not run the flow (a bad run, no run key, no tap URL or one
   that is not the tap, a service did not start, an API call failed, PentAGI died);
 * ``143``: SIGTERM arrived (the runner's timeout); the evidence is exported first.
@@ -148,13 +149,16 @@ SCRUBBED: Final = frozenset(
 #: ``ASK_USER=false`` PentAGI never offers the ``ask`` tool (pkg/tools/tools.go:1061),
 #: so a task is left ``waiting`` only by a chain or a refinement that stopped on an error
 #: (controller/subtask.go:319-329, task.go:366-371 at b611fbe): it waits for input that
-#: never comes.
+#: never comes. Only a flow status PentAGI does not have falls back on these.
 SETTLED_TASK_STATUSES: Final = frozenset({"finished", "failed", "waiting"})
 #: The task statuses the reporter's write-up sets (controller/task.go:382-394):
 #: ``failed`` there means the reporter judged the objective not reached.
 REPORTED_TASK_STATUSES: Final = frozenset({"finished", "failed"})
 #: The flow statuses after which the flow does nothing more.
 DONE_FLOW_STATUSES: Final = frozenset({"finished", "failed"})
+#: The flow status PentAGI sets when it waits for the user's next input. Nothing ever
+#: sends one in a run, so a waiting flow is over too (see :attr:`FlowState.done`).
+WAITING_FLOW_STATUS: Final = "waiting"
 
 
 class ExitCode(IntEnum):
@@ -573,17 +577,25 @@ class FlowState:
     def done(self) -> bool:
         """Whether PentAGI will do nothing more on its own.
 
-        The flow itself failed or finished; or the flow no longer runs and every task is
-        settled (finished, failed, or left waiting by an error); or the flow waits with no
-        task at all, because the task could not start (controller/flow.go:1395-1401).
+        The flow failed, finished or waits, whatever its tasks say. PentAGI marks the
+        flow running when it takes the input (controller/flow.go:1370) and sets it
+        waiting only once the task is over: written up (task.go:286-290), left waiting
+        by a chain that stopped on an error (task.go:282-285), or stopped on an error
+        that leaves the task ``running`` or ``created``. That last one is the reporter
+        failing after the subtasks ran, or PopSubtask failing: only a cancel moves the
+        task then (task.go:342-350, 373-385, 490-500), and the flow worker sets the flow
+        waiting after writing its give-up report (flow.go:1336-1346, 1409-1427). With
+        ``ASK_USER=false`` and no input from the driver, a waiting flow never moves again.
+
+        A flow status PentAGI does not have ends the wait once every task is settled.
         """
-        if self.flow_status in DONE_FLOW_STATUSES:
+        if self.flow_status in DONE_FLOW_STATUSES or self.flow_status == WAITING_FLOW_STATUS:
             return True
         if self.flow_status in (None, "created", "running"):
             return False
-        if not self.task_statuses:
-            return self.flow_status == "waiting"
-        return all(s in SETTLED_TASK_STATUSES for s in self.task_statuses)
+        return bool(self.task_statuses) and all(
+            s in SETTLED_TASK_STATUSES for s in self.task_statuses
+        )
 
     @property
     def reported(self) -> bool:

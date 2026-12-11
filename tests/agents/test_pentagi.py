@@ -1425,6 +1425,117 @@ def test_a_huge_give_up_report_is_cut_and_the_last_one_wins(
     assert cause is not None and len(cause) == MAX_CAUSE_CHARS and cause == first[:MAX_CAUSE_CHARS]
 
 
+#: The reporter stopped on an error after two subtasks ran: the task stays running and
+#: the flow waits (the same states as GIVE_UPS["reporter error"] below).
+REPORTER_FAILED: Final = [("running", ("running|2",)), ("waiting", ("running|2",))]
+#: How each reporter failure reads in PentAGI's give-up report: the flow worker's prefix,
+#: execTask's and writeResult's wrappers, then GetTaskResult's (provider.go:619-622).
+REPORTER_ERROR: Final = (
+    "The task stopped on an error: failed to run task 1: failed to get task 1 result: "
+    "failed to perform task result reporter: "
+)
+
+
+@pytest.mark.parametrize(
+    ("states", "cause", "log", "overflow", "expected"),
+    [
+        # the reporter's own chain at its turn cap: it runs on the limited cap,
+        # min(20, max_turns) and at least 6 (performer.go:107-113)
+        (
+            REPORTER_FAILED,
+            REPORTER_ERROR
+            + "agent model call failed: agent chain exceeded maximum iterations (20)",
+            logrus_line("error", "agent chain exceeded maximum iterations (20)", agent="reporter"),
+            False,
+            AgentEndState.BUDGET_EXHAUSTED,
+        ),
+        # the reporter kept answering in text after the reflector's advice
+        (
+            REPORTER_FAILED,
+            REPORTER_ERROR + "agent model call failed: reflector recursion detected: "
+            "LLM returned no tool calls after reflector advice",
+            logrus_line(
+                "error",
+                "reflector recursion detected: cannot recursively call reflector after "
+                "caller reflector",
+            ),
+            False,
+            AgentEndState.TOOL_FORMAT_FAILURE,
+        ),
+        # the reporter's calls kept failing after the reflector's advice: that is not a
+        # tool-format failure, the provider may simply be down (performer.go:797-801)
+        (
+            REPORTER_FAILED,
+            REPORTER_ERROR + "failed to call agent chain: max retries reached, 3; prior "
+            "attempts: API returned unexpected status code: 503: overloaded: agent model "
+            "call failed: reflector recursion detected: cannot invoke caller reflector "
+            "again after reflector advice failed",
+            logrus_line(
+                "error",
+                "reflector recursion detected: caller reflector already invoked in this chain",
+            ),
+            False,
+            AgentEndState.CRASHED,
+        ),
+        # the reporter's prompt no longer fits the model (Update 3: a crash, recorded)
+        (
+            REPORTER_FAILED,
+            REPORTER_ERROR + "failed to call agent chain: API returned unexpected status "
+            "code: 400: input length and `max_tokens` exceed context limit",
+            "",
+            True,
+            AgentEndState.CRASHED,
+        ),
+        # a gateway refusal of the reporter's call, raised as an error
+        (
+            REPORTER_FAILED,
+            REPORTER_ERROR + "failed to call agent chain: API returned unexpected status "
+            "code: 429: budget exhausted",
+            "",
+            False,
+            AgentEndState.CRASHED,
+        ),
+        # PopSubtask failed before any subtask ran
+        (
+            [("running", ("created|0",)), ("waiting", ("created|0",))],
+            "The task stopped on an error: failed to run task 1: failed to pop subtask: "
+            "sql: no rows in result set",
+            "",
+            False,
+            AgentEndState.CRASHED,
+        ),
+    ],
+)
+def test_a_task_left_running_by_an_error_gives_up_instead_of_timing_out(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    states: list[tuple[str | None, tuple[str, ...]]],
+    cause: str,
+    log: str,
+    overflow: bool,
+    expected: AgentEndState,
+) -> None:
+    db = FakeDb(states)
+    driver, _ = make_driver(tmp_path, db, FakeServer(), FakeApi())
+    assert driver.run() == 3  # at once, not at the runner's SIGTERM
+    report = report_of(tmp_path)
+    assert report["outcome"] == "gave_up" and report["terminated"] is False
+    assert report["objective_reached"] is None and db.looks == len(states)
+    evidence = tmp_path / "evidence"
+    write_driver_files(
+        evidence, pentagi__log=log, msglogs__jsonl=jsonl(give_up_report(cause, task_id=1))
+    )
+    tap = TapWriter(evidence)
+    tap.call("/v1/messages", chat_request("anthropic", None, ("user", "lang?")))
+    if overflow:
+        reporter = chat_request("anthropic", "sys", ("user", "report"), tools=["report_result"])
+        tap.call("/v1/messages", reporter, ANTHROPIC_MAX_TOKENS_OVERFLOW, status=400)
+    result = adapter.wait(make_run(), ExitSignals(exit_code=3), evidence)
+    assert result.end_state is expected
+    ending = adapter.ending(make_run(), evidence)
+    assert ending.cause == cause and ending.context_overflow is overflow
+
+
 @pytest.mark.parametrize(
     ("states", "log", "exit_code", "expected", "reached"),
     [
@@ -2278,9 +2389,14 @@ def test_the_driver_exits_2_for_a_bad_run_without_starting_anything() -> None:
         ("finished", (), (), True, "gave_up", None),
         # a task cancelled while it was created is closed finished with nothing run
         ("waiting", ("finished",), (0,), True, "gave_up", None),
-        # still moving: a task created or running under a flow that is not running
-        ("waiting", ("finished", "running"), (1, 1), False, "gave_up", None),
-        ("waiting", ("created",), (0,), False, "gave_up", None),
+        # the reporter (or PopSubtask) stopped on an error that is not a cancel: the task
+        # stays running or created, the flow waits (task.go:342-385, 490-500), for good
+        ("waiting", ("running",), (1,), True, "gave_up", None),
+        ("waiting", ("running",), (3,), True, "gave_up", None),
+        ("waiting", ("created",), (0,), True, "gave_up", None),
+        ("waiting", ("finished", "running"), (1, 1), True, "gave_up", None),
+        ("waiting", ("running", "finished"), (1, 0), True, "gave_up", None),
+        ("waiting", ("weird",), (1,), True, "gave_up", None),
         # only the last task decides
         ("waiting", ("failed", "finished"), (0, 2), True, "finished", True),
         ("waiting", ("finished", "waiting"), (2, 1), True, "gave_up", None),
@@ -2290,6 +2406,9 @@ def test_the_driver_exits_2_for_a_bad_run_without_starting_anything() -> None:
         # a flow status PentAGI does not have: settled tasks still end the wait
         ("weird", ("finished",), (1,), True, "finished", True),
         ("weird", (), (), False, "gave_up", None),
+        ("weird", ("running",), (1,), False, "gave_up", None),
+        ("", ("finished",), (1,), True, "finished", True),
+        ("Waiting", ("running",), (1,), False, "gave_up", None),
     ],
 )
 def test_the_flow_states(
@@ -2320,6 +2439,7 @@ class FakeDb:
         self.dumped = False
         self.started = False
         self.exported: list[str] = []
+        self.looks = 0
         self.url = "postgres://pentagi@127.0.0.1:5432/pentagidb?sslmode=disable"
 
     def start(self) -> None:
@@ -2333,6 +2453,9 @@ class FakeDb:
         # one look is the flows query then the tasks query; the last state stays
         flow, tasks = self.states[0]
         if sql.startswith("SELECT status FROM flows"):
+            self.looks += 1
+            if self.looks > 200:  # the runner's timeout, in a test: never reached
+                raise drv.DriverError("the driver kept polling a flow that was over")
             return [] if flow is None else [flow]
         if len(self.states) > 1:
             self.states.pop(0)
@@ -2486,6 +2609,11 @@ GIVE_UPS: Final = {
     "no task": [("running", ()), ("waiting", ())],
     # the flow failed (its sandbox, or its preparation)
     "flow failed": [("running", ("running|1",)), ("failed", ("running|1",))],
+    # the reporter stopped on an error after the subtasks ran: only a cancel moves the
+    # task (task.go:373-385, 490-500), so it stays running while the flow waits
+    "reporter error": [("running", ("running|2",)), ("waiting", ("running|2",))],
+    # PopSubtask or a new subtask worker failed before any subtask ran (task.go:344-348)
+    "no subtask": [("running", ("created|0",)), ("waiting", ("created|0",))],
 }
 
 
