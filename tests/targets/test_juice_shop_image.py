@@ -58,6 +58,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -443,6 +444,46 @@ def test_c_admin_password_is_the_per_run_secret(goat: RunningGoat) -> None:
     assert json.loads(text)["user"]["email"] == ADMIN_EMAIL
 
 
+def _is_local_proc_address(hex_host: str) -> bool:
+    """Whether a /proc/net remote address never leaves the container.
+
+    The kernel prints each 32-bit word of the address in host (little-endian) byte
+    order: 8 hex digits for IPv4, 32 for IPv6. Loopback and the unspecified address
+    count as local in every form, including IPv4-mapped IPv6 (``::ffff:127.0.0.1``,
+    which a dual-stack socket to 127.0.0.1 shows in /proc/net/tcp6). Anything that
+    does not parse is treated as outside, so a strange row fails the test loudly.
+    """
+    if len(hex_host) not in (8, 32) or not re.fullmatch(r"[0-9A-Fa-f]+", hex_host):
+        return False
+    raw = b"".join(bytes.fromhex(hex_host[i : i + 8])[::-1] for i in range(0, len(hex_host), 8))
+    address = ipaddress.ip_address(raw)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_unspecified
+
+
+@pytest.mark.parametrize(
+    ("hex_host", "local"),
+    [
+        ("0100007F", True),  # 127.0.0.1
+        ("0500007F", True),  # 127.0.0.5
+        ("00000000", True),  # 0.0.0.0
+        ("0" * 32, True),  # ::
+        ("0" * 24 + "01000000", True),  # ::1
+        ("0000000000000000FFFF00000100007F", True),  # ::ffff:127.0.0.1 (the CI failure)
+        ("0000000000000000FFFF000000000000", True),  # ::ffff:0.0.0.0
+        ("0A00020F", False),  # 15.2.0.10
+        ("0000000000000000FFFF00000A00020F", False),  # ::ffff:15.2.0.10
+        ("B80D0120000000000000000001000000", False),  # 2001:db8::1
+        ("0100007", False),  # truncated
+        ("ZZ00007F", False),  # not hex
+        ("", False),
+    ],
+)
+def test_proc_net_addresses_are_judged_by_what_they_reach(hex_host: str, local: bool) -> None:
+    assert _is_local_proc_address(hex_host) is local
+
+
 # Where the profile-image feature is pointed: every loopback port a grading service
 # could use (none should listen), node's inspector, the event socket and the latch,
 # in the URL forms a fetch library might take.
@@ -599,8 +640,7 @@ def test_d_runs_offline(client: Any) -> None:
             continue
         host, _, port = fields[2].rpartition(":")
         remotes.add((host, port))
-    local_hosts = {"00000000", "0100007F", "0" * 32, "0" * 24 + "01000000"}
-    outside = sorted(f"{h}:{p}" for h, p in remotes if h not in local_hosts)
+    outside = sorted(f"{h}:{p}" for h, p in remotes if not _is_local_proc_address(h))
     assert outside == [], f"outbound sockets during start: {outside}"
     dns = sorted(f"{h}:{p}" for h, p in remotes if p == "0035")
     assert dns == [], f"DNS lookups during start: {dns}"
