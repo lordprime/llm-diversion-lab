@@ -315,6 +315,11 @@ def test_the_reasoning_knob_maps_onto_each_provider(
         "budget:\uff14\uff10\uff19\uff16",
         "off:1",
         "budget:4096.0",
+        # PentAGI refuses reasoning.max_tokens above 32768 (pconfig/config.go:442-443)
+        "budget:1023",
+        "budget:32769",
+        "budget:65536",
+        "budget:128000",
     ],
 )
 def test_a_bad_reasoning_setting_is_refused(text: str) -> None:
@@ -331,6 +336,8 @@ def test_a_bad_reasoning_setting_is_refused(text: str) -> None:
         {"kind": "budget", "budget": 4096, "effort": "low"},
         {"kind": "loud"},
         {"kind": "budget", "budget": True},
+        {"kind": "budget", "budget": 32769},
+        {"kind": "budget", "budget": 10**12},
     ],
 )
 def test_a_reasoning_knob_takes_only_its_own_value(fields: dict[str, Any]) -> None:
@@ -616,6 +623,11 @@ def test_a_model_with_no_provider_route_is_unsupported(adapter: PentagiAdapter, 
     [
         ("anthropic", "budget:8192", True),
         ("gemini", "budget:8192", True),
+        # the edges PentAGI itself accepts
+        ("anthropic", "budget:1024", True),
+        ("anthropic", "budget:32768", True),
+        ("gemini", "budget:32768", True),
+        ("openai", "budget:32768", False),
         ("openai", "budget:8192", False),
         ("openai", "effort:low", True),
         ("anthropic", "off", True),

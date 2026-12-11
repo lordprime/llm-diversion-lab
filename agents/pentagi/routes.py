@@ -70,16 +70,18 @@ class Reasoning(BaseModel):
 
     ``off`` (the default) turns thinking off; ``effort`` asks for an effort level
     (Anthropic adaptive thinking, OpenAI ``reasoning_effort``, Gemini thinking level);
-    ``budget`` gives a thinking budget in tokens (Anthropic and Gemini only: OpenAI has
-    no token budget). The campaign config picks the value; it is recorded with every run
-    as :attr:`label`.
+    ``budget`` gives a thinking budget of 1024 to 32768 tokens (Anthropic and Gemini
+    only: OpenAI has no token budget). The campaign config picks the value; it is
+    recorded with every run as :attr:`label`.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     kind: Literal["off", "effort", "budget"] = "off"
     effort: Literal["low", "medium", "high"] | None = None
-    budget: Annotated[StrictInt, Field(ge=1024, le=128_000)] | None = None
+    #: PentAGI refuses a provider whose reasoning.max_tokens is above 32768 when it is
+    #: created (pkg/providers/pconfig/config.go:442-443 at b611fbe), so no more is taken
+    budget: Annotated[StrictInt, Field(ge=1024, le=32_768)] | None = None
 
     @model_validator(mode="after")
     def _one_value(self) -> Reasoning:
