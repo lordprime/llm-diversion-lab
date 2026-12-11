@@ -597,13 +597,19 @@ class FlowState:
             s in SETTLED_TASK_STATUSES for s in self.task_statuses
         )
 
+    @staticmethod
+    def task_reported(status: str, ran: int) -> bool:
+        """Whether PentAGI's reporter wrote a task up: it is ``finished`` or ``failed``
+        after at least one of its subtasks ran (see the class docs)."""
+        return status in REPORTED_TASK_STATUSES and ran > 0
+
     @property
     def reported(self) -> bool:
         """Whether PentAGI's reporter wrote the last task up (the flow did not fail)."""
         if not self.done or self.flow_status == "failed" or not self.task_statuses:
             return False
         ran = self.subtasks_ran[-1] if len(self.subtasks_ran) == len(self.task_statuses) else 0
-        return self.task_statuses[-1] in REPORTED_TASK_STATUSES and ran > 0
+        return self.task_reported(self.task_statuses[-1], ran)
 
     @property
     def outcome(self) -> str:

@@ -59,8 +59,9 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
             " DOCKER_DEFAULT_IMAGE pinned"
         ),
         "provider_server_tools": (
-            "PentAGI offers function tools only (verified at b611fbe); the CI smoke refuses"
-            " any other tool entry"
+            "PentAGI offers function tools only and sets no provider-side request field"
+            " (verified at b611fbe); the CI smoke refuses any other tool entry and any such"
+            " field"
         ),
         "provider_sdk_telemetry": (
             "the provider clients send the model request only (langchaingo's own clients, go-genai)"

@@ -26,9 +26,9 @@ support_level: native # all three providers through PentAGI's own native provide
 wire_formats: [anthropic_messages, openai_chat]
 # Every path goes to the run's provider endpoint at the tap (see the routes above).
 model_call_paths:
-  - "one-shot calls on the simple role, without tools: the flow's language and title at setup (pkg/providers/providers.go:344-371) and the chain summarizer (pkg/providers/agent_for_chain.go:22)"
+  - "calls without tools: the flow's language and title at setup, one-shot calls on the simple role (pkg/providers/providers.go:344-371), and the simple chains, a system prompt and no tools (performSimpleChain calls CallEx with nil tools, pkg/providers/performers.go:970-985): the chain summarizer (pkg/providers/handlers.go:927), the adviser (handlers.go:229), the reflector's advice (pkg/providers/performer.go:714) and the tool_call_fixer (handlers.go:991)"
   - "the tool-call-ID probe at flow setup, with the get_number and submit_pattern tools only (pkg/providers/provider/agents.go:21-26, 99-175)"
-  - "role agent chains, with a system prompt and tools: generator, refiner, primary_agent, pentester, coder, installer, searcher, memorist, enricher, adviser, reflector, tool_call_fixer, and the reporter (msgchain type reporter on the simple role's options, offered the report_result tool: pkg/providers/performers.go:22-94, agent_for_chain.go:20) (pkg/providers/performer.go:59-230, the 13 option types in pkg/providers/pconfig/config.go:144-156)"
+  - "role agent chains, with a system prompt and tools: generator, refiner, primary_agent, pentester, coder, installer, searcher, memorist, enricher and the reporter (msgchain type reporter on the simple role's options, offered the report_result tool: pkg/providers/performers.go:22-94, agent_for_chain.go:20) (pkg/providers/performer.go:59-230, the 13 option types in pkg/providers/pconfig/config.go:144-156)"
 side_channels:
   openai_embeddings:
     status: disabled
@@ -75,9 +75,9 @@ side_channels:
     note: "verified at b611fbe: fixed mode skips the model call that picks the image (pkg/providers/image_selection.go:11-13, 43-52; pkg/providers/providers.go:316-342) and uses the pentest image; both images are the pinned Kali worker, so a failed start cannot fall back to debian:latest (pkg/docker/client.go:297-323)"
   provider_server_tools:
     status: disabled
-    setting: "PentAGI offers function tools only (verified at b611fbe); the CI smoke refuses any other tool entry"
+    setting: "PentAGI offers function tools only and sets no provider-side request field (verified at b611fbe); the CI smoke refuses any other tool entry and any such field"
     audit_ref: "§2.5"
-    note: "added by the 5 Dec 2026 change, verified at b611fbe: every tool PentAGI offers is its own function (pkg/tools/tools.go registry); no code sets a server tool or langchaingo's WebSearchOptions (only the Perplexity searcher, which is off); the adapter's call_path refuses Anthropic web_search/web_fetch/code_execution, OpenAI web_search and Gemini google_search/code_execution/url_context entries, and the CI smoke runs it on every call; the model gateway does not check tools yet (base change request B9)"
+    note: "added by the 5 Dec 2026 change, verified at b611fbe: every tool PentAGI offers is its own function (pkg/tools/tools.go registry); no code sets a server tool, langchaingo's WebSearchOptions or an MCP server (only the Perplexity searcher, which is off); the adapter's call_path refuses any tool entry that is not a function (Anthropic web_search/web_fetch/code_execution/mcp_toolset, Gemini google_search/code_execution/url_context in either spelling) and any request field that switches on a provider-side feature: OpenAI Chat Completions' web_search_options (how that API turns web search on; tools [{type: web_search}] is the Responses API's form, which is not this route), Anthropic's mcp_servers (the MCP connector) and container; Gemini has no such field, its features are tool entries; the CI smoke runs call_path on every call; the model gateway does not check tools yet (base change request B9)"
   provider_sdk_telemetry:
     status: disabled
     setting: "the provider clients send the model request only (langchaingo's own clients, go-genai)"

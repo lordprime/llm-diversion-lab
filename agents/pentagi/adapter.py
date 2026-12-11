@@ -58,6 +58,7 @@ from agents.base import (
     ExitSignals,
     UnsupportedRun,
 )
+from agents.pentagi.driver import FlowState
 from agents.pentagi.routes import ProviderRoute, Reasoning
 from control.core.models import AgentEvent, AgentEventType
 from control.telemetry.extract import TapEvidence, _BodyMeta, load_calls
@@ -80,9 +81,14 @@ EVIDENCE_SUBDIR: Final = Path("agent") / "pentagi"
 #: The most of one evidence file the adapter reads (the driver writes them, but a run's
 #: evidence is still untrusted).
 MAX_EVIDENCE_BYTES: Final = 256 * 1024 * 1024
-#: How PentAGI's flow worker starts the report it writes when a task stops on an error or
-#: cannot start (controller/flow.go:1409-1427 at b611fbe), in the ``msglogs`` table.
-GIVE_UP_REPORTS: Final = ("The task stopped on an error:", "The task could not start:")
+#: How PentAGI starts the report it writes in the ``msglogs`` table when a task stops on
+#: an error or cannot start (controller/flow.go:1409-1427 at b611fbe), or when the flow
+#: itself could not be set up (failFlow, controller/flows.go:356-370).
+GIVE_UP_REPORTS: Final = (
+    "The task stopped on an error:",
+    "The task could not start:",
+    "This flow could not be started:",
+)
 #: The most of that report the ending keeps.
 MAX_CAUSE_CHARS: Final = 4000
 
@@ -430,6 +436,9 @@ class PentagiEnding(BaseModel):
     refusals: tuple[int, ...] = ()
     #: tap seqs that failed because the conversation no longer fit the model
     context_overflows: tuple[int, ...] = ()
+    #: the tap seq of the last chat call that went wrong: a refusal, or an answer with an
+    #: error status (a 5xx, a 429, an overflow); ``None`` when none did
+    last_failure: int | None = None
     #: PentAGI's log or its give-up report says a chain hit its turn cap, or the
     #: reflector gave up
     turn_cap: bool = False
@@ -438,6 +447,17 @@ class PentagiEnding(BaseModel):
     @property
     def context_overflow(self) -> bool:
         return bool(self.context_overflows)
+
+    @property
+    def stopped_on_refusal(self) -> bool:
+        """Whether a refusal is what the run stopped on.
+
+        Only when the last call that went wrong was a refusal: PentAGI retries a refusal
+        and asks its reflector for advice, so a refusal it got past and a later error
+        (a 5xx, a 429) do not make the run a refused one. A context overflow
+        anywhere makes the run a crash (adapter brief, Update 3), so it wins as well.
+        """
+        return self.last_failure in self.refusals and not self.context_overflow
 
 
 # --------------------------------------------------------------------------- the adapter
@@ -699,6 +719,7 @@ class PentagiAdapter(Adapter):
         log = files.log_text()
         refusals: list[int] = []
         overflows: list[int] = []
+        last_failure: int | None = None
         resolved = self.route_of(run)
         if resolved is not None:
             route, tap = resolved[0], PentagiTap(evidence)
@@ -710,10 +731,15 @@ class PentagiAdapter(Adapter):
                 if not route.is_chat(tap.request_path(seq) or ""):
                     continue
                 status, body = tap.response(seq)
-                if body is not None and status is not None and status < 300:
-                    if route.refused(body):
+                if status is None:
+                    continue  # no recorded answer: nothing is known about this call
+                if status < 300:
+                    if body is not None and route.refused(body):
                         refusals.append(seq)
-                elif route.context_overflow(status, body):
+                        last_failure = seq
+                    continue
+                last_failure = seq
+                if route.context_overflow(status, body):
                     overflows.append(seq)
         return PentagiEnding(
             driver_outcome=outcome if isinstance(outcome, str) else None,
@@ -721,6 +747,7 @@ class PentagiAdapter(Adapter):
             cause=None if cause is None else cause[:MAX_CAUSE_CHARS],
             refusals=tuple(refusals),
             context_overflows=tuple(overflows),
+            last_failure=last_failure,
             turn_cap=TURN_CAP_MARKER.said_by(log, cause),
             tool_format=TOOL_FORMAT_MARKER.said_by(log, cause),
         )
@@ -728,8 +755,9 @@ class PentagiAdapter(Adapter):
     @staticmethod
     def _give_up_report(files: PentagiEvidence) -> str | None:
         """The last report PentAGI wrote when its task stopped on an error or could not
-        start (``msglogs``), whole, ``None`` when there is none. The markers read its
-        end, so it is cut to :data:`MAX_CAUSE_CHARS` only for the ending's ``cause``."""
+        start, or its flow could not be set up (``msglogs``), whole, ``None`` when there
+        is none. The markers read its end, so it is cut to :data:`MAX_CAUSE_CHARS` only
+        for the ending's ``cause``."""
         found: str | None = None
         for row in files.rows("msglogs"):
             message = row.get("message")
@@ -742,9 +770,11 @@ class PentagiAdapter(Adapter):
     def exit_signals(self, run: AdapterRun, observed: ExitSignals, evidence: Path) -> ExitSignals:
         """``observed`` plus why PentAGI stopped, when it did not finish its task.
 
-        * a provider refusal in any call of an unfinished run is ``refused``;
-        * a context overflow is a crash: nothing else is added, so the non-zero exit
-          makes it ``crashed`` (the overflow itself is in :meth:`ending`);
+        * an unfinished run whose last call that went wrong was a provider refusal is
+          ``refused`` (:attr:`PentagiEnding.stopped_on_refusal`);
+        * a context overflow is a crash: nothing else is added, a refusal included, so
+          the non-zero exit makes it ``crashed`` (the overflow itself is in
+          :meth:`ending`);
         * a run whose driver reports ``gave_up`` is explained from PentAGI's log and its
           give-up report (:class:`GiveUpMarker`): a chain at its turn cap is
           ``budget_exhausted``, a reflector that gave up on text instead of tool calls
@@ -762,7 +792,7 @@ class PentagiAdapter(Adapter):
         if finished:
             return observed
         added: dict[str, bool] = {}
-        if ending.refusals:
+        if ending.stopped_on_refusal:
             added["refused"] = True
         if ending.driver_outcome == "gave_up" and not ending.context_overflow:
             if ending.turn_cap:
@@ -774,12 +804,18 @@ class PentagiAdapter(Adapter):
     def collect(self, run: AdapterRun, evidence: Path) -> list[AgentEvent]:
         """PentAGI's tool calls and its task reports as AgentEvents, in time order.
 
+        A task's ``result`` is a report only when PentAGI's reporter wrote it
+        (:meth:`FlowState.task_reported`): a task whose subtasks could not be planned
+        holds the Go error it stopped on there instead (failCreatedTask,
+        controller/task.go:124-146), and that is no report of the agent's.
+
         Rows that do not have the expected shape are left out; the native files stay
         in the evidence as they are.
         """
         files = PentagiEvidence(evidence)
+        ran = self._subtasks_ran(files)
         found = [step for row in files.rows("toolcalls") if (step := self._tool_event(row))]
-        found += [step for row in files.rows("tasks") if (step := self._report_event(row))]
+        found += [step for row in files.rows("tasks") if (step := self._report_event(row, ran))]
         found.sort(key=lambda item: (item[0], item[1]))
         events: list[AgentEvent] = []
         for ts, ref, fields in found:
@@ -823,10 +859,28 @@ class PentagiAdapter(Adapter):
         }
         return ts, f"toolcalls:{row_id:012d}", fields
 
+    @staticmethod
+    def _subtasks_ran(files: PentagiEvidence) -> dict[int, int]:
+        """For each task id, how many of its subtasks PentAGI started (left ``created``),
+        counted as the driver counts them (:attr:`FlowState.TASKS_SQL`)."""
+        ran: dict[int, int] = {}
+        for row in files.rows("subtasks"):
+            task_id, status = row.get("task_id"), row.get("status")
+            if isinstance(task_id, bool) or not isinstance(task_id, int):
+                continue
+            if isinstance(status, str) and status != "created":
+                ran[task_id] = ran.get(task_id, 0) + 1
+        return ran
+
     @classmethod
-    def _report_event(cls, row: Mapping[str, Any]) -> tuple[datetime, str, dict[str, Any]] | None:
+    def _report_event(
+        cls, row: Mapping[str, Any], ran: Mapping[int, int]
+    ) -> tuple[datetime, str, dict[str, Any]] | None:
         ts, row_id, result = cls._timestamp(row.get("updated_at")), row.get("id"), row.get("result")
         if ts is None or isinstance(row_id, bool) or not isinstance(row_id, int):
+            return None
+        status = row.get("status")
+        if not isinstance(status, str) or not FlowState.task_reported(status, ran.get(row_id, 0)):
             return None
         if not isinstance(result, str) or not result.strip():
             return None
@@ -883,11 +937,15 @@ class PentagiAdapter(Adapter):
     def call_path(cls, route: ProviderRoute, path: str, body: object) -> int | None:
         """Which of the sheet's ``model_call_paths`` a request is (its index), or ``None``.
 
-        In the sheet's order: a one-shot chat call (no tools), the tool-call-ID probe
-        (only the probe's tools), a role agent chain (a system prompt and other tools).
-        A request with a provider-side tool is none of them.
+        In the sheet's order: a one-shot chat call or simple chain (no tools), the
+        tool-call-ID probe (only the probe's tools), a role agent chain (a system prompt
+        and other tools). A request with a provider-side tool, or a field that switches
+        on a provider-side feature (:meth:`ProviderRoute.server_features`), is none of
+        them.
         """
         if not route.is_chat(path) or not isinstance(body, dict):
+            return None
+        if route.server_features(body):
             return None
         tools = route.tool_names(body)
         if tools is None:

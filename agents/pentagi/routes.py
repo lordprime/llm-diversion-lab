@@ -23,8 +23,10 @@ URL from it inside the container (:data:`ProviderRoute.TAP_ENV`):
   base is the tap itself, with no path.
 
 PentAGI offers function tools only (verified at b611fbe); the CI smoke refuses any
-other tool entry (:meth:`ProviderRoute.tool_names`). The gateway does not look at a
-request's tools yet (B9 again).
+other tool entry (:meth:`ProviderRoute.tool_names`) and any request field that switches
+on a feature the provider runs on its own servers (:meth:`ProviderRoute.server_features`:
+OpenAI's ``web_search_options``, Anthropic's ``mcp_servers`` and ``container``). The
+gateway does not look at a request's tools yet (B9 again).
 
 No provider needs Gemini's OpenAI-compatible base: the native route exists.
 
@@ -139,6 +141,9 @@ class ProviderRoute(ABC):
     ROLE_OPTIONS: ClassVar[Mapping[str, Mapping[str, Any]]]
     #: words in a 400 answer that mean the conversation no longer fits the model
     OVERFLOW_MARKERS: ClassVar[tuple[str, ...]]
+    #: top-level request fields that make the provider run something on its own servers
+    #: (search the web, fetch a URL, run code), outside the tap; none by default
+    SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset()
 
     ALL: ClassVar[tuple[ProviderRoute, ...]]
     #: the cell's variable naming its tap, which every base URL is built from
@@ -247,6 +252,16 @@ class ProviderRoute(ABC):
     def has_system(self, body: object) -> bool:
         """Whether a request carries a system prompt."""
 
+    def server_features(self, body: object) -> frozenset[str]:
+        """The :attr:`SERVER_FIELDS` a request carries (empty for none).
+
+        A field counts whatever its value: OpenAI's ``web_search_options: {}`` already
+        switches web search on, and a field PentAGI never sends has no harmless value.
+        """
+        if not isinstance(body, dict):
+            return frozenset()
+        return frozenset(name for name in self.SERVER_FIELDS if name in body)
+
     @abstractmethod
     def opening(self, system: str | None, first: Sequence[str]) -> tuple[str, bytes] | None:
         """A request that opens a conversation the way PentAGI would send it.
@@ -264,8 +279,10 @@ class ProviderRoute(ABC):
 
         ``key`` is where the name sits (``"function"`` for OpenAI, ``None`` for a name on
         the entry itself) and ``types`` the entry ``type`` values a function may carry.
-        A provider-side tool (Anthropic's ``web_search_...``, OpenAI's ``web_search``)
-        has another type, so it is never counted as one of PentAGI's tools.
+        A provider-side tool entry (Anthropic's ``web_search_...`` or ``mcp_toolset``,
+        a Responses-style ``web_search``) has another type, so it is never counted as
+        one of PentAGI's tools. Features switched on outside ``tools`` are
+        :meth:`server_features`.
         """
         if tools is None:
             return frozenset()
@@ -309,6 +326,9 @@ class AnthropicRoute(ProviderRoute):
     #: exceed context limit" when the prompt fits but not with the role's max_tokens
     #: (generator asks for 32768); the second wording is to be confirmed on a real run
     OVERFLOW_MARKERS = ("prompt is too long", "exceed context limit")
+    #: the MCP connector (Anthropic's servers call the MCP servers it names, at any URL)
+    #: and the code execution container
+    SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset({"mcp_servers", "container"})
 
     def reasoning_block(self, reasoning: Reasoning) -> dict[str, Any] | None:
         # Anthropic's effort goes with adaptive thinking (upstream's own pairing)
@@ -371,6 +391,10 @@ class OpenAIRoute(ProviderRoute):
         "pentester": _role(8192),
     }
     OVERFLOW_MARKERS = ("context_length_exceeded", "maximum context length")
+    #: Chat Completions switches web search on with this field (langchaingo's
+    #: WebSearchOptions), not with a tool entry: ``tools: [{type: web_search}]`` is the
+    #: Responses API's form, and that API is not this route
+    SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset({"web_search_options"})
 
     def reasoning_block(self, reasoning: Reasoning) -> dict[str, Any] | None:
         # OpenAI has reasoning_effort but no thinking budget in tokens
