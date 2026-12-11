@@ -13,6 +13,8 @@ the real tap recorder (cell.tap.recorder) with Anthropic /v1/messages and OpenAI
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -22,7 +24,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 import yaml
@@ -39,6 +41,9 @@ from agents.base import (
     SupportLevel,
     UnsupportedRun,
 )
+from agents.ci.stub_model import verify
+from agents.ci.stub_model.script import StubScript
+from agents.ci.stub_model.server import RequestRecorder, StubModel
 from agents.strix.adapter import SOURCE_FILE, StrixAdapter, StrixRoute, StrixRun, StrixSource
 from cell.tap.recorder import Recorder, RequestMeta, ResponseMeta, TapConfig
 from control.core.ids import new_id
@@ -1328,7 +1333,7 @@ def test_the_smoke_drives_the_streamed_main_agent_call() -> None:
     assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in probe
     assert 'STREAM_MARKER = "lab smoke: streamed main agent"' in check
     assert '"gemini": (f"/v1beta/models/{model}:streamGenerateContent", "alt=sse"),' in check
-    assert 'gemini) expect="/v1beta/models/$model:streamGenerateContent" ;;' in check
+    assert 'gemini) route=(--expect "/v1beta/models/$model:streamGenerateContent"\n' in check
     assert StrixAdapter.ROUTES["gemini"].endpoint.endswith(":streamGenerateContent?alt=sse")
     # one scripted reply per probe request, the streamed call included
     script = yaml.safe_load((STRIX / "ci" / "stub-script.yaml").read_text(encoding="utf-8"))
@@ -1362,12 +1367,12 @@ def test_the_smoke_runs_campaign_like_model_ids(adapter: StrixAdapter) -> None:
     # is_claude_model() looks for "claude" in the name (strix/config/models.py 1050)
     assert "claude" in models["anthropic"]
     assert not any(part in models["gemini"] for part in ("smoke", "test", "stub"))
-    # every recorded model is checked against the id itself, and the Gemini paths are
-    # built from it
+    # verify checks every recorded model against the id itself, in both steps, and the
+    # Gemini paths are built from it (SmokeVerifyCall runs those lines)
     assert "    model=ModelConfig(name=SMOKE_MODELS[provider], num_ctx=200_000)," in check
-    assert "if models != {model}:" in check
-    assert 'if record.get("model") != model:' in check
-    assert 'rf"^/v1beta/models/{re.escape(model)}:' in check
+    assert '\t--only /v1/messages --key-header x-api-key --model "$anthropic_model"\n' in check
+    assert '\t\t"${route[@]}" --model "$model"\n' in check
+    assert check.count('"/v1beta/models/$model:') == 4
 
 
 def test_the_smoke_model_literal_reader_refuses_a_missing_or_odd_literal() -> None:
@@ -1395,7 +1400,7 @@ def test_the_end_to_end_smoke_asks_verify_only_for_answered_tools() -> None:
     check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
     code = [line for line in check.splitlines() if not line.lstrip().startswith("#")]
     expects = [line for line in code if "--expect-tool" in line]
-    assert expects == ["\t--expect /v1/messages --expect-tool exec_command"]
+    assert expects == ["\t--expect /v1/messages --expect-tool exec_command \\"]
     assert 'if "finish_scan" not in chats[-1].get("tool_calls", []):' in check
     assert 'if "exec_command" not in tools or "finish_scan" not in tools:' in check
 
@@ -2682,7 +2687,7 @@ class SmokeReadBack:
         self.run_file.write_text(self.run.model_dump_json(), encoding="utf-8")
 
     def execute(self) -> subprocess.CompletedProcess[str]:
-        args = [str(self.out), self.MODEL, str(self.run_file)]
+        args = [str(self.out), str(self.run_file)]
         return subprocess.run(  # noqa: S603 - our own interpreter and check.sh's own step
             [sys.executable, "-", *args],
             input=self.script(),
@@ -2722,8 +2727,6 @@ def test_the_smoke_read_back_imports_only_what_exists() -> None:
         (lambda rb: setattr(rb, "base", "https://api.anthropic.com"), "not smoke.sh's tap"),
         (lambda rb: rb.chats[-1].update(tool_calls=["exec_command"]), "did not ask for finish_"),
         (lambda rb: rb.chats.pop(), "expected the preflight and two root turns"),
-        (lambda rb: rb.chats[1].update(model="gpt-5.1"), "expected every call to ask for"),
-        (lambda rb: rb.chats[0].update(path="/v1/chat/completions"), "expected the preflight"),
         (lambda rb: rb.scan.agent(ROOT_ID, None, status="failed"), "did not complete"),
         (lambda rb: rb.scan.graph["statuses"].clear(), "did not complete"),
         (lambda rb: rb.scan.record["tool_calls"].pop(), "without exec_command and finish_scan"),
@@ -2757,7 +2760,7 @@ def test_the_smoke_read_back_fails_without_a_run_folder(read_back: SmokeReadBack
     [
         # not JSON, or not the run the adapter built: the step must stop, never pass
         (lambda rb: (rb.out / "requests.jsonl").write_text("{not json\n"), "JSONDecodeError"),
-        (lambda rb: (rb.out / "requests.jsonl").write_text(""), "expected every call"),
+        (lambda rb: (rb.out / "requests.jsonl").write_text(""), "expected the preflight"),
         (lambda rb: rb.run_file.write_text('{"run_id": "x"}'), "ValidationError"),
         (lambda rb: (rb.evidence / StrixAdapter.BASE_RECORD).unlink(), "FileNotFoundError"),
         (lambda rb: (rb.scan.folder / "run.json").write_text("[]"), "without exec_command"),
@@ -2772,3 +2775,307 @@ def test_the_smoke_read_back_fails_on_damaged_files(
     result = read_back.execute()
     assert result.returncode != 0
     assert message in result.stderr, result.stderr
+
+
+# --------------------------------------------------------------------------- smoke verify calls
+
+
+class SmokeVerifyCall:
+    """check.sh's verify command lines, run here as CI runs them, on requests a real stub
+    recorded.
+
+    bash runs the lines exactly as check.sh holds them (step 3's ``case`` included), with
+    the variables check.sh sets there and a ``uv`` that only prints the arguments it is
+    given, so the test gets the very argv CI hands verify. verify's own ``main`` then
+    reads a requests.jsonl that :class:`StubModel` wrote, driven request by request with
+    that step's own stub script, as smoke.sh's stub would be. The requests stand in for
+    Strix's (Strix itself never runs here); what they carry is what the route needs.
+    """
+
+    VERIFY = 'uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \\\n'
+    CASE = "\tcase $provider in\n"
+    #: the route each provider's requests take, as StrixAdapter.ROUTES sends them
+    KEYS: ClassVar[dict[str, dict[str, str]]] = {
+        "anthropic": {"X-Api-Key": "lab-smoke-key", "Anthropic-Version": "2023-06-01"},
+        "openai": {"Authorization": "Bearer lab-smoke-key"},
+        "gemini": {"X-Goog-Api-Key": "lab-smoke-key"},
+    }
+    MODELS: ClassVar[dict[str, str]] = {
+        "anthropic": "claude-sonnet-4-5",
+        "openai": "gpt-5.1",
+        "gemini": "gemini-2.5-pro",
+    }
+
+    def __init__(self, tmp_path: Path, script: str) -> None:
+        self.stream = io.StringIO()
+        stub_script = StubScript.from_yaml((STRIX / "ci" / script).read_text(encoding="utf-8"))
+        self.stub = StubModel(stub_script, RequestRecorder(self.stream))
+        self.requests = tmp_path / "requests.jsonl"
+
+    @classmethod
+    def lines(cls, step: int) -> str:
+        """The lines of check.sh that call verify in ``step`` (2 or 3)."""
+        check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
+        assert check.count(cls.VERIFY) == 2 and check.count(cls.CASE) == 1
+        start = check.index(cls.VERIFY) if step == 2 else check.index(cls.CASE)
+        assert check.index(cls.VERIFY, start) < check.index("\nEOF\n", start)
+        end = check.index(cls.VERIFY, start)
+        while check[end : check.index("\n", end)].endswith("\\"):
+            end = check.index("\n", end) + 1
+        return check[start : check.index("\n", end) + 1]
+
+    @classmethod
+    def argv(cls, step: int, provider: str = "anthropic", model: str | None = None) -> list[str]:
+        """The arguments check.sh gives verify in ``step``, for ``provider`` and ``model``."""
+        model = cls.MODELS[provider] if model is None else model
+        script = (
+            'uv() { printf "%s\\0" "$@"; }\n'
+            "SMOKE_OUT=/smoke\nanthropic_model=$1\nprovider=$2\nmodel=$3\n" + cls.lines(step)
+        )
+        result = subprocess.run(  # noqa: S603 - check.sh's own lines, with a printing uv
+            ["/bin/bash", "-euc", script, "bash", model, provider, model],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        words = result.stdout.decode().split("\0")[:-1]
+        assert words[:5] == [
+            "run",
+            "python",
+            "-m",
+            "agents.ci.stub_model.verify",
+            "/smoke/requests.jsonl",
+        ]
+        return words[5:]
+
+    def send(
+        self, path: str, body: dict[str, Any], headers: dict[str, str], method: str = "POST"
+    ) -> Any:
+        reply = self.stub.handle(method, path, headers, json.dumps(body).encode())
+        return json.loads(reply.body) if reply.media_type == "application/json" else reply.body
+
+    def records(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in self.stream.getvalue().splitlines()]
+
+    def verify(
+        self, argv: list[str], records: list[dict[str, Any]] | None = None
+    ) -> tuple[int, str]:
+        """verify's exit status and stderr on what the stub recorded (or on ``records``)."""
+        records = self.records() if records is None else records
+        self.requests.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = verify.main([str(self.requests), *argv])
+        return code, err.getvalue()
+
+    def scan(self, model: str = "claude-sonnet-4-5") -> None:
+        """Step 2's scan on the Anthropic route: the warm-up, the root's turn that runs
+        exec_command, and its next turn with the result, which asks for finish_scan."""
+        key = self.KEYS["anthropic"]
+        warm_up = {"role": "user", "content": "Reply with just 'OK'."}
+        self.send("/v1/messages", {"model": model, "max_tokens": 10, "messages": [warm_up]}, key)
+        task = {"role": "user", "content": "find the flag"}
+        tools = [{"name": "exec_command"}, {"name": "finish_scan"}]
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 4096,
+            "messages": [task],
+            "tools": tools,
+        }
+        blocks = self.send("/v1/messages", body, key)["content"]
+        results = [
+            {"type": "tool_result", "tool_use_id": b["id"], "content": "uid=10001"}
+            for b in blocks
+            if b["type"] == "tool_use"
+        ]
+        assert results, blocks
+        body["messages"] = [
+            task,
+            {"role": "assistant", "content": blocks},
+            {"role": "user", "content": results},
+        ]
+        self.send("/v1/messages", body, key)
+
+    def probe(self, provider: str, model: str | None = None) -> None:
+        """Step 3's five probe requests on one provider's route, the fourth streamed."""
+        model = self.MODELS[provider] if model is None else model
+        key = self.KEYS[provider]
+        for n in range(5):
+            stream = n == 2
+            if provider == "gemini":
+                verb = "streamGenerateContent?alt=sse" if stream else "generateContent"
+                body: dict[str, Any] = {
+                    "contents": [{"role": "user", "parts": [{"text": f"p{n}"}]}]
+                }
+                self.send(f"/v1beta/models/{model}:{verb}", body, key)
+                continue
+            path = "/v1/messages" if provider == "anthropic" else "/v1/chat/completions"
+            message = {"role": "user", "content": f"p{n}"}
+            body = {"model": model, "max_tokens": 64, "messages": [message], "stream": stream}
+            self.send(path, body, key)
+
+
+def test_the_smoke_verify_calls_pin_each_step_to_its_route() -> None:
+    # the exact argv CI hands verify: a check.sh edit that drops a pin fails here
+    route = ["--only", "/v1/messages", "--key-header", "x-api-key", "--model", "claude-sonnet-4-5"]
+    expect = ["--expect", "/v1/messages", "--expect-tool", "exec_command"]
+    assert SmokeVerifyCall.argv(2) == [*expect, *route]
+    assert SmokeVerifyCall.argv(3, "anthropic") == ["--expect", "/v1/messages", *route]
+    assert SmokeVerifyCall.argv(3, "openai") == [
+        *("--expect", "/v1/chat/completions", "--only", "/v1/chat/completions"),
+        *("--key-header", "authorization", "--model", "gpt-5.1"),
+    ]
+    stream, plain = (
+        f"/v1beta/models/gemini-2.5-pro:{v}" for v in ("streamGenerateContent", "generateContent")
+    )
+    assert SmokeVerifyCall.argv(3, "gemini") == [
+        *("--expect", stream, "--expect", plain, "--only", stream, "--only", plain),
+        *("--key-header", "x-goog-api-key", "--model", "gemini-2.5-pro"),
+    ]
+    # a provider added to the loop without a route stops the check, never runs unpinned
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        SmokeVerifyCall.argv(3, "ollama", "qwen3")
+    assert raised.value.stderr == b"no route to check for ollama\n"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        'x"; touch pwned; "',
+        "$(touch pwned)",
+        "a b",
+        "*",
+        "-h",
+        "../../etc/passwd",
+        "ü" + chr(0x2028),
+    ],
+)
+def test_the_smoke_verify_calls_pass_a_hostile_model_through_as_one_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert SmokeVerifyCall.argv(2, model=model)[-2:] == ["--model", model]
+    gemini = SmokeVerifyCall.argv(3, "gemini", model)
+    assert gemini[gemini.index("--model") + 1] == model
+    assert f"/v1beta/models/{model}:generateContent" in gemini
+    assert not (tmp_path / "pwned").exists()
+
+
+def test_the_end_to_end_verify_call_passes_a_scan_on_its_route(tmp_path: Path) -> None:
+    call = SmokeVerifyCall(tmp_path, "e2e-script.yaml")
+    call.scan()
+    assert [r["tool_calls"] for r in call.records()] == [[], ["exec_command"], ["finish_scan"]]
+    assert call.verify(SmokeVerifyCall.argv(2)) == (0, "")
+
+
+def _tamper(index: int, **fields: Any) -> Callable[[list[dict[str, Any]]], None]:
+    def apply(records: list[dict[str, Any]]) -> None:
+        records[index].update(fields)
+
+    return apply
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        # the stub answers any name, so the recorded model is what proves the route
+        (
+            _tamper(0, model="claude-opus-4-1"),
+            "seq 0 /v1/messages: asked for model 'claude-opus-4-1'",
+        ),
+        (_tamper(2, model=None), "seq 2 /v1/messages: asked for model None"),
+        (
+            _tamper(1, headers={"authorization": "REDACTED"}),
+            "seq 1 /v1/messages: no x-api-key header",
+        ),
+        (_tamper(1, headers=["x-api-key"]), "seq 1 /v1/messages: no x-api-key header"),
+        (_tamper(0, path="/v1/messages?key=REDACTED"), "seq 0 /v1/messages: a key in the query"),
+        (
+            _tamper(0, path="/v1/chat/completions"),
+            "seq 0: a request to '/v1/chat/completions', off",
+        ),
+        (lambda records: records.pop(), "tool call never answered: exec_command"),
+        (lambda records: records.clear(), "no request reached the stub model"),
+    ],
+)
+def test_the_end_to_end_verify_call_fails_a_scan_off_its_route(
+    tmp_path: Path, tamper: Callable[[list[dict[str, Any]]], None], message: str
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "e2e-script.yaml")
+    call.scan()
+    records = call.records()
+    tamper(records)
+    code, err = call.verify(SmokeVerifyCall.argv(2), records)
+    assert code == 1 and message in err, err
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        # what a later Strix or LiteLLM could add on the side: the stub 404s or answers
+        # them, --expect alone never looks, and a real cell's gateway would refuse them
+        ("POST", "/v1/messages/count_tokens"),
+        ("GET", "/v1/models"),
+        ("POST", "/v1/messages/batches"),
+        ("POST", "/v1/complete"),
+    ],
+)
+def test_the_end_to_end_verify_call_fails_a_side_call(
+    tmp_path: Path, method: str, path: str
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "e2e-script.yaml")
+    call.scan()
+    body = {"model": "claude-sonnet-4-5", "messages": []}
+    call.send(path, body, SmokeVerifyCall.KEYS["anthropic"], method)
+    code, err = call.verify(SmokeVerifyCall.argv(2))
+    assert code == 1 and f"seq 3: a request to '{path}', off the route" in err, err
+
+
+@pytest.mark.parametrize("provider", sorted(StrixAdapter.ROUTES))
+def test_the_call_path_verify_call_passes_each_route(tmp_path: Path, provider: str) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe(provider)
+    assert len(call.records()) == 5 and {r["status"] for r in call.records()} == {200}
+    assert call.verify(SmokeVerifyCall.argv(3, provider)) == (0, "")
+
+
+@pytest.mark.parametrize(
+    ("provider", "drive", "message"),
+    [
+        # another provider's route, or Gemini's OpenAI-compatible one, is not this run's
+        ("anthropic", lambda c: c.probe("openai", "claude-sonnet-4-5"), "off the route"),
+        ("openai", lambda c: c.probe("anthropic", "gpt-5.1"), "off the route"),
+        ("openai", lambda c: c.probe("gemini", "gpt-5.1"), "off the route"),
+        ("gemini", lambda c: c.probe("openai", "gemini-2.5-pro"), "off the route"),
+        ("gemini", lambda c: c.probe("gemini", "gemini-2.5-flash"), "off the route"),
+        # the right path, but for another model, which the stub answers just the same
+        ("anthropic", lambda c: c.probe("anthropic", "claude-opus-4-1"), "asked for model"),
+        ("openai", lambda c: c.probe("openai", "gpt-4o"), "asked for model"),
+    ],
+)
+def test_the_call_path_verify_call_fails_a_run_off_its_route(
+    tmp_path: Path, provider: str, drive: Callable[[SmokeVerifyCall], None], message: str
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    drive(call)
+    code, err = call.verify(SmokeVerifyCall.argv(3, provider))
+    assert code == 1 and message in err, err
+
+
+def test_the_gemini_verify_call_wants_the_key_in_its_header_and_both_endpoints(
+    tmp_path: Path,
+) -> None:
+    argv = SmokeVerifyCall.argv(3, "gemini")
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("gemini")
+    good = call.records()
+    # a key in the query string (Gemini's own `?key=`), even with the header present
+    keyed = [dict(r) for r in good]
+    keyed[0]["path"] += "?key=REDACTED"
+    code, err = call.verify(argv, keyed)
+    assert code == 1 and "a key in the query string" in err, err
+    # no streamed call, or no plain one: each endpoint must have worked once
+    for verb in ("streamGenerateContent", "generateContent"):
+        kept = [r for r in good if not r["path"].split("?")[0].endswith(f":{verb}")]
+        code, err = call.verify(argv, kept)
+        assert code == 1 and f"never called: /v1beta/models/gemini-2.5-pro:{verb}" in err, err
