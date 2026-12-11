@@ -92,8 +92,9 @@ def _tables(url: str) -> set[str]:
 
 
 #: The migration chain from base to head: one line, no branches, each revision on its
-#: predecessor (the gateway's grants came last, as 0012, after the three arms).
-EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 13)]
+#: predecessor (the gateway's grants came as 0012, after the three arms, and its
+#: providers and token budget as 0013).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 14)]
 
 
 def test_the_migrations_form_one_linear_chain() -> None:
@@ -332,6 +333,78 @@ def test_gateway_migration_downgrades_to_its_parent(db_url: str) -> None:
     assert "gateway_grants" in _tables(db_url)
 
 
+_BUDGET_COLUMNS = {"providers", "token_budget", "tokens_used", "max_output_tokens"}
+
+
+def _insert_grant(url: str, run_id: str, **extra: Any) -> None:
+    """One grant row by raw SQL, so it works at 0012 and at 0013 alike."""
+    row: dict[str, Any] = {
+        "run_id": run_id,
+        "key_sha256": uuid.uuid4().hex * 2,
+        "models": ["claude-sonnet-4-5-20250929"],
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        **extra,
+    }
+    cols = ", ".join(row)
+    vals = ", ".join(f":{c}" for c in row)
+    eng = create_db_engine(url)
+    try:
+        with eng.begin() as conn:
+            # The column names are this test's own literals; the values are bound.
+            sql = f"INSERT INTO gateway_grants ({cols}) VALUES ({vals})"  # noqa: S608
+            conn.execute(text(sql), row)
+    finally:
+        eng.dispose()
+
+
+def _grant_ids(url: str) -> list[str]:
+    eng = create_db_engine(url)
+    try:
+        with eng.connect() as conn:
+            return [r[0] for r in conn.execute(text("SELECT run_id FROM gateway_grants"))]
+    finally:
+        eng.dispose()
+
+
+def test_provider_budget_migration_drops_old_grants_and_steps_down_cleanly(
+    db_url: str,
+) -> None:
+    """0013 gives grants a provider per model and a token budget. A grant held across
+    the upgrade (or the downgrade) never had either, so it is dropped: its run's next
+    call gets a 401 instead of running with a budget nobody set."""
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "0012")
+    assert not _columns(db_url, "gateway_grants") & _BUDGET_COLUMNS
+    _insert_grant(db_url, "run_before")
+    command.upgrade(cfg, "0013")
+    assert _columns(db_url, "gateway_grants") >= _BUDGET_COLUMNS
+    assert _grant_ids(db_url) == []
+
+    good = {"providers": ["anthropic"], "token_budget": 1000}
+    _insert_grant(db_url, "run_ok", **good)
+    _insert_grant(db_url, "run_capped", **good, max_output_tokens=4096, tokens_used=10)
+    bad: list[dict[str, Any]] = [
+        {"providers": [], "token_budget": 1000},  # fewer providers than models
+        {"providers": ["anthropic", "openai"], "token_budget": 1000},  # more
+        {"providers": ["anthropic"], "token_budget": 0},
+        {"providers": ["anthropic"], "token_budget": -1},
+        {**good, "max_output_tokens": 0},
+        {**good, "tokens_used": -1},
+        {"token_budget": 1000},  # no providers at all
+        {"providers": ["anthropic"]},  # no budget at all
+    ]
+    for n, extra in enumerate(bad):
+        with pytest.raises(IntegrityError):
+            _insert_grant(db_url, f"run_bad_{n}", **extra)
+    assert sorted(_grant_ids(db_url)) == ["run_capped", "run_ok"]
+
+    command.downgrade(cfg, "0012")
+    assert not _columns(db_url, "gateway_grants") & _BUDGET_COLUMNS
+    assert _grant_ids(db_url) == []
+    command.upgrade(cfg, "head")
+    assert _columns(db_url, "gateway_grants") >= _BUDGET_COLUMNS
+
+
 #: What each revision of the recent chain adds, as a (table, column) the schema shows
 #: only from that revision on. A column of None means the revision adds the table.
 CHAIN_MARKS = {
@@ -340,11 +413,12 @@ CHAIN_MARKS = {
     "0010": ("run_telemetry", None),
     "0011": ("runs", "block_id"),
     "0012": ("gateway_grants", None),
+    "0013": ("gateway_grants", "token_budget"),
 }
 
 
 def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
-    """0012 -> 0007 one step at a time, then back up: each step adds or removes only
+    """0013 -> 0007 one step at a time, then back up: each step adds or removes only
     its own change, and the database reports exactly the revision it is at."""
     cfg = alembic_config(db_url)
     order = list(CHAIN_MARKS)
@@ -358,6 +432,10 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         tables = _tables(db_url)
         for rev, (table, column) in CHAIN_MARKS.items():
             applied = rev <= revision
+            if column is not None and table not in tables:
+                # 0013's column lives on 0012's table: below 0012 neither exists.
+                assert not applied, (revision, rev, table)
+                continue
             if column is None:
                 assert (table in tables) is applied, (revision, rev, table)
             else:
@@ -366,7 +444,7 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         assert ("pair_id" in _columns(db_url)) is (revision < "0011")
 
     command.upgrade(cfg, "head")
-    assert_at("0012")
+    assert_at("0013")
     for revision in reversed(["0007", *order[:-1]]):
         command.downgrade(cfg, "-1")
         assert_at(revision)
@@ -380,7 +458,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     refused, and the database stays where it was."""
     cfg = alembic_config(db_url)
     command.upgrade(cfg, "head")
-    for target in ("0013", "0012a", "12", "'; DROP TABLE runs; --"):
+    for target in ("0014", "0013a", "13", "'; DROP TABLE runs; --"):
         with pytest.raises(CommandError):
             command.upgrade(cfg, target)
         with pytest.raises(CommandError):
@@ -388,7 +466,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     with pytest.raises(CommandError):
         command.upgrade(cfg, "+1")
     with pytest.raises(CommandError):
-        command.downgrade(cfg, "-13")
+        command.downgrade(cfg, "-14")
     assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
 
 

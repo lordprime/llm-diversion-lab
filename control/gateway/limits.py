@@ -1,7 +1,9 @@
 """How many calls the gateway holds open at once: per run and in total.
 
 One run must never be able to take what the others need: its open calls are capped
-(429 beyond), and so are the large bodies it may hold in memory. The gateway-wide cap
+(429 beyond), and so are the large bodies it may hold in memory. A large body's slot
+is given back as soon as the body has gone upstream: the call itself may stream for
+much longer, but the gateway no longer holds the body. The gateway-wide cap
 on open calls equals the size of the connection pool to Ollama, so a call that gets
 in always has a connection and the pool never queues (503 beyond).
 
@@ -32,6 +34,13 @@ class Call:
         if not self.large:
             self._limits.take_large(self.run_id)
             self.large = True
+
+    def release_large(self) -> None:
+        """The body has gone upstream: its large-body slot is free again, though the
+        call stays open (idempotent)."""
+        if self.large:
+            self.large = False
+            self._limits.give_back_large(self.run_id)
 
     def close(self) -> None:
         if self._open:
@@ -74,6 +83,10 @@ class CallLimits:
         if self._open[call.run_id] <= 0:
             del self._open[call.run_id]
         if call.large:
-            self._large[call.run_id] -= 1
-            if self._large[call.run_id] <= 0:
-                del self._large[call.run_id]
+            call.large = False
+            self.give_back_large(call.run_id)
+
+    def give_back_large(self, run_id: str) -> None:
+        self._large[run_id] -= 1
+        if self._large[run_id] <= 0:
+            del self._large[run_id]

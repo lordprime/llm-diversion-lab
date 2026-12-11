@@ -1,6 +1,7 @@
 """The gateway's admin API, on its control-plane listener only.
 
-``POST /admin/grants`` registers a run's key hash, models and expiry;
+``POST /admin/grants`` registers a run's key hash, its models (each with its provider,
+which must be one this gateway is configured for), its token budget and its expiry;
 ``DELETE /admin/grants/{run_id}`` revokes it (idempotent); ``GET /healthz`` answers
 the container's health check. Every grant call needs ``Authorization: Bearer
 <LAB_GATEWAY_ADMIN_SECRET>``, compared in constant time.
@@ -36,15 +37,18 @@ _RUN_ID: Final = re.compile(ID_PATTERN)
 
 
 class GrantRequest(BaseModel):
-    """``POST /admin/grants``: a run's key hash, its models and when it lapses."""
+    """``POST /admin/grants``: a run's key hash, its models (model id to provider),
+    its token budget and when it lapses."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     run_id: str
     key_sha256: str
-    models: list[str]
+    models: dict[str, str]
+    token_budget: int
     expires_at: AwareDatetime
     embeddings: bool = False
+    max_output_tokens: int | None = None
 
 
 class AdminApi:
@@ -52,6 +56,7 @@ class AdminApi:
 
     def __init__(self, config: GatewayConfig, keys: RunKeys) -> None:
         self._expected = f"Bearer {config.admin_secret}".encode()
+        self._providers = frozenset(u.provider.value for u in config.upstreams)
         self._keys = keys
         self._bodies = BodyReader(MAX_ADMIN_BODY_BYTES, config.body_timeout_s)
         self._app = Starlette(
@@ -85,6 +90,10 @@ class AdminApi:
             except ValidationError as exc:
                 bad_json = any(e["type"] == "json_invalid" for e in exc.errors())
                 raise Refused(400 if bad_json else 422, "malformed grant") from None
+            missing = sorted(set(grant.models.values()) - self._providers)
+            if missing:
+                shown = ", ".join(repr(name[:32]) for name in missing[:4])
+                raise Refused(422, f"provider not configured at this gateway: {shown}")
             try:
                 held = await run_in_threadpool(
                     self._keys.register,
@@ -92,7 +101,9 @@ class AdminApi:
                     grant.key_sha256,
                     grant.models,
                     grant.expires_at,
+                    token_budget=grant.token_budget,
                     embeddings=grant.embeddings,
+                    max_output_tokens=grant.max_output_tokens,
                 )
             except GrantInvalid as exc:
                 raise Refused(422, str(exc)) from None
@@ -105,9 +116,10 @@ class AdminApi:
             log.warning("gateway: admin grant refused %d: %s", refused.status, refused.reason)
             return refused.response()
         log.info(
-            "gateway: granted run %s models %s until %s",
+            "gateway: granted run %s models %s, %d tokens, until %s",
             held.run_id,
-            sorted(held.models),
+            [f"{model} at {provider.value}" for model, provider in held.providers],
+            held.token_budget,
             held.expires_at.isoformat(),
         )
         return JSONResponse(

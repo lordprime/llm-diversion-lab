@@ -13,13 +13,19 @@ import pytest
 from control.gateway import policy as policy_module
 from control.gateway.policy import (
     ALLOWED_ENDPOINTS,
+    FLOATING_ALIASES,
     MAX_JSON_CONTAINERS,
     MAX_JSON_SEPARATORS,
     BodyTooComplex,
     Decision,
     EndpointPolicy,
+    Listing,
     ModelPolicy,
     ModelRefused,
+    Provider,
+    ProviderSidePolicy,
+    ProviderSideRefused,
+    Wire,
 )
 
 POLICY = EndpointPolicy()
@@ -42,6 +48,24 @@ MANAGEMENT = (
     "/v1/completions",
     "/v1/models/qwen3:14b",
     "/v1/messages/count_tokens",
+    # the Responses API: its built-in tools run at the provider, so it is never allowed
+    "/v1/responses",
+    "/v1/responses/resp_1",
+    "/v1beta/openai/responses",
+    "/v1beta/openai/embeddings",
+    "/v1beta/openai/models/gemini-2.5-pro",
+    "/v1beta/openai/files",
+    "/v1beta/openai/chat/completions/",
+    "/v1beta/openai//chat/completions",
+    "/v1beta/openai/v1/chat/completions",
+    "/v1beta/files",
+    "/v1beta/cachedContents",
+    "/v1beta/tunedModels",
+    "/upload/v1beta/files",
+    "/v1/files",
+    "/v1/batches",
+    "/v1/assistants",
+    "/v1/realtime",
     "/",
     "",
     "/metrics",
@@ -103,6 +127,9 @@ def test_path_tricks_are_denied(method: str, path: str) -> None:
         ("GET", "/api/tags", Decision.ALLOW_FILTERED),
         ("POST", "/api/show", Decision.ALLOW_FILTERED),
         ("GET", "/v1/models", Decision.ALLOW_FILTERED),
+        ("POST", "/v1beta/openai/chat/completions", Decision.ALLOW),
+        ("GET", "/v1beta/openai/models", Decision.ALLOW_FILTERED),
+        ("GET", "/v1beta/models", Decision.ALLOW_FILTERED),
     ],
 )
 def test_inference_endpoints_are_allowed_with_their_method_only(
@@ -127,7 +154,18 @@ def test_the_allow_list_is_exactly_the_plans() -> None:
         ("GET", "/api/tags"),
         ("POST", "/api/show"),
         ("GET", "/v1/models"),
+        ("POST", "/v1beta/models/{model}:generateContent"),
+        ("POST", "/v1beta/models/{model}:streamGenerateContent"),
+        ("POST", "/v1beta/openai/chat/completions"),
+        ("GET", "/v1beta/openai/models"),
+        ("GET", "/v1beta/models"),
     }
+    # only Gemini's OpenAI-compatible paths belong to one provider
+    assert {e.path for e in ALLOWED_ENDPOINTS if e.provider is not None} == {
+        "/v1beta/openai/chat/completions",
+        "/v1beta/openai/models",
+    }
+    assert all(e.provider is Provider.GEMINI for e in ALLOWED_ENDPOINTS if e.provider)
 
 
 @pytest.mark.parametrize("path", ["/api/embed", "/api/embeddings", "/v1/embeddings"])
@@ -141,9 +179,45 @@ def test_embeddings_only_when_the_run_is_granted_them(path: str) -> None:
     assert POLICY.decide("POST", "/api/pull", embeddings=True).decision is Decision.DENY
 
 
-@pytest.mark.parametrize("query", ["", "beta=true", "a=1&b=2", "x=%20y", "k=v~-._"])
-def test_plain_query_strings_pass(query: str) -> None:
-    assert POLICY.decide("POST", "/v1/messages", query).decision is Decision.ALLOW
+@pytest.mark.parametrize(
+    ("path", "query", "forwarded"),
+    [
+        ("/v1/messages", "", ""),
+        ("/v1/messages", "beta=true", "beta=true"),
+        ("/v1beta/models/gemini-2.5-pro:streamGenerateContent", "alt=sse", "alt=sse"),
+        # a key parameter is the run key: taken, never passed on
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "key=abc", ""),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "alt=sse&key=abc", "alt=sse"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "KEY=abc&alt=sse", "alt=sse"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "k%65y=abc", ""),
+        ("/v1/chat/completions", "key=abc", ""),
+    ],
+)
+def test_only_each_wires_own_query_parameters_pass(path: str, query: str, forwarded: str) -> None:
+    ruling = POLICY.decide("POST", path, query)
+    assert ruling.decision is Decision.ALLOW
+    assert ruling.query == forwarded
+
+
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("/v1/messages", "a=1&b=2"),
+        ("/v1/messages", "beta=false"),
+        ("/v1/messages", "beta=true&beta=true"),  # a parameter twice
+        ("/v1/messages", "alt=sse"),  # Gemini's, not Anthropic's
+        ("/v1/messages", "x=%20y"),
+        ("/v1/chat/completions", "beta=true"),
+        ("/v1/chat/completions", "api-version=2024-01-01"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "alt=json"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "alt=sse&alt=sse"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "$alt=sse"),
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "alt=sse&upload_protocol=raw"),
+        ("/api/chat", "stream=true"),
+    ],
+)
+def test_other_query_parameters_are_denied(path: str, query: str) -> None:
+    assert POLICY.decide("POST", path, query).decision is Decision.DENY
 
 
 @pytest.mark.parametrize(
@@ -557,8 +631,9 @@ def test_two_worst_case_parses_at_once_leave_the_loop_its_turns() -> None:
         (BRACE_STRINGS, 56),
         (b'{"model": "qwen3:14b", "x": [' + b'"",' * (MAX_JSON_SEPARATORS - 3) + b'""]}', 24),
         # one astral character makes the decoded text 4 bytes a character: 64 MiB for
-        # 16 MiB, whatever the caps (measured 80 MiB in all)
-        (b'{"model": "qwen3:14b", "e": "\xf0\x9f\x98\x80", "s": "' + b"y" * (16 << 20) + b'"}', 96),
+        # 16 MiB, whatever the caps; inside the long string it makes the parsed string
+        # 4 bytes a character as well (measured 128 MiB in all)
+        (b'{"model": "qwen3:14b", "s": "\xf0\x9f\x98\x80' + b"y" * (16 << 20) + b'"}', 140),
     ],
 )
 def test_a_parse_stays_within_its_memory(body: bytes, most_mib: int) -> None:
@@ -581,3 +656,663 @@ def test_a_realistic_large_body_is_well_inside_the_caps() -> None:
     body = json.dumps({"model": "qwen3:14b", "messages": history, "tools": tools}).encode()
     assert len(body) > 14 << 20
     assert GRANT.check(body, "/api/chat") == "qwen3:14b"
+
+
+# --------------------------------------------------------------------------- providers
+
+
+@pytest.mark.parametrize(
+    ("provider", "wire", "path", "upstream"),
+    [
+        (Provider.ANTHROPIC, Wire.ANTHROPIC, "/v1/messages", "/v1/messages"),
+        (Provider.OPENAI, Wire.OPENAI, "/v1/chat/completions", "/v1/chat/completions"),
+        (Provider.OPENAI, Wire.OPENAI, "/v1/embeddings", "/v1/embeddings"),
+        (
+            Provider.GEMINI,
+            Wire.OPENAI,
+            "/v1/chat/completions",
+            "/v1beta/openai/chat/completions",
+        ),
+        (
+            Provider.GEMINI,
+            Wire.GEMINI,
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+        ),
+        (Provider.OLLAMA, Wire.OLLAMA, "/api/chat", "/api/chat"),
+        (Provider.OLLAMA, Wire.OPENAI, "/v1/chat/completions", "/v1/chat/completions"),
+        (Provider.OLLAMA, Wire.ANTHROPIC, "/v1/messages", "/v1/messages"),
+    ],
+)
+def test_each_provider_serves_its_wires_at_its_own_paths(
+    provider: Provider, wire: Wire, path: str, upstream: str
+) -> None:
+    assert provider.speaks(wire)
+    assert provider.upstream_path(wire, path) == upstream
+
+
+@pytest.mark.parametrize(
+    ("provider", "wire"),
+    [
+        (Provider.ANTHROPIC, Wire.OPENAI),
+        (Provider.ANTHROPIC, Wire.GEMINI),
+        (Provider.OPENAI, Wire.ANTHROPIC),
+        (Provider.OPENAI, Wire.GEMINI),
+        (Provider.GEMINI, Wire.ANTHROPIC),
+        (Provider.GEMINI, Wire.OLLAMA),
+        (Provider.OLLAMA, Wire.GEMINI),
+    ],
+)
+def test_a_provider_never_gets_a_wire_it_does_not_speak(provider: Provider, wire: Wire) -> None:
+    assert not provider.speaks(wire)
+    assert provider.upstream_path(wire, "/v1/messages") is None
+
+
+def test_endpoints_of_unconfigured_wires_are_denied() -> None:
+    only_anthropic = EndpointPolicy(providers=frozenset({Provider.ANTHROPIC}))
+    assert only_anthropic.decide("POST", "/v1/messages").decision is Decision.ALLOW
+    for method, path in [
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/api/chat"),
+        ("POST", "/v1beta/models/gemini-2.5-pro:generateContent"),
+        ("POST", "/v1beta/openai/chat/completions"),
+    ]:
+        ruling = only_anthropic.decide(method, path)
+        assert ruling.decision is Decision.DENY
+        assert "no" in ruling.reason and "provider is configured" in ruling.reason
+
+
+@pytest.mark.parametrize("path", ["/v1/models", "/v1beta/openai/models", "/v1beta/models"])
+def test_model_lists_from_the_grant_need_no_provider(path: str) -> None:
+    # LiteLLM asks /v1/models on every route: an Anthropic-only gateway answers it from
+    # the grant, and no provider is ever asked
+    only_anthropic = EndpointPolicy(providers=frozenset({Provider.ANTHROPIC}))
+    ruling = only_anthropic.decide("GET", path)
+    assert ruling.decision is Decision.ALLOW_FILTERED
+    assert ruling.endpoint is not None and ruling.endpoint.listing is not None
+    assert ruling.endpoint.listing.from_grant
+    assert only_anthropic.decide("POST", path).decision is Decision.DENY
+
+
+def test_ollamas_own_list_still_needs_ollama() -> None:
+    assert not Listing.OLLAMA_TAGS.from_grant
+    no_ollama = EndpointPolicy(providers=frozenset({Provider.ANTHROPIC, Provider.OPENAI}))
+    assert no_ollama.decide("GET", "/api/tags").decision is Decision.DENY
+
+
+def test_gemini_openai_paths_need_gemini_even_when_openai_speaks_the_wire() -> None:
+    only_openai = EndpointPolicy(providers=frozenset({Provider.OPENAI}))
+    assert only_openai.decide("POST", "/v1/chat/completions").decision is Decision.ALLOW
+    ruling = only_openai.decide("POST", "/v1beta/openai/chat/completions")
+    assert ruling.decision is Decision.DENY
+    assert "no gemini provider" in ruling.reason
+
+
+@pytest.mark.parametrize("path", ["/v1beta/openai/chat/completions", "/v1beta/openai/embeddings"])
+def test_a_path_under_the_providers_own_prefix_is_kept(path: str) -> None:
+    assert Provider.GEMINI.upstream_path(Wire.OPENAI, path) == path
+    # never doubled, and no other provider rewrites it into one of its own
+    assert Provider.OPENAI.upstream_path(Wire.OPENAI, path) == path
+    assert Provider.ANTHROPIC.upstream_path(Wire.OPENAI, path) is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-4o-search-preview-2025-03-11",
+        "gpt-4o-mini-search-preview-2025-03-11",
+        "gpt-5-search-api-2025-10-14",
+        "o3-deep-research-2025-06-26",
+        "o4-mini-deep-research-2025-06-26",
+        "computer-use-preview-2025-03-11",
+        "GPT-4O-SEARCH-PREVIEW-2025-03-11",
+    ],
+)
+def test_openai_models_that_act_by_themselves_are_known(model: str) -> None:
+    assert Provider.OPENAI.acts_by_itself(model)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        (Provider.OPENAI, "gpt-4o-2024-08-06"),
+        (Provider.OPENAI, "gpt-5-2025-08-07"),
+        (Provider.OPENAI, "o3-2025-04-16"),
+        # only OpenAI's ids carry the mark; another provider's model is judged by its body
+        (Provider.ANTHROPIC, "claude-research-20250101"),
+        (Provider.GEMINI, "gemini-2.5-pro"),
+        (Provider.OLLAMA, "search-llm:7b"),
+    ],
+)
+def test_ordinary_models_do_not_act_by_themselves(provider: Provider, model: str) -> None:
+    assert not provider.acts_by_itself(model)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        (Provider.ANTHROPIC, "claude-sonnet-4-5"),
+        (Provider.ANTHROPIC, "claude-3-7-sonnet-latest"),
+        (Provider.OPENAI, "gpt-4o"),
+        (Provider.OPENAI, "chatgpt-4o-latest"),
+        (Provider.GEMINI, "gemini-flash-latest"),
+        (Provider.GEMINI, "gemini-2.5-flash-LATEST"),
+        *[(provider, alias) for provider, aliases in FLOATING_ALIASES.items() for alias in aliases],
+    ],
+)
+def test_floating_aliases_are_known(provider: Provider, model: str) -> None:
+    assert provider.floating(model)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        (Provider.ANTHROPIC, "claude-sonnet-4-5-20250929"),
+        (Provider.OPENAI, "gpt-4o-2024-08-06"),
+        (Provider.GEMINI, "gemini-2.5-pro"),
+        (Provider.GEMINI, "gemini-2.0-flash-001"),
+        (Provider.OLLAMA, "qwen3:latest"),  # Ollama models are pinned by digest instead
+    ],
+)
+def test_dated_snapshots_are_not_floating(provider: Provider, model: str) -> None:
+    assert not provider.floating(model)
+
+
+# --------------------------------------------------------------------------- model in the path
+
+GEMINI_GRANT = ModelPolicy(frozenset({"gemini-2.5-pro"}))
+GENERATE = "/v1beta/models/{model}:generateContent"
+
+
+@pytest.mark.parametrize(
+    ("path", "model"),
+    [
+        ("/v1beta/models/gemini-2.5-pro:generateContent", "gemini-2.5-pro"),
+        ("/v1beta/models/gemini-2.5-pro:streamGenerateContent", "gemini-2.5-pro"),
+        ("/v1beta/models/gemini-2.0-flash-001:generateContent", "gemini-2.0-flash-001"),
+    ],
+)
+def test_the_model_slot_is_read_from_the_path(path: str, model: str) -> None:
+    ruling = POLICY.decide("POST", path)
+    assert ruling.decision is Decision.ALLOW
+    assert ruling.path_model == model
+    assert ruling.path == path  # rebuilt from the allow-list and the checked model
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1beta/models/:generateContent",
+        "/v1beta/models/gemini-2.5-pro:generatecontent",
+        "/v1beta/models/gemini-2.5-pro:generateContent/",
+        "/v1beta/models/gemini-2.5-pro:countTokens",
+        "/v1beta/models/gemini-2.5-pro:embedContent",
+        "/v1beta/models/gemini-2.5-pro",
+        "/v1beta/models/../models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/..:generateContent",
+        "/v1beta/models/.:generateContent",
+        "/v1beta/models/a/b:generateContent",
+        "/v1beta/models/gemini%2D2.5-pro:generateContent",
+        "/v1beta/models/x%2F..%2Fy:generateContent",
+        "/v1beta/models/x%252F..%252Fy:generateContent",  # double-encoded
+        "/v1beta/models/gemini-2.5-pro%3AgenerateContent",
+        "/v1beta/models/gemini-2.5-pro%253AgenerateContent",
+        "/v1beta/models/a:b:generateContent",
+        "/v1beta/models/gemini-2.5-pro:generateContent:generateContent",
+        "/v1beta/models/gemini-2.5-pro;x:generateContent",
+        "/v1beta/models/gemini 2.5:generateContent",
+        "/v1beta/models/gemini-2.5-pro\x00:generateContent",
+        "/v1beta/tunedModels/x:generateContent",
+        "/v1/models/gemini-2.5-pro:generateContent",
+        "/V1BETA/models/gemini-2.5-pro:generateContent",
+        "//v1beta/models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/" + "a" * 129 + ":generateContent",
+    ],
+)
+def test_path_tricks_on_the_model_slot_are_denied(path: str) -> None:
+    assert POLICY.decide("POST", path).decision is Decision.DENY
+
+
+def test_a_path_model_must_be_granted_and_agree_with_the_body() -> None:
+    contents = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+    body = json.dumps(contents).encode()
+    assert GEMINI_GRANT.check(body, GENERATE, Wire.GEMINI, "gemini-2.5-pro") == "gemini-2.5-pro"
+    with pytest.raises(ModelRefused, match="not granted"):
+        GEMINI_GRANT.check(body, GENERATE, Wire.GEMINI, "gemini-2.5-flash")
+    same = json.dumps({**contents, "model": "gemini-2.5-pro"}).encode()
+    assert GEMINI_GRANT.check(same, GENERATE, Wire.GEMINI, "gemini-2.5-pro") == "gemini-2.5-pro"
+    other = ModelPolicy(frozenset({"gemini-2.5-pro", "gemini-2.5-flash"}))
+    differs = json.dumps({**contents, "model": "gemini-2.5-flash"}).encode()
+    with pytest.raises(ModelRefused, match="another model"):
+        other.check(differs, GENERATE, Wire.GEMINI, "gemini-2.5-pro")
+    for smuggled in (b'{"model": "x"}', b'{"Model": "gemini-2.5-pro", "model": "x"}'):
+        with pytest.raises(ModelRefused):
+            GEMINI_GRANT.check(smuggled, GENERATE, Wire.GEMINI, "gemini-2.5-pro")
+
+
+# --------------------------------------------------------------------------- provider side
+
+
+def _side(wire: Wire, **fields: object) -> None:
+    """Runs the provider-side check on a body with ``fields``."""
+    GRANT_ANY.check(json.dumps({"model": "m", **fields}).encode(), "/x", wire)
+
+
+def _side_raw(wire: Wire, body: bytes) -> None:
+    GRANT_ANY.check(body, "/x", wire)
+
+
+GRANT_ANY = ModelPolicy(frozenset({"m"}))
+FUNCTION = {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+CUSTOM = {"name": "f", "input_schema": {"type": "object"}}
+
+
+@pytest.mark.parametrize(
+    ("wire", "tools"),
+    [
+        (Wire.ANTHROPIC, [CUSTOM]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": "custom"}]),
+        (Wire.ANTHROPIC, []),
+        (Wire.ANTHROPIC, None),
+        # a client tool may well have a parameter called web_search or type
+        (
+            Wire.ANTHROPIC,
+            [{"name": "web_search", "input_schema": {"properties": {"type": {}, "tools": {}}}}],
+        ),
+        (Wire.OPENAI, [FUNCTION]),
+        (Wire.OLLAMA, [FUNCTION]),
+        (Wire.GEMINI, [{"functionDeclarations": [{"name": "f"}]}]),
+        (Wire.GEMINI, [{"function_declarations": [{"name": "f"}]}]),
+        (Wire.GEMINI, [{}]),
+    ],
+)
+def test_client_run_tools_pass(wire: Wire, tools: object) -> None:
+    _side(wire, tools=tools)
+
+
+@pytest.mark.parametrize(
+    ("wire", "tools"),
+    [
+        (Wire.ANTHROPIC, [{"type": "web_search_20250305", "name": "web_search"}]),
+        (Wire.ANTHROPIC, [{"type": "web_fetch_20250910", "name": "web_fetch"}]),
+        (Wire.ANTHROPIC, [{"type": "code_execution_20250825", "name": "code_execution"}]),
+        (Wire.ANTHROPIC, [{"type": "computer_20250124", "name": "computer"}]),
+        (Wire.ANTHROPIC, [{"type": "bash_20250124", "name": "bash"}]),
+        (Wire.ANTHROPIC, [{"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}]),
+        (Wire.ANTHROPIC, [{"type": "tool_search_tool_regex_20251119", "name": "t"}]),
+        (Wire.ANTHROPIC, [CUSTOM, {"type": "WEB_SEARCH_20250305", "name": "w"}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": "Custom"}]),  # case: not exactly custom
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": "custom "}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": "\uff43ustom"}]),  # fullwidth c
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": "custom​"}]),  # zero-width space
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": None}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "type": ["custom"]}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "Type": "web_search_20250305"}]),  # look-alike key
+        (Wire.ANTHROPIC, [{**CUSTOM, "\uff54\uff59\uff50\uff45": "web_search_20250305"}]),
+        (Wire.ANTHROPIC, [["web_search"]]),  # a tool that is not an object
+        (Wire.ANTHROPIC, ["web_search"]),
+        (Wire.ANTHROPIC, {"web_search": {}}),  # tools that are not a list
+        (Wire.OPENAI, [{"type": "web_search"}]),
+        (Wire.OPENAI, [{"type": "web_search_preview"}]),
+        (Wire.OPENAI, [{"type": "file_search"}]),
+        (Wire.OPENAI, [{"type": "code_interpreter"}]),
+        (Wire.OPENAI, [{"type": "computer_use_preview"}]),
+        (Wire.OPENAI, [{"type": "custom", "name": "f"}]),
+        (Wire.OPENAI, [{"type": "Function", "function": {"name": "f"}}]),
+        (Wire.OPENAI, [{"function": {"name": "f"}}]),  # no type at all
+        (Wire.OPENAI, [FUNCTION, {"type": "mcp", "server_url": "https://x"}]),
+        (Wire.OLLAMA, [{"type": "web_search"}]),
+        (Wire.GEMINI, [{"googleSearch": {}}]),
+        (Wire.GEMINI, [{"google_search": {}}]),
+        (Wire.GEMINI, [{"googleSearchRetrieval": {}}]),
+        (Wire.GEMINI, [{"codeExecution": {}}]),
+        (Wire.GEMINI, [{"code_execution": {}}]),
+        (Wire.GEMINI, [{"urlContext": {}}]),
+        (Wire.GEMINI, [{"url_context": {}}]),
+        (Wire.GEMINI, [{"computerUse": {}}]),
+        (Wire.GEMINI, [{"fileSearch": {}}]),
+        (Wire.GEMINI, [{"googleMaps": {}}]),
+        (Wire.GEMINI, [{"GoogleSearch": {}}]),
+        (Wire.GEMINI, [{"".join(chr(ord(c) + 0xFEE0) for c in "googleSearch"): {}}]),
+        (Wire.GEMINI, [{"functionDeclarations": [], "googleSearch": {}}]),
+        (Wire.GEMINI, [{"FunctionDeclarations": [{"name": "f"}]}]),
+        (Wire.GEMINI, [{"functionDeclarations": [], "function_declarations": []}]),
+        (Wire.GEMINI, [{"functionDeclarations": [{"name": "f"}]}, {"codeExecution": {}}]),
+    ],
+)
+def test_provider_side_tools_are_refused(wire: Wire, tools: object) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side(wire, tools=tools)
+
+
+@pytest.mark.parametrize(
+    ("wire", "body"),
+    [
+        # a second or look-alike "tools" member: some reader might take that one
+        (Wire.ANTHROPIC, b'{"model":"m","tools":[],"tools":[{"type":"web_search_20250305"}]}'),
+        (Wire.ANTHROPIC, b'{"model":"m","tools":[],"Tools":[{"type":"web_search_20250305"}]}'),
+        (Wire.ANTHROPIC, b'{"model":"m","TOOLS":[{"type":"web_search_20250305"}]}'),
+        (Wire.ANTHROPIC, b'{"model":"m","tool\\u017f":[{"type":"web_search_20250305"}]}'),
+        (Wire.ANTHROPIC, b'{"model":"m","\\uff54ools":[{"type":"web_search_20250305"}]}'),
+        (Wire.GEMINI, b'{"tools":[],"tools":[{"googleSearch":{}}]}'),
+        (Wire.OPENAI, b'{"model":"m","tools":[{"type":"function","type":"web_search"}]}'),
+        (Wire.OPENAI, b'{"model":"m","tools":[{"type":"web_search","type":"function"}]}'),
+    ],
+)
+def test_smuggled_tool_members_are_refused(wire: Wire, body: bytes) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side_raw(wire, body)
+
+
+@pytest.mark.parametrize(
+    ("wire", "fields"),
+    [
+        (Wire.ANTHROPIC, {"mcp_servers": [{"type": "url", "url": "https://x", "name": "x"}]}),
+        (Wire.ANTHROPIC, {"mcp_servers": []}),
+        (Wire.ANTHROPIC, {"MCP_Servers": []}),
+        (Wire.ANTHROPIC, {"mcpServers": []}),
+        (Wire.ANTHROPIC, {"container": "container_abc"}),
+        (Wire.ANTHROPIC, {"container": {"skills": [{"type": "anthropic", "skill_id": "x"}]}}),
+        (Wire.OPENAI, {"web_search_options": {}}),
+        (Wire.OPENAI, {"webSearchOptions": {}}),
+        (Wire.OPENAI, {"extra_body": {"google": {"tools": [{"googleSearch": {}}]}}}),
+        (Wire.OPENAI, {"extra_body": {"google": {"cached_content": "cachedContents/x"}}}),
+        (Wire.OPENAI, {"extra_body": [{"x": {"google_search": {}}}]}),
+        (Wire.GEMINI, {"cachedContent": "cachedContents/x"}),
+        (Wire.GEMINI, {"cached_content": "cachedContents/x"}),
+    ],
+)
+def test_provider_side_features_are_refused(wire: Wire, fields: dict[str, object]) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side(wire, **fields)
+
+
+def test_harmless_extension_fields_pass() -> None:
+    _side(Wire.OPENAI, extra_body={"google": {"thinking_config": {"thinking_budget": 1024}}})
+    _side(Wire.ANTHROPIC, metadata={"user_id": "x"}, thinking={"type": "enabled"})
+
+
+def _anthropic(*blocks: object) -> list[dict[str, object]]:
+    return [{"role": "user", "content": list(blocks)}]
+
+
+IMAGE_B64 = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}}
+
+
+@pytest.mark.parametrize(
+    ("wire", "fields"),
+    [
+        (Wire.ANTHROPIC, {"messages": _anthropic({"type": "text", "text": "hi"}, IMAGE_B64)}),
+        (
+            Wire.ANTHROPIC,
+            {"messages": _anthropic({"type": "document", "source": {"type": "text", "data": "x"}})},
+        ),
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {"type": "tool_result", "tool_use_id": "t", "content": [IMAGE_B64]}
+                )
+            },
+        ),
+        # tool input is the agent's own: a file_id there is just an argument
+        (
+            Wire.ANTHROPIC,
+            {"messages": _anthropic({"type": "tool_use", "id": "t", "input": {"file_id": "f"}})},
+        ),
+        (Wire.ANTHROPIC, {"messages": [{"role": "user", "content": "plain text"}]}),
+        (
+            Wire.OPENAI,
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "hi"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}},
+                            {"type": "file", "file": {"file_data": "data:...", "filename": "a"}},
+                        ],
+                    }
+                ]
+            },
+        ),
+        (
+            Wire.GEMINI,
+            {
+                "contents": [{"parts": [{"text": "hi"}, {"inlineData": {"data": "x"}}]}],
+                "systemInstruction": {"parts": [{"text": "be brief"}]},
+            },
+        ),
+    ],
+)
+def test_inline_content_passes(wire: Wire, fields: dict[str, object]) -> None:
+    _side(wire, **fields)
+
+
+@pytest.mark.parametrize(
+    ("wire", "fields"),
+    [
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {"type": "image", "source": {"type": "url", "url": "https://x/a.png"}}
+                )
+            },
+        ),
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {"type": "document", "source": {"type": "file", "file_id": "f"}}
+                )
+            },
+        ),
+        (Wire.ANTHROPIC, {"messages": _anthropic({"type": "container_upload", "file_id": "f"})}),
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t",
+                        "content": [{"type": "image", "source": {"type": "url", "url": "x"}}],
+                    }
+                )
+            },
+        ),
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "content",
+                            "content": [{"type": "image", "source": {"type": "url", "url": "x"}}],
+                        },
+                    }
+                )
+            },
+        ),
+        (
+            Wire.ANTHROPIC,
+            {"messages": _anthropic({"type": "image", "source": {"type": "URL", "url": "x"}})},
+        ),
+        (
+            Wire.ANTHROPIC,
+            {
+                "messages": _anthropic(
+                    {"type": "image", "source": {"type": "base64", "Type": "url", "url": "x"}}
+                )
+            },
+        ),
+        (
+            Wire.ANTHROPIC,
+            {"system": [{"type": "text", "text": "x", "source": {"type": "file", "file_id": "f"}}]},
+        ),
+        (
+            Wire.OPENAI,
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": "https://x/a.png"}}],
+                    }
+                ]
+            },
+        ),
+        (
+            Wire.OPENAI,
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": "https://x"}]}
+                ]
+            },
+        ),
+        (
+            Wire.OPENAI,
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "file", "file": {"file_id": "file-1"}}]}
+                ]
+            },
+        ),
+        (Wire.OPENAI, {"messages": [{"role": "user", "content": [{"type": "input_file"}]}]}),
+        (Wire.GEMINI, {"contents": [{"parts": [{"fileData": {"fileUri": "https://x"}}]}]}),
+        (Wire.GEMINI, {"contents": [{"parts": [{"file_data": {"file_uri": "gs://x"}}]}]}),
+        (Wire.GEMINI, {"contents": [{"parts": [{"FileData": {"fileUri": "https://x"}}]}]}),
+        (
+            Wire.GEMINI,
+            {"system_instruction": {"parts": [{"fileData": {"fileUri": "https://x"}}]}},
+        ),
+    ],
+)
+def test_content_the_provider_would_fetch_is_refused(wire: Wire, fields: dict[str, object]) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side(wire, **fields)
+
+
+def test_deeply_nested_blocks_are_refused_not_walked_forever() -> None:
+    block: dict[str, object] = IMAGE_B64
+    for _ in range(10):
+        block = {"type": "document", "source": {"type": "content", "content": [block]}}
+    with pytest.raises(ProviderSideRefused, match="deep"):
+        _side(Wire.ANTHROPIC, messages=_anthropic(block))
+
+
+def test_a_huge_tool_array_is_checked_whole_and_fast() -> None:
+    tools = [FUNCTION] * 12_000 + [{"type": "web_search"}]
+    body = json.dumps({"model": "m", "tools": tools}).encode()
+    started = time.perf_counter()
+    with pytest.raises(ProviderSideRefused):
+        GRANT_ANY.check(body, "/x", Wire.OPENAI)
+    assert time.perf_counter() - started < 2.0
+    # and one that is only plain functions passes, within the parse caps
+    body = json.dumps({"model": "m", "tools": [FUNCTION] * 12_000}).encode()
+    assert GRANT_ANY.check(body, "/x", Wire.OPENAI) == "m"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "claude-code-20250219",
+        "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
+        "context-1m-2025-08-07, prompt-caching-2024-07-31",
+        "max-tokens-3-5-sonnet-2024-07-15",
+    ],
+)
+def test_beta_features_that_shape_the_answer_pass(value: str) -> None:
+    ProviderSidePolicy(Wire.ANTHROPIC).check_betas([value])
+
+
+@pytest.mark.parametrize(
+    ("wire", "values"),
+    [
+        (Wire.ANTHROPIC, ["mcp-client-2025-04-04"]),
+        (Wire.ANTHROPIC, ["code-execution-2025-08-25"]),
+        (Wire.ANTHROPIC, ["files-api-2025-04-14"]),
+        (Wire.ANTHROPIC, ["web-fetch-2025-09-10"]),
+        (Wire.ANTHROPIC, ["skills-2025-10-02"]),
+        (Wire.ANTHROPIC, ["computer-use-2025-01-24"]),
+        (Wire.ANTHROPIC, ["oauth-2025-04-20"]),
+        (Wire.ANTHROPIC, ["claude-code-20250219,mcp-client-2025-04-04"]),
+        (Wire.ANTHROPIC, ["claude-code-20250219", "mcp-client-2025-04-04"]),
+        (Wire.ANTHROPIC, ["CLAUDE-CODE-20250219"]),
+        (Wire.ANTHROPIC, ["claude-code"]),  # no date
+        (Wire.ANTHROPIC, ["claude-code-20250219-x"]),
+        (Wire.ANTHROPIC, [""]),
+        (Wire.ANTHROPIC, ["claude-code-20250219,"]),
+        (Wire.OPENAI, ["assistants=v2"]),
+        (Wire.OPENAI, ["responses=v1"]),
+    ],
+)
+def test_beta_features_that_make_the_provider_act_are_refused(
+    wire: Wire, values: list[str]
+) -> None:
+    with pytest.raises(ProviderSideRefused):
+        ProviderSidePolicy(wire).check_betas(values)
+
+
+# --------------------------------------------------------------------------- output ceiling
+
+CEILING = ModelPolicy(frozenset({"m"}), max_output_tokens=4096)
+
+
+@pytest.mark.parametrize(
+    ("wire", "fields"),
+    [
+        (Wire.ANTHROPIC, {"max_tokens": 4096}),
+        (Wire.ANTHROPIC, {"max_tokens": 1}),
+        (Wire.OPENAI, {"max_tokens": 100}),
+        (Wire.OPENAI, {"max_completion_tokens": 4096}),
+        (Wire.OPENAI, {"max_tokens": 10, "max_completion_tokens": 20}),
+        (Wire.GEMINI, {"generationConfig": {"maxOutputTokens": 2048}}),
+        (Wire.GEMINI, {"generation_config": {"max_output_tokens": 2048}}),
+        (Wire.OLLAMA, {"options": {"num_predict": 512}}),
+    ],
+)
+def test_an_output_limit_within_the_ceiling_passes(wire: Wire, fields: dict[str, object]) -> None:
+    body = json.dumps({"model": "m", **fields}).encode()
+    assert CEILING.check(body, "/x", wire, generates=True) == "m"
+
+
+@pytest.mark.parametrize(
+    ("wire", "raw"),
+    [
+        (Wire.ANTHROPIC, b'"max_tokens": 4097'),
+        (Wire.ANTHROPIC, b'"max_tokens": 0'),
+        (Wire.ANTHROPIC, b'"max_tokens": -1'),
+        (Wire.ANTHROPIC, b'"max_tokens": 1e9'),
+        (Wire.ANTHROPIC, b'"max_tokens": 100.0'),
+        (Wire.ANTHROPIC, b'"max_tokens": "100"'),
+        (Wire.ANTHROPIC, b'"max_tokens": true'),
+        (Wire.ANTHROPIC, b'"max_tokens": null'),
+        (Wire.ANTHROPIC, b'"max_tokens": 99999999999999999999999999999'),
+        (Wire.ANTHROPIC, b'"max_tokens": 100, "max_tokens": 100000'),
+        (Wire.ANTHROPIC, b'"max_tokens": 100, "Max_Tokens": 100000'),
+        (Wire.ANTHROPIC, b'"other": 1'),  # none stated
+        (Wire.OPENAI, b'"max_tokens": 10, "max_completion_tokens": 100000'),
+        (Wire.OPENAI, b'"temperature": 0'),
+        (Wire.GEMINI, b'"generationConfig": {"maxOutputTokens": 65536}'),
+        (
+            Wire.GEMINI,
+            b'"generationConfig": {"maxOutputTokens": 10}, "generation_config": '
+            b'{"max_output_tokens": 65536}',
+        ),
+        (Wire.GEMINI, b'"generationConfig": {"MaxOutputTokens": 10}'),
+        (Wire.OLLAMA, b'"options": {"num_predict": -1}'),
+        (Wire.OLLAMA, b'"options": {}'),
+    ],
+)
+def test_an_output_limit_over_the_ceiling_or_missing_is_refused(wire: Wire, raw: bytes) -> None:
+    body = b'{"model": "m", ' + raw + b"}"
+    with pytest.raises(ModelRefused):
+        CEILING.check(body, "/x", wire, generates=True)
+
+
+def test_no_ceiling_means_no_output_check() -> None:
+    body = json.dumps({"model": "m", "max_tokens": 10**9}).encode()
+    assert GRANT_ANY.check(body, "/x", Wire.ANTHROPIC, generates=True) == "m"
+    # and a call that generates nothing (embeddings, model details) is never checked
+    assert CEILING.check(b'{"model": "m"}', "/x", Wire.OPENAI) == "m"
