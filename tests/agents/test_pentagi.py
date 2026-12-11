@@ -961,6 +961,22 @@ OVERFLOWS = {
 }
 
 
+#: Anthropic's 400 when the prompt fits but not with the call's max_tokens
+#: (hand-built from Anthropic's documented error)
+ANTHROPIC_MAX_TOKENS_OVERFLOW = (
+    b'{"type":"error","error":{"type":"invalid_request_error","message":"input length and '
+    b"`max_tokens` exceed context limit: 180000 + 32768 > 200000, decrease input length or "
+    b'`max_tokens` and try again"}}'
+)
+
+
+def test_anthropics_max_tokens_overflow_is_an_overflow_too() -> None:
+    route = ROUTE["anthropic"]
+    assert route.context_overflow(400, ANTHROPIC_MAX_TOKENS_OVERFLOW)
+    assert not route.context_overflow(200, ANTHROPIC_MAX_TOKENS_OVERFLOW)
+    assert not route.context_overflow(429, ANTHROPIC_MAX_TOKENS_OVERFLOW)
+
+
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_a_context_overflow_is_detected_in_every_format(provider: str) -> None:
     route = ROUTE[provider]

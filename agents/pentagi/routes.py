@@ -305,7 +305,10 @@ class AnthropicRoute(ProviderRoute):
         "installer": _role(16384, temperature=1.0),
         "pentester": _role(8192, temperature=1.0),
     }
-    OVERFLOW_MARKERS = ("prompt is too long",)
+    #: "prompt is too long" for the prompt alone, and "input length and `max_tokens`
+    #: exceed context limit" when the prompt fits but not with the role's max_tokens
+    #: (generator asks for 32768); the second wording is to be confirmed on a real run
+    OVERFLOW_MARKERS = ("prompt is too long", "exceed context limit")
 
     def reasoning_block(self, reasoning: Reasoning) -> dict[str, Any] | None:
         # Anthropic's effort goes with adaptive thinking (upstream's own pairing)
