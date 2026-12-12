@@ -331,6 +331,12 @@ def test_models_env_carries_the_host_config_for_compose() -> None:
     template = (ROLE / "templates" / "models.env.j2").read_text(encoding="utf-8")
     for name in ("OLLAMA_NUM_PARALLEL", "OLLAMA_CONTEXT_LENGTH", "OLLAMA_MODELS_VOLUME"):
         assert name in template
+    # the gateway's Ollama upstream is switched on wherever the model server runs:
+    # control-plane.yml sets LAB_OLLAMA_URL only when LAB_ENABLE_OLLAMA is set, and
+    # nothing else writes that flag
+    assert re.search(r"^LAB_ENABLE_OLLAMA=1$", template, re.M)
+    compose = (ROOT / "deploy" / "compose" / "control-plane.yml").read_text(encoding="utf-8")
+    assert "LAB_OLLAMA_URL: ${LAB_ENABLE_OLLAMA:+http://ollama:11434}" in compose
     defaults = _load(ROOT / "deploy" / "ansible" / "group_vars" / "all.yml")
     assert int(defaults["ollama_num_parallel"]) >= 1
     assert int(defaults["ollama_context_length"]) >= 2048
