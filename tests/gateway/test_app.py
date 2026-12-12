@@ -302,6 +302,26 @@ def test_tags_and_show_filtered_to_grant(gw: Running, fake: FakeOllama) -> None:
         response = httpx.post(gw.proxy + "/api/show", headers=_auth(), json=body)
         assert response.status_code == 403, body
     assert fake.paths() == ["/api/tags", "/api/show"]
+    # a model's details generate nothing: no tokens are charged for them
+    assert gw.keys.used("run_a") == 0
+
+
+def test_model_details_cost_no_budget_even_for_a_large_answer(
+    gw: Running, fake: FakeOllama, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    for _ in range(3):
+        show = httpx.post(gw.proxy + "/api/show", headers=_auth(), json={"model": MODEL})
+        assert show.status_code == 200
+    assert gw.keys.used("run_a") == 0
+    assert "by estimate" not in caplog.text
+    # while a chat call (which generates) is still charged
+    fake.chunks = (b'{"done":true,"prompt_eval_count":3,"eval_count":4}\n',)
+    assert httpx.post(gw.proxy + "/api/chat", headers=_auth(), content=CHAT).status_code == 200
+    deadline = time.monotonic() + 5
+    while gw.keys.used("run_a") == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert gw.keys.used("run_a") == 7
 
 
 def test_listing_requests_carry_no_client_body(gw: Running, fake: FakeOllama) -> None:

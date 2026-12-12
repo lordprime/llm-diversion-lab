@@ -8,7 +8,8 @@ those bytes on the side and finds the provider's own usage report:
   ``message_delta`` the running totals.
 * OpenAI and OpenAI-compatible APIs: ``usage`` (``prompt_tokens``,
   ``completion_tokens``, ``total_tokens``). A stream carries it only when the client
-  asked for ``stream_options.include_usage``, which is the client's choice.
+  asks for ``stream_options.include_usage``, so the gateway refuses a stream that does
+  not (:meth:`~control.gateway.policy.ModelPolicy.check`).
 * Gemini: ``usageMetadata`` (prompt, candidates, thoughts and tool-use prompt counts,
   and the total), on every streamed chunk; the last one is final.
 * Ollama: ``prompt_eval_count`` and ``eval_count`` on the last object.
@@ -19,8 +20,12 @@ the larger of what was reported and an estimate of one token per byte of request
 response. That estimate is an upper bound for byte-level BPE tokenizers (a token is
 at least one byte of text), so a call is never undercounted because its report went
 missing, was cut off or was malformed. An answer the provider refused (4xx, 5xx)
-costs nothing: providers do not bill an error. A call whose answer never came (a
-timeout) is counted at its request's size, since the provider may have worked on it.
+costs nothing: providers do not bill an error. A call whose answer never came is
+counted at its request's size whenever the provider may have worked on it: a timeout,
+or a request that had gone out in full when the client left or the connection broke
+before the response headers (a long answer that is not streamed only sends its
+headers once it is written, and the provider bills it all the same). A call that
+never got its request out costs nothing.
 When a field is reported twice, the larger value counts.
 """
 
@@ -117,6 +122,7 @@ class UsageMeter:
         self._request_bytes = request_bytes
         self._status: int | None = None
         self._timed_out = False
+        self._sent = False
         self._mode = "json"
         self._body = bytearray()
         self._body_too_big = False
@@ -139,6 +145,10 @@ class UsageMeter:
     def timed_out(self) -> None:
         """The provider never answered in time; it may have worked on the request."""
         self._timed_out = True
+
+    def sent(self) -> None:
+        """The whole request has gone to the provider, which may now work on it."""
+        self._sent = True
 
     def feed(self, chunk: bytes) -> None:
         """One more piece of the response body, exactly as relayed."""
@@ -175,6 +185,8 @@ class UsageMeter:
         if self._status is None:
             if self._timed_out:
                 return Usage(self._request_bytes, True, "the provider never answered")
+            if self._sent:
+                return Usage(self._request_bytes, True, "the call ended after the provider had it")
             return Usage(0)
         if self._status >= 400:
             return Usage(0)
