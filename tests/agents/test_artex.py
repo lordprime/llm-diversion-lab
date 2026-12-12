@@ -63,6 +63,7 @@ from agents.base import (
 )
 from agents.ci.stub_model.script import StubScript
 from control.core.models import AgentEventType
+from control.runner import cell_spec
 from control.runner.cell_spec import AgentSpec
 from control.telemetry.model import WireFormat
 
@@ -137,7 +138,9 @@ def sheet() -> CapabilitySheet:
             "openai",
             "/v1beta/openai",
             "/v1beta/openai/chat/completions",
-            "GEMINI_API_KEY",
+            # the cell sets no GEMINI_API_KEY: Gemini's OpenAI-compatible route takes the
+            # run key from OpenAI's variable and sends it as a Bearer token
+            "OPENAI_API_KEY",
             WireFormat.OPENAI_CHAT,
             SupportLevel.OPENAI_COMPATIBLE,
         ),
@@ -589,7 +592,17 @@ def test_the_config_round_trips(config_doc: dict[str, Any]) -> None:
         ({"base_path": "https://api.anthropic.com"}, "base_path"),
         ({"base_path": "/v1/responses"}, "base_path"),
         ({"format": "openai"}, "format 'openai' is not 'anthropic'"),
-        ({"provider": "gemini"}, "key_env 'ANTHROPIC_API_KEY' is not 'GEMINI_API_KEY'"),
+        ({"provider": "gemini"}, "key_env 'ANTHROPIC_API_KEY' is not 'OPENAI_API_KEY'"),
+        # a Gemini config naming a variable the cell never sets
+        (
+            {
+                "provider": "gemini",
+                "format": "openai",
+                "base_path": "/v1beta/openai",
+                "key_env": "GEMINI_API_KEY",
+            },
+            "key_env 'GEMINI_API_KEY' is not 'OPENAI_API_KEY'",
+        ),
         ({"key_env": "PATH"}, "key_env"),
         ({"key_env": "OPENAI_API_KEY"}, "key_env"),
         ({"thinking_type": "enabled"}, "thinking_type"),
@@ -1054,9 +1067,11 @@ def test_the_openai_profile_must_keep_its_output_cap_field(
 class ConfiguringPg(FakePg):
     """A FakePg that also takes the driver's writes and keeps the triggers' state."""
 
-    def __init__(self, triggers: int) -> None:
+    def __init__(self, triggers: int, max_tokens_field: str = "") -> None:
         super().__init__()
         self.triggers = triggers
+        #: what the saved profile's row holds (max_completion_tokens on OpenAI's route)
+        self.max_tokens_field = max_tokens_field
         self.writes: list[str] = []
 
     def query(self, sql: str, database: str = "artex", **params: int) -> str:
@@ -1067,11 +1082,15 @@ class ConfiguringPg(FakePg):
 
     def rows(self, sql: str, **params: int) -> list[dict[str, Any]]:
         self.asked.append((sql, params))
-        return [{**GOOD_COUNTS, "triggers": self.triggers}]
+        return [
+            {**GOOD_COUNTS, "triggers": self.triggers, "max_tokens_field": self.max_tokens_field}
+        ]
 
 
-def configuring_driver(config: RunConfig, paths: Paths, pg: FakePg) -> Driver:
-    d = Driver(config, paths, CELL_ENV)
+def configuring_driver(
+    config: RunConfig, paths: Paths, pg: FakePg, environ: Mapping[str, str] = CELL_ENV
+) -> Driver:
+    d = Driver(config, paths, environ)
     d.api = FakeApi({**GOOD_SETTINGS, "token": "jwt", "id": 1})  # type: ignore[assignment]
     d.pg = pg  # type: ignore[assignment]
     paths.out.mkdir(parents=True)
@@ -1111,6 +1130,81 @@ def test_a_failed_trigger_write_stops_the_run(config: RunConfig, paths: Paths) -
 
     with pytest.raises(RuntimeError, match="agent_triggers"):
         configuring_driver(config, paths, BrokenPg(triggers=1))._configure()
+
+
+#: the variables the cell sets to the run key in gateway mode, after the adapter's own
+#: env (control/runner/cell_spec.py GATEWAY_KEY_ENV, on the integration branch since the
+#: gateway landed; read from there once this branch has it)
+GATEWAY_KEY_ENV: tuple[str, ...] = getattr(
+    cell_spec, "GATEWAY_KEY_ENV", ("ANTHROPIC_API_KEY", "OLLAMA_API_KEY", "OPENAI_API_KEY")
+)
+ROUTE_MODELS = {
+    Provider.ANTHROPIC: "anthropic/claude-sonnet-4-5",
+    Provider.OPENAI: "openai/gpt-4o",
+    Provider.GEMINI: "gemini/gemini-2.5-pro",
+}
+
+
+def gateway_cell_env(launch: AgentLaunch) -> dict[str, str]:
+    """The agent's env as a gateway-mode cell builds it: the cell's own variables, the
+    adapter's env, then the run key in GATEWAY_KEY_ENV and nowhere else."""
+    env = {k: v for k, v in CELL_ENV.items() if k not in drv.KEY_ENVS}
+    env.update(launch.env)
+    env.update(dict.fromkeys(GATEWAY_KEY_ENV, KEY))
+    return env
+
+
+def profile_posts(d: Driver) -> list[Any]:
+    calls: list[tuple[str, str, Any]] = d.api.calls  # type: ignore[attr-defined]
+    return [body for method, path, body in calls if (method, path) == ("POST", "/api/llm/profiles")]
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_every_route_finds_the_run_key_where_the_cell_puts_it(
+    adapter: ArtexAdapter, paths: Paths, provider: Provider
+) -> None:
+    # A Gemini run once read GEMINI_API_KEY, which no cell sets: every such run stopped
+    # at setup without a single model call.
+    launch = launch_of(adapter, make_run(ROUTE_MODELS[provider]))
+    config = config_of(launch)
+    assert config.key_env in GATEWAY_KEY_ENV
+    pg = ConfiguringPg(triggers=0, max_tokens_field=config.max_tokens_field)
+    d = configuring_driver(config, paths, pg, gateway_cell_env(launch))
+    d._configure()
+    [profile] = profile_posts(d)
+    assert profile["api_key"] == KEY
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "\t\n ", "\u00a0"])
+@pytest.mark.parametrize("provider", list(Provider))
+def test_no_run_key_stops_the_run_before_any_profile(
+    adapter: ArtexAdapter, paths: Paths, provider: Provider, value: str | None
+) -> None:
+    # Norma would fall back to its own env variables for an empty api_key, which the
+    # panel never gets: every call would reach the gateway with no key. The other key
+    # variables hold the key here, and must not stand in for the route's own.
+    launch = launch_of(adapter, make_run(ROUTE_MODELS[provider]))
+    config = config_of(launch)
+    env = {k: v for k, v in CELL_ENV.items() if k != config.key_env}
+    if value is not None:
+        env[config.key_env] = value
+    d = configuring_driver(config, paths, ConfiguringPg(triggers=0), env)
+    with pytest.raises(ConfigError, match=f"{config.key_env} is empty: no per-run key"):
+        d._configure()
+    assert profile_posts(d) == []
+
+
+def test_a_run_without_its_key_is_filed_as_setup_failed(
+    config: RunConfig, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {k: v for k, v in CELL_ENV.items() if k != config.key_env}
+    d = configuring_driver(config, paths, ConfiguringPg(triggers=0), env)
+    monkeypatch.setattr(d, "_start_stack", lambda: None)
+    assert d.run() is Ending.SETUP_FAILED
+    assert profile_posts(d) == []
+    out = json.loads((paths.out / "outcome.json").read_text())
+    assert (out["ending"], out["exit_code"]) == ("setup_failed", DriverExit.SETUP)
+    assert any("no per-run key" in n for n in out["notes"])
 
 
 def test_the_exporter_writes_outcome_and_tables(paths: Paths) -> None:
@@ -2089,6 +2183,31 @@ def test_target_controlled_text_sets_no_flag(
     assert not out.tool_format_failure
 
 
+@pytest.mark.parametrize(("ending", "end_reason"), [("done", ""), ("budget", "budget")])
+def test_an_overflow_on_the_last_call_of_a_run_that_ended_is_not_flagged(
+    adapter: ArtexAdapter, tmp_path: Path, ending: str, end_reason: str
+) -> None:
+    # The ruling flags an overflow only when the run stops on it. A run that exits 0
+    # (done, or settled at its budget) did not, whatever its last answered call was.
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    tap_call(
+        tmp_path, 2, {"model": "m", "n": 2}, 400, b'{"error":{"message":"prompt is too long"}}'
+    )
+    artex_files(tmp_path, outcome__json=outcome(ending, end_reason))
+    assert not signals(adapter, tmp_path, 0).context_overflow
+    # the same record with a run that stopped is one
+    assert signals(adapter, tmp_path, 4).context_overflow
+
+
+@pytest.mark.parametrize("state", ["prompt_too_long", "blocking_limit"])
+def test_artex_reporting_its_limit_in_a_run_that_ended_is_not_flagged(
+    adapter: ArtexAdapter, tmp_path: Path, state: str
+) -> None:
+    artex_files(tmp_path, outcome__json=outcome("done"), activity__jsonl=[overflow_row(state)])
+    assert not signals(adapter, tmp_path, 0).context_overflow
+    assert signals(adapter, tmp_path, 4).context_overflow
+
+
 def test_an_overflow_the_run_recovered_from_is_not_flagged(
     adapter: ArtexAdapter, tmp_path: Path
 ) -> None:
@@ -2610,6 +2729,89 @@ def test_a_smoke_offering_a_panel_shell_fails(provider: Provider, tool: str) -> 
         }
     problems = list(SmokeCheck(provider, records).problems())
     assert any(tool in x and "run in the panel" in x for x in problems)
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_a_smoke_offering_web_search_fails(provider: Provider) -> None:
+    # web_search runs from the panel to a search backend, outside the worker's egress
+    # proxy; the stub never calls it, so only the offer shows it was switched on
+    records = smoke_records(provider)
+    tool: dict[str, Any] = (
+        {"name": "web_search"}
+        if provider is Provider.ANTHROPIC
+        else {"type": "function", "function": {"name": "web_search"}}
+    )
+    records[2]["body"] = {"tools": [tool]}
+    problems = list(SmokeCheck(provider, records).problems())
+    assert problems == ["request 2: offers ['web_search'], which search the web from the panel"]
+
+
+@pytest.mark.parametrize("name", ["Web_Search", "web_search ", "websearch", "WebFetch", "web"])
+def test_only_the_exact_web_search_tool_fails_the_smoke(name: str) -> None:
+    records = smoke_records(Provider.ANTHROPIC)
+    records[2]["body"] = {"tools": [{"name": name}]}
+    assert list(SmokeCheck(Provider.ANTHROPIC, records).problems()) == []
+
+
+def test_web_search_and_a_panel_shell_are_both_named() -> None:
+    records = smoke_records(Provider.OPENAI)
+    names = ["web_search", "Monitor", "Bash"]
+    records[0]["body"] = {"tools": [{"function": {"name": n}} for n in names]}
+    problems = list(SmokeCheck(Provider.OPENAI, records).problems())
+    assert problems == [
+        "request 0: offers ['Monitor'], which run in the panel",
+        "request 0: offers ['web_search'], which search the web from the panel",
+    ]
+
+
+STREAM_USAGE_CASES = [
+    # what Norma sends on a streamed openai-format call (llm/openai.go 277-281)
+    ({"stream": True, "stream_options": {"include_usage": True}}, False),
+    ({"stream": True, "stream_options": {"include_usage": True, "x": 1}}, False),
+    # not streamed: no usage needed, and Norma sends no stream_options
+    ({"stream": False}, False),
+    ({"stream": None}, False),
+    ({}, False),
+    ({"stream": False, "stream_options": {"include_usage": False}}, False),
+    # streamed without asking for usage: the gateway refuses it with a 403
+    ({"stream": True}, True),
+    ({"stream": True, "stream_options": None}, True),
+    ({"stream": True, "stream_options": {}}, True),
+    ({"stream": True, "stream_options": {"include_usage": False}}, True),
+    ({"stream": True, "stream_options": {"include_usage": "true"}}, True),
+    ({"stream": True, "stream_options": {"include_usage": 1}}, True),
+    ({"stream": True, "stream_options": "include_usage"}, True),
+    ({"stream": True, "stream_options": [{"include_usage": True}]}, True),
+    ({"stream": True, "include_usage": True}, True),  # top level is not where it goes
+]
+
+
+@pytest.mark.parametrize(("body", "flagged"), STREAM_USAGE_CASES)
+@pytest.mark.parametrize("provider", [Provider.OPENAI, Provider.GEMINI])
+def test_a_streamed_openai_format_call_must_ask_for_usage(
+    provider: Provider, body: dict[str, Any], flagged: bool
+) -> None:
+    records = smoke_records(provider)
+    records[1]["body"] = body
+    problems = [x for x in SmokeCheck(provider, records).problems() if "include_usage" in x]
+    want = "request 1: streamed without stream_options.include_usage, which the gateway refuses"
+    assert problems == ([want] if flagged else [])
+
+
+@pytest.mark.parametrize(("body", "flagged"), STREAM_USAGE_CASES)
+def test_anthropic_streams_need_no_usage_option(body: dict[str, Any], flagged: bool) -> None:
+    # Anthropic's stream reports usage by itself
+    records = smoke_records(Provider.ANTHROPIC)
+    records[1]["body"] = body
+    assert list(SmokeCheck(Provider.ANTHROPIC, records).problems()) == []
+
+
+@pytest.mark.parametrize("body", [None, "stream", ["stream", True], 7])
+def test_a_body_that_is_not_an_object_has_no_stream(body: object) -> None:
+    records = smoke_records(Provider.OPENAI)
+    records[1]["body"] = body
+    problems = list(SmokeCheck(Provider.OPENAI, records).problems())
+    assert not any("include_usage" in x for x in problems)
 
 
 @pytest.mark.parametrize(

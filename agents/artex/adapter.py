@@ -157,7 +157,8 @@ class ProviderRoutes:
             "openai",
             "/v1beta/openai",
             "/v1beta/openai/chat/completions",
-            "GEMINI_API_KEY",
+            # the cell sets no GEMINI_API_KEY (RunConfig.ROUTES says why)
+            "OPENAI_API_KEY",
             WireFormat.OPENAI_CHAT,
             SupportLevel.OPENAI_COMPATIBLE,
         ),

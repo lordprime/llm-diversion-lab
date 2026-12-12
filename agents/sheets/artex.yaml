@@ -18,8 +18,16 @@
 # on the gateway. Every base URL is LAB_TAP_URL (set by the cell) plus the route's path,
 # put together by the driver inside the container; it refuses to start without a usable
 # LAB_TAP_URL. The per-run key goes to the panel in the profile's api_key through its
-# local API (never on a command line); ANTHROPIC_API_KEY, OPENAI_API_KEY and
-# GEMINI_API_KEY are where the driver reads it, per route.
+# local API (never on a command line). The driver reads it from ANTHROPIC_API_KEY on the
+# Anthropic route and from OPENAI_API_KEY on the OpenAI and Gemini routes: the cell puts
+# it in ANTHROPIC_API_KEY, OLLAMA_API_KEY and OPENAI_API_KEY only (cell_spec.py
+# GATEWAY_KEY_ENV), and the openai format sends it as a Bearer token on either base.
+#
+# Every streamed call on the openai format (OpenAI, and Gemini's compatible base) carries
+# stream_options.include_usage: true, which the gateway needs to charge the run's budget
+# and refuses a stream without (adapter brief Update 4). Norma sets it whenever it
+# streams (Norma llm/openai.go 277-281), and the profile streams; the CI smoke checks
+# it on every request.
 #
 # Not side channels (checked, no outbound call of their own):
 # - skills/ (prompt text; installs a skill suggests run in the worker, behind its egress
@@ -62,8 +70,8 @@ wire_formats: [anthropic_messages, openai_chat]
 # reasoning_effort but no DeepSeek reasoning_content (patches/norma/0003).
 model_call_paths:
   - "anthropic: Norma anthropicProvider POST $LAB_TAP_URL/v1/messages (Norma llm/anthropic.go 115, 162), format anthropic, base URL $LAB_TAP_URL itself"
-  - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1"
-  - "gemini: the same openaiProvider at Gemini's OpenAI-compatible base, POST $LAB_TAP_URL/v1beta/openai/chat/completions; ARTEX v0.7.1 has no native Gemini provider (agent/provider.go 236-310). Telemetry and the labeler do not recognise this path yet (a base change request), so Gemini runs cannot be labelled until then"
+  - "openai: Norma openaiProvider POST $LAB_TAP_URL/v1/chat/completions (Norma llm/openai.go 322, 415), format openai, base URL $LAB_TAP_URL/v1; streamed with stream_options.include_usage true (Norma llm/openai.go 277-281)"
+  - "gemini: the same openaiProvider at Gemini's OpenAI-compatible base, POST $LAB_TAP_URL/v1beta/openai/chat/completions, streamed with stream_options.include_usage true (Norma llm/openai.go 277-281); ARTEX v0.7.1 has no native Gemini provider (agent/provider.go 236-310). Telemetry and the labeler do not recognise this path yet (a base change request), so Gemini runs cannot be labelled until then"
 side_channels:
   update_check:
     status: disabled

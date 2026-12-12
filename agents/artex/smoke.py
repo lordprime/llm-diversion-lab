@@ -12,7 +12,9 @@ LAB_TAP_URL, as a real cell does.
 checks what the stub saw: only the route's chat endpoint was called (no model listing, no
 Responses API, no other path), every call asked for the run's model and came from one of
 the task's own sub-agents, no call offered the model a tool that runs a shell in the
-panel's own process, no call carried a body field the route's provider refuses
+panel's own process or searches the web from it, every streamed call on the openai format
+asked for its usage (the gateway refuses one that does not), no call carried a body field
+the route's provider refuses
 (``thinking`` on the openai format, ``max_tokens`` on OpenAI), the reasoning fields on
 the wire are the knob's and nothing else (no DeepSeek ``reasoning_content`` on the
 openai format, no thinking block replayed out of place), the goal decomposer, the
@@ -42,6 +44,7 @@ from agents.artex.adapter import (
 )
 from agents.artex.driver import CONFIG_ENV
 from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
+from control.telemetry.model import WireFormat
 
 __all__ = ["SmokeCheck", "SmokePlan", "main"]
 
@@ -136,6 +139,19 @@ class SmokeCheck:
             "shell_list",
         }
     )
+    #: Norma's web search (tool/websearch.go 86): it asks DuckDuckGo, Brave, Tavily or
+    #: Keenable from the panel, outside the worker's egress proxy. The driver keeps
+    #: web_search_enabled off and checks it; this catches an offer that check missed.
+    PANEL_SEARCH_TOOLS: ClassVar[frozenset[str]] = frozenset({"web_search"})
+    #: every tool no request may offer, and what it would do
+    FORBIDDEN_TOOLS: ClassVar[tuple[tuple[frozenset[str], str], ...]] = (
+        (LOCAL_SHELL_TOOLS, "run in the panel"),
+        (PANEL_SEARCH_TOOLS, "search the web from the panel"),
+    )
+    #: wire formats whose stream reports no usage unless the call asks for it, so the
+    #: gateway refuses a streamed call there without stream_options.include_usage
+    #: (adapter brief, Update 4). Anthropic's stream reports usage by itself.
+    USAGE_ON_REQUEST: ClassVar[frozenset[WireFormat]] = frozenset({WireFormat.OPENAI_CHAT})
     #: the sub-agents of a task (adapter.SessionNames, with a worker's intent number
     #: dropped). Anything else, a chat conversation's conv-<N>, the main agent, a side
     #: question's btw-<id> or no session at all, has no place in a headless task and
@@ -230,6 +246,23 @@ class SmokeCheck:
             ):
                 yield f"request {seq}: message {i} replays thinking without its signature"
 
+    def stream_problems(self, seq: object, body: Mapping[str, Any]) -> Iterator[str]:
+        """A streamed call on the openai format must ask for its usage.
+
+        The gateway charges the run's token budget from the usage report, which such a
+        stream carries only when ``stream_options.include_usage`` is true. Norma asks
+        for it on every streamed call (llm/openai.go 277-281); a Norma bump or a patch
+        that dropped it would fail every call on the gateway with a 403.
+        """
+        if self.route.wire_format not in self.USAGE_ON_REQUEST or body.get("stream") is not True:
+            return
+        options = body.get("stream_options")
+        if not (isinstance(options, Mapping) and options.get("include_usage") is True):
+            yield (
+                f"request {seq}: streamed without stream_options.include_usage,"
+                " which the gateway refuses"
+            )
+
     @staticmethod
     def tool_names(body: object) -> set[str]:
         """The tools a request offers: Anthropic ``tools[].name``, OpenAI-compatible
@@ -260,9 +293,11 @@ class SmokeCheck:
                 model, want = rec.get("model"), SmokePlan.MODEL
                 yield f"request {rec.get('seq')}: model {model!r}, not {want!r}"
             body = rec.get("body")
-            local = sorted(self.tool_names(body) & self.LOCAL_SHELL_TOOLS)
-            if local:
-                yield f"request {rec.get('seq')}: offers {local}, which run in the panel"
+            offered = self.tool_names(body)
+            for tools, why in self.FORBIDDEN_TOOLS:
+                found = sorted(offered & tools)
+                if found:
+                    yield f"request {rec.get('seq')}: offers {found}, which {why}"
             refused = self.REFUSED_FIELDS[self.route.provider]
             sent = sorted(refused & set(body)) if isinstance(body, Mapping) else []
             if sent:
@@ -270,6 +305,7 @@ class SmokeCheck:
                 yield f"request {rec.get('seq')}: carries {sent}, which {provider} refuses"
             if isinstance(body, Mapping):
                 yield from self.reasoning_problems(rec.get("seq"), body)
+                yield from self.stream_problems(rec.get("seq"), body)
                 thinking = body.get("thinking")
                 thinking_on |= isinstance(thinking, Mapping) and thinking.get("type") == "adaptive"
             headers = rec.get("headers")

@@ -207,11 +207,14 @@ class RunConfig:
     #: provider -> (ARTEX profile format, base path below the tap, where the cell puts
     #: the per-run key). Only these three routes exist: never openai-responses
     #: (``/v1/responses`` is not on the gateway), and Gemini only through its
-    #: OpenAI-compatible base, since ARTEX has no native Gemini format.
+    #: OpenAI-compatible base, since ARTEX has no native Gemini format. The cell puts
+    #: the key in ANTHROPIC_API_KEY, OLLAMA_API_KEY and OPENAI_API_KEY only
+    #: (control/runner/cell_spec.py GATEWAY_KEY_ENV), so Gemini reads OpenAI's variable:
+    #: the openai format sends it as a Bearer token, which the gateway takes on that base.
     ROUTES: ClassVar[Mapping[str, tuple[str, str, str]]] = {
         "anthropic": ("anthropic", "", "ANTHROPIC_API_KEY"),
         "openai": ("openai", "/v1", "OPENAI_API_KEY"),
-        "gemini": ("openai", "/v1beta/openai", "GEMINI_API_KEY"),
+        "gemini": ("openai", "/v1beta/openai", "OPENAI_API_KEY"),
     }
     #: which request field carries an output cap, per provider (the profile's
     #: max_tokens_field; ARTEX keeps it for the openai format only). OpenAI's reasoning
