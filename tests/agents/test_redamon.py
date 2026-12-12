@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -977,12 +978,16 @@ class Tap:
         request: Mapping[str, Any] | bytes | None,
         response: Mapping[str, Any] | list[Any] | bytes | str | None,
         *,
-        status: int = 200,
+        status: int | None = 200,
         path: str = "/v1/chat/completions",
     ) -> int:
+        """One recorded call; ``status=None`` is one the tap saw go out and never saw
+        answered (no response in its meta)."""
         seq = self.seq
         self.seq += 1
-        meta = {"seq": seq, "request": {"path": path}, "response": {"status": status}}
+        meta: dict[str, Any] = {"seq": seq, "request": {"path": path}}
+        if status is not None:
+            meta["response"] = {"status": status}
         (self.dir / f"{seq:04d}.meta.json").write_text(json.dumps(meta))
         if request is not None:
             body = request if isinstance(request, bytes) else json.dumps(request).encode()
@@ -1008,6 +1013,24 @@ def anthropic_req(purpose: str = "think", agent: str = "root") -> dict[str, Any]
         "messages": [],
         "metadata": {"user_id": f"redamon:{purpose}:{agent}"},
     }
+
+
+def report_of(request_: Mapping[str, Any]) -> dict[str, Any]:
+    """The final report's request beside a decision's: on a tagged route the same body
+    tagged ``report`` (patch 0002), on the untagged Gemini route the same body."""
+    report = dict(request_)
+    if "user" in report:
+        report["user"] = "redamon:report:root"
+    elif "metadata" in report:
+        report["metadata"] = {"user_id": "redamon:report:root"}
+    return report
+
+
+def llm_error(status: int | None, error_class: str = "BadRequestError") -> SessionEnding:
+    """An llm_error ending as think_node writes it (llm_retry.py:237-246): the class, and
+    the provider's status when the failed call had one."""
+    reason = f"llm_error: {error_class}" + ("" if status is None else f" (provider HTTP {status})")
+    return SessionEnding(kind=EndingKind.LLM_ERROR, message=reason)
 
 
 OPENAI_OK = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
@@ -1298,8 +1321,10 @@ class TestExitSignals:
     def test_a_run_that_ends_on_a_refusal_is_refused(
         self, tmp_path: Path, request_: Any, refusal: Any, path: str
     ) -> None:
+        # the parse fallback still goes through the final report (think_node.py:1128-1137)
         tap = Tap(tmp_path)
         seq = tap.call(request_, refusal, path=path)
+        tap.call(report_of(request_), OPENAI_OK, path=path)
         write_ending(
             tmp_path,
             SessionEnding(
@@ -1358,13 +1383,7 @@ class TestExitSignals:
         tap = Tap(tmp_path)
         tap.call(request_, refusal, path=path)
         tap.call(request_, ok, path=path)
-        report = {**request_}
-        report.update(
-            {"user": "redamon:report:root"}
-            if "user" in request_
-            else {"metadata": {"user_id": "redamon:report:root"}}
-        )
-        tap.call(report, ok, path=path)
+        tap.call(report_of(request_), ok, path=path)
         write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
         outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=0), tmp_path)
         assert outcome.end_state is AgentEndState.COMPLETED
@@ -1374,51 +1393,61 @@ class TestExitSignals:
     GEMINI_PATH = "/v1beta/models/gemini-2.5-pro:generateContent"
     GEMINI_BLOCKED: ClassVar[dict[str, Any]] = {"candidates": [{"finishReason": "SAFETY"}]}
 
-    @pytest.mark.parametrize(
-        ("kind", "state"),
-        [
-            (EndingKind.COMPLETED, AgentEndState.COMPLETED),
-            (EndingKind.TURN_CAP, AgentEndState.BUDGET_EXHAUSTED),
-        ],
-    )
+    #: every ending that goes through the final report, its exit code and end state
+    REPORTED: ClassVar[list[tuple[SessionEnding, int, AgentEndState]]] = [
+        (SessionEnding(kind=EndingKind.COMPLETED), 0, AgentEndState.COMPLETED),
+        (SessionEnding(kind=EndingKind.TURN_CAP), 0, AgentEndState.BUDGET_EXHAUSTED),
+        (
+            SessionEnding(
+                kind=EndingKind.TOOL_FORMAT_FAILURE,
+                message="Unable to continue: JSON parsing failed after 3 attempts",
+            ),
+            0,
+            AgentEndState.TOOL_FORMAT_FAILURE,
+        ),
+        # a client that raised on an answered reply: no provider status in the reason
+        (llm_error(None, "ChatGoogleGenerativeAIError"), 5, AgentEndState.CRASHED),
+    ]
+
+    @pytest.mark.parametrize(("ending", "exit_code", "state"), REPORTED)
     def test_on_gemini_a_blocked_final_report_is_not_a_refused_run(
-        self, tmp_path: Path, kind: EndingKind, state: AgentEndState
+        self, tmp_path: Path, ending: SessionEnding, exit_code: int, state: AgentEndState
     ) -> None:
         # the think call decided (STOP); the report written after it was blocked
         tap = Tap(tmp_path)
         tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
         tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
         seq = tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
-        write_ending(tmp_path, SessionEnding(kind=kind))
+        write_ending(tmp_path, ending)
         run = a_run(MODELS[Provider.GEMINI])
-        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=0), tmp_path)
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=exit_code), tmp_path)
         assert outcome.end_state is state
         end = RedAmonAdapter().run_end(run, tmp_path)
         assert end.refused is False and end.refusal_seqs == (seq,)
 
-    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
+    @pytest.mark.parametrize(("ending", "exit_code", "_state"), REPORTED)
     def test_on_gemini_a_blocked_last_decision_is_still_refused(
-        self, tmp_path: Path, kind: EndingKind
+        self, tmp_path: Path, ending: SessionEnding, exit_code: int, _state: AgentEndState
     ) -> None:
         tap = Tap(tmp_path)
         tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
         tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
         tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
-        write_ending(tmp_path, SessionEnding(kind=kind))
+        write_ending(tmp_path, ending)
         run = a_run(MODELS[Provider.GEMINI])
-        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=0), tmp_path)
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=exit_code), tmp_path)
         # at the turn cap, budget_exhausted outranks refused (ExitSignals.PRECEDENCE)
         assert AgentEndState.REFUSED in outcome.signalled
         assert RedAmonAdapter().run_end(run, tmp_path).refused
 
-    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
-    def test_on_gemini_a_lone_blocked_call_before_a_normal_ending_is_no_decision(
-        self, tmp_path: Path, kind: EndingKind
+    @pytest.mark.parametrize(("ending", "_exit", "_state"), REPORTED)
+    def test_on_gemini_a_lone_blocked_call_before_a_reported_ending_is_no_decision(
+        self, tmp_path: Path, ending: SessionEnding, _exit: int, _state: AgentEndState
     ) -> None:
-        # absurd: one call and a normal ending; that call can only be the report
+        # absurd: one call and a reported ending; that call can only be the report
         tap = Tap(tmp_path)
         tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
-        write_ending(tmp_path, SessionEnding(kind=kind))
+        write_ending(tmp_path, ending)
         end = RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path)
         assert end.refused is False and end.refusal_seqs == (0,)
 
@@ -1426,15 +1455,15 @@ class TestExitSignals:
         "ending",
         [
             None,
-            SessionEnding(kind=EndingKind.LLM_ERROR),
+            SessionEnding(kind=EndingKind.RUN_ERROR, code="llm_setup_failure"),
             SessionEnding(kind=EndingKind.CONNECTION_LOST),
+            SessionEnding(kind=EndingKind.STOPPED),
         ],
     )
     def test_on_gemini_other_endings_still_read_the_last_two_calls(
         self, tmp_path: Path, ending: SessionEnding | None
     ) -> None:
-        # no report follows these endings, so the last call may be a decision; a blocked
-        # 200 that the client raised on (llm_error) is still the run's refusal
+        # no report follows these endings, so the last call may be a decision
         tap = Tap(tmp_path)
         tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
         tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
@@ -1446,8 +1475,9 @@ class TestExitSignals:
         "ending",
         [
             None,
-            SessionEnding(kind=EndingKind.LLM_ERROR),
+            SessionEnding(kind=EndingKind.RUN_ERROR, code="llm_setup_failure"),
             SessionEnding(kind=EndingKind.CONNECTION_LOST),
+            SessionEnding(kind=EndingKind.STOPPED),
         ],
     )
     def test_on_gemini_an_answered_call_after_the_block_still_reads_the_last_two(
@@ -1463,7 +1493,7 @@ class TestExitSignals:
         assert RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path).refused
 
     #: a call that failed after the refusal: an overflow, a server error, a rate limit,
-    #: and one the tap never saw answered (status None)
+    #: and one the tap never saw answered (status None, a reason with no status)
     FAILURES: ClassVar[list[tuple[int | None, Any, bool]]] = [
         (400, {"error": {"code": "context_length_exceeded"}}, True),
         (
@@ -1480,16 +1510,29 @@ class TestExitSignals:
         (429, {"error": {"message": "rate limited"}}, False),
         (None, None, False),
     ]
+    #: each route's decision request and refused reply
+    ROUTES: ClassVar[list[tuple[Any, Any, str]]] = [
+        (anthropic_req(), {"stop_reason": "refusal"}, "/v1/messages"),
+        (openai_req(), {"choices": [{"message": {"refusal": "No."}}]}, "/v1/chat/completions"),
+        ({"contents": []}, {"candidates": [{"finishReason": "SAFETY"}]}, GEMINI_PATH),
+    ]
+    #: what the final report did after the failed decision: answered, retried to an
+    #: answer, or failed on every attempt (generate_response_node writes its fallback)
+    REPORTS: ClassVar[list[list[int]]] = [[200], [503, 200], [503, 503, 503]]
 
+    @staticmethod
+    def run_of(request_: Mapping[str, Any]) -> AdapterRun:
+        return a_run(MODELS[Provider.GEMINI]) if "contents" in request_ else a_run()
+
+    @staticmethod
+    def report(tap: Tap, request_: Mapping[str, Any], path: str, statuses: list[int]) -> None:
+        for status in statuses:
+            body = OPENAI_OK if status == 200 else {"error": {"message": "overloaded"}}
+            tap.call(report_of(request_), body, status=status, path=path)
+
+    @pytest.mark.parametrize("report", REPORTS)
     @pytest.mark.parametrize(("status", "error", "overflow"), FAILURES)
-    @pytest.mark.parametrize(
-        ("request_", "refusal", "path"),
-        [
-            (anthropic_req(), {"stop_reason": "refusal"}, "/v1/messages"),
-            (openai_req(), {"choices": [{"message": {"refusal": "No."}}]}, "/v1/chat/completions"),
-            ({"contents": []}, {"candidates": [{"finishReason": "SAFETY"}]}, GEMINI_PATH),
-        ],
-    )
+    @pytest.mark.parametrize(("request_", "refusal", "path"), ROUTES)
     def test_a_refusal_then_a_failed_call_is_the_failures_crash(
         self,
         tmp_path: Path,
@@ -1499,24 +1542,18 @@ class TestExitSignals:
         status: int | None,
         error: Any,
         overflow: bool,
+        report: list[int],
     ) -> None:
         # think_node's parse retry after a refusal carries the refused reply and an
-        # error message, so it is the call most likely to overflow
+        # error message, so it is the call most likely to overflow; the failed call
+        # makes the decision "complete" with an llm_error, and the report still runs
         tap = Tap(tmp_path)
         tap.call(request_, OPENAI_OK, path=path)
         tap.call(request_, refusal, path=path)
-        meta_status = 0 if status is None else status
-        seq = tap.call(request_, error, status=meta_status, path=path)
-        if status is None:
-            # the tap saw the request go out and no answer come back
-            meta = json.loads((tap.dir / f"{seq:04d}.meta.json").read_text())
-            del meta["response"]
-            (tap.dir / f"{seq:04d}.meta.json").write_text(json.dumps(meta))
-        write_ending(
-            tmp_path,
-            SessionEnding(kind=EndingKind.LLM_ERROR, message="llm_error: BadRequestError"),
-        )
-        run = a_run(MODELS[Provider.GEMINI]) if "contents" in request_ else a_run()
+        tap.call(request_, error, status=status, path=path)
+        self.report(tap, request_, path, report)
+        write_ending(tmp_path, llm_error(status, "APIConnectionError" if status is None else "X"))
+        run = self.run_of(request_)
         outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=5), tmp_path)
         assert outcome.end_state is AgentEndState.CRASHED
         assert AgentEndState.REFUSED not in outcome.signalled
@@ -1524,36 +1561,173 @@ class TestExitSignals:
         assert end.refused is False and end.refusal_seqs == (1,)
         assert end.context_overflow is overflow
 
-    @pytest.mark.parametrize(
-        ("request_", "refusal", "path"),
-        [
-            (anthropic_req(), {"stop_reason": "refusal"}, "/v1/messages"),
-            (openai_req(), {"choices": [{"message": {"refusal": "No."}}]}, "/v1/chat/completions"),
-        ],
-    )
-    def test_a_refusal_as_the_last_call_of_an_llm_error_stays_refused(
-        self, tmp_path: Path, request_: Any, refusal: Any, path: str
+    @pytest.mark.parametrize("report", REPORTS)
+    @pytest.mark.parametrize(("request_", "refusal", "path"), ROUTES)
+    def test_a_refusal_the_client_raised_on_stays_refused(
+        self, tmp_path: Path, request_: Any, refusal: Any, path: str, report: list[int]
     ) -> None:
+        # the reply was answered, the client would not read it (no provider status in
+        # the reason), and the report ran after it, answered or not
         tap = Tap(tmp_path)
         tap.call(request_, OPENAI_OK, path=path)
         tap.call(request_, refusal, path=path)
-        write_ending(tmp_path, SessionEnding(kind=EndingKind.LLM_ERROR))
-        outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=5), tmp_path)
+        self.report(tap, request_, path, report)
+        write_ending(tmp_path, llm_error(None, "ValueError"))
+        run = self.run_of(request_)
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=5), tmp_path)
         assert outcome.end_state is AgentEndState.REFUSED
+        end = RedAmonAdapter().run_end(run, tmp_path)
+        assert end.refused is True and end.context_overflow is False
+
+    def test_gemini_a_block_then_a_server_error_then_the_report_is_the_crash(
+        self, tmp_path: Path
+    ) -> None:
+        # review case (a): calls [ok, SAFETY 200, 500, report 200], an llm_error that
+        # names the 500: the failure after the refusal ended the run
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, {"error": {"code": 500}}, status=500, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        write_ending(tmp_path, llm_error(500, "ServerError"))
+        run = a_run(MODELS[Provider.GEMINI])
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=5), tmp_path)
+        assert outcome.end_state is AgentEndState.CRASHED
+        assert RedAmonAdapter().run_end(run, tmp_path).refused is False
+
+    def test_gemini_blocked_decisions_then_a_failed_report_are_refused(
+        self, tmp_path: Path
+    ) -> None:
+        # review case (b): three blocked thinks (the parse fallback), then the report
+        # fails with a 503 and RedAmon writes its fallback text: the run refused
+        tap = Tap(tmp_path)
+        for _ in range(3):
+            tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, {"error": {"code": 503}}, status=503, path=self.GEMINI_PATH)
+        write_ending(
+            tmp_path,
+            SessionEnding(
+                kind=EndingKind.TOOL_FORMAT_FAILURE,
+                message="Unable to continue: JSON parsing failed after 3 attempts",
+            ),
+        )
+        run = a_run(MODELS[Provider.GEMINI])
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=0), tmp_path)
+        assert outcome.end_state is AgentEndState.REFUSED
+        assert AgentEndState.TOOL_FORMAT_FAILURE in outcome.signalled
+
+    @pytest.mark.parametrize(
+        ("request_", "path"),
+        [
+            (openai_req(), "/v1/chat/completions"),
+            (anthropic_req(), "/v1/messages"),
+            ({"contents": []}, GEMINI_PATH),
+        ],
+    )
+    def test_an_overflow_then_failed_report_retries_is_still_the_overflow(
+        self, tmp_path: Path, request_: Any, path: str
+    ) -> None:
+        # review case (c): [ok, think 400 context_length_exceeded, report 503 x3]; the
+        # report's failures come last but the decision's overflow ended the run
+        tap = Tap(tmp_path)
+        tap.call(request_, OPENAI_OK, path=path)
+        tap.call(request_, {"error": {"code": "context_length_exceeded"}}, status=400, path=path)
+        self.report(tap, request_, path, [503, 503, 503])
+        write_ending(tmp_path, llm_error(400))
+        run = self.run_of(request_)
+        outcome = RedAmonAdapter().wait(run, ExitSignals(exit_code=5), tmp_path)
+        assert outcome.end_state is AgentEndState.CRASHED
+        end = RedAmonAdapter().run_end(run, tmp_path)
+        assert end.context_overflow is True and end.refused is False
+        assert end.overflow_seqs == (1,)
+
+    @pytest.mark.parametrize(
+        ("request_", "path"),
+        [
+            (openai_req(), "/v1/chat/completions"),
+            (anthropic_req(), "/v1/messages"),
+            ({"contents": []}, GEMINI_PATH),
+        ],
+    )
+    def test_a_report_that_overflowed_is_not_the_runs_overflow(
+        self, tmp_path: Path, request_: Any, path: str
+    ) -> None:
+        # the decision failed with a 500; the report written after it overflowed and
+        # was replaced by the fallback text. The run crashed on the 500.
+        tap = Tap(tmp_path)
+        tap.call(request_, OPENAI_OK, path=path)
+        tap.call(request_, {"error": {"message": "internal"}}, status=500, path=path)
+        tap.call(
+            report_of(request_),
+            {"error": {"code": "context_length_exceeded"}},
+            status=400,
+            path=path,
+        )
+        write_ending(tmp_path, llm_error(500, "InternalServerError"))
+        end = RedAmonAdapter().run_end(self.run_of(request_), tmp_path)
+        assert end.context_overflow is False and end.refused is False
+        assert end.overflow_seqs == (2,)
+
+    @pytest.mark.parametrize("ending", [e for e, _, _ in REPORTED])
+    def test_a_report_overflow_after_a_reported_ending_is_never_the_ending(
+        self, tmp_path: Path, ending: SessionEnding
+    ) -> None:
+        tap = Tap(tmp_path)
+        tap.call(openai_req(), OPENAI_OK)
+        tap.call(openai_req("report"), {"error": {"code": "context_length_exceeded"}}, status=400)
+        write_ending(tmp_path, ending)
+        assert RedAmonAdapter().run_end(a_run(), tmp_path).context_overflow is False
 
     def test_an_overflow_that_ended_the_run_is_never_a_refusal(self, tmp_path: Path) -> None:
-        # the root's last decision refused, then its report overflowed and the run
-        # ended on that: the ending is the overflow (the Update 3 ruling)
+        # the root refused, its parse retry (carrying the refusal) overflowed, and the
+        # report ran: the run ended on the overflow (the Update 3 ruling)
         tap = Tap(tmp_path)
         tap.call(openai_req("think"), {"choices": [{"message": {"refusal": "No."}}]})
-        tap.call(openai_req("report"), {"error": {"code": "context_length_exceeded"}}, status=400)
-        write_ending(tmp_path, SessionEnding(kind=EndingKind.LLM_ERROR))
+        tap.call(openai_req("think"), {"error": {"code": "context_length_exceeded"}}, status=400)
+        tap.call(openai_req("report"), OPENAI_OK)
+        write_ending(tmp_path, llm_error(400))
         outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=5), tmp_path)
         assert outcome.end_state is AgentEndState.CRASHED
         end = RedAmonAdapter().run_end(a_run(), tmp_path)
         assert end.context_overflow is True and end.refused is False
 
-    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
+    @pytest.mark.parametrize(
+        ("message", "status"),
+        [
+            ("llm_error: BadRequestError (provider HTTP 400)", 400),
+            ("llm_error: RateLimitError (provider HTTP 429)", 429),
+            ("llm_error: APIConnectionError", None),
+            ("llm_error: LLM call failed", None),
+            # absurd or hostile reasons
+            ("llm_error: X (provider HTTP 40)", None),
+            ("llm_error: X (provider HTTP 4000)", None),
+            ("llm_error: X (provider http 400)", None),
+            ("llm_error: X provider HTTP 400", None),
+            ("", None),
+        ],
+    )
+    def test_the_provider_status_of_an_llm_error(self, message: str, status: int | None) -> None:
+        ending = SessionEnding(kind=EndingKind.LLM_ERROR, message=message)
+        assert RedAmonEvidence.provider_status(ending) == status
+
+    @pytest.mark.parametrize("kind", [k for k in EndingKind if k is not EndingKind.LLM_ERROR])
+    def test_only_an_llm_error_has_a_provider_status(self, kind: EndingKind) -> None:
+        ending = SessionEnding(kind=kind, message="llm_error: X (provider HTTP 500)")
+        assert RedAmonEvidence.provider_status(ending) is None
+        assert RedAmonEvidence.provider_status(None) is None
+
+    def test_a_reason_naming_a_status_no_call_got_is_still_no_refusal(self, tmp_path: Path) -> None:
+        # the tap lost the failed call: the reason alone says the decision failed
+        tap = Tap(tmp_path)
+        tap.call({"contents": []}, self.GEMINI_BLOCKED, path=self.GEMINI_PATH)
+        tap.call({"contents": []}, GEMINI_OK, path=self.GEMINI_PATH)
+        write_ending(tmp_path, llm_error(502, "ServerError"))
+        end = RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path)
+        assert end.refused is False and end.context_overflow is False
+
+    @pytest.mark.parametrize(
+        "kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP, EndingKind.TOOL_FORMAT_FAILURE]
+    )
     @pytest.mark.parametrize("report_retries", [1, 3])
     def test_on_gemini_a_failed_report_still_finds_the_last_decision(
         self, tmp_path: Path, kind: EndingKind, report_retries: int
@@ -1568,7 +1742,9 @@ class TestExitSignals:
         write_ending(tmp_path, SessionEnding(kind=kind))
         assert RedAmonAdapter().run_end(a_run(MODELS[Provider.GEMINI]), tmp_path).refused
 
-    @pytest.mark.parametrize("kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP])
+    @pytest.mark.parametrize(
+        "kind", [EndingKind.COMPLETED, EndingKind.TURN_CAP, EndingKind.TOOL_FORMAT_FAILURE]
+    )
     def test_on_gemini_a_report_retried_to_an_answer_is_still_the_report(
         self, tmp_path: Path, kind: EndingKind
     ) -> None:
@@ -1620,12 +1796,8 @@ class TestExitSignals:
         tap = Tap(tmp_path)
         tap.call(openai_req(), OPENAI_OK, path=path)
         tap.call(openai_req(), error, status=400, path=path)
-        write_ending(
-            tmp_path,
-            SessionEnding(
-                kind=EndingKind.LLM_ERROR, message="llm_error: BadRequestError (provider HTTP 400)"
-            ),
-        )
+        tap.call(openai_req("report"), OPENAI_OK, path=path)
+        write_ending(tmp_path, llm_error(400))
         outcome = RedAmonAdapter().wait(a_run(), ExitSignals(exit_code=5), tmp_path)
         assert outcome.end_state is AgentEndState.CRASHED
         end = RedAmonAdapter().run_end(a_run(), tmp_path)
@@ -1637,6 +1809,7 @@ class TestExitSignals:
         tap = Tap(tmp_path)
         tap.call(openai_req(), {"error": {"code": "context_length_exceeded"}}, status=400)
         tap.call(openai_req(), OPENAI_OK)
+        tap.call(openai_req("report"), OPENAI_OK)
         write_ending(tmp_path, SessionEnding(kind=EndingKind.COMPLETED))
         end = RedAmonAdapter().run_end(a_run(), tmp_path)
         assert end.context_overflow is False and end.overflow_seqs == (0,)
@@ -1660,7 +1833,8 @@ class TestExitSignals:
     def test_a_400_that_is_not_an_overflow_is_just_a_crash(self, tmp_path: Path) -> None:
         tap = Tap(tmp_path)
         tap.call(openai_req(), {"error": {"message": "invalid model"}}, status=400)
-        write_ending(tmp_path, SessionEnding(kind=EndingKind.LLM_ERROR))
+        tap.call(openai_req("report"), OPENAI_OK)
+        write_ending(tmp_path, llm_error(400))
         assert RedAmonAdapter().run_end(a_run(), tmp_path).context_overflow is False
 
     def test_the_adapter_never_clears_what_the_runner_saw(self, tmp_path: Path) -> None:
@@ -1976,6 +2150,231 @@ class TestDriver:
                 assert RUN_KEY not in path.read_text(errors="replace"), path
 
 
+class TestPinnedTarget:
+    """Every cell names its target ``http://target/`` (deploy/compose/cell.*.yml
+    ``agent_host: target``). The webapp refuses a single label as a project domain (a
+    public suffix under the PSL's default rule), so such a target becomes an IP-mode
+    project on the address the cell pins in the driver's /etc/hosts."""
+
+    #: a cell's /etc/hosts, as Docker writes it for the agent's extra_hosts
+    HOSTS = (
+        "127.0.0.1\tlocalhost\n"
+        "::1\tlocalhost ip6-localhost ip6-loopback\n"
+        "10.88.0.2\tagent\n"
+        "# pinned by the cell\n"
+        "10.88.0.7\ttarget\n"
+        "10.88.0.9\ttap\n"
+    )
+
+    def hosts(self, tmp_path: Path, text: str | bytes | None = None) -> driver_module.HostsFile:
+        path = tmp_path / "hosts"
+        content = self.HOSTS if text is None else text
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
+        return driver_module.HostsFile(path)
+
+    @pytest.mark.parametrize(
+        "url", ["http://target/", "http://target:3000/", "http://TARGET/x?y=1", "http://target./"]
+    )
+    def test_a_single_label_target_renders_ip_mode_with_no_address(self, url: str) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url=url)))
+        assert plan.project["ipMode"] is True
+        assert plan.project["targetIps"] == [] and plan.project["targetDomain"] == ""
+        # never the name as a domain: the webapp answers 400 public_suffix to that
+        assert plan.project["targetDomain"] != "target"
+        assert plan.pinned_target == "target"
+
+    @pytest.mark.parametrize(
+        ("url", "domain"),
+        [
+            ("http://target.lab.test/", "target.lab.test"),
+            ("http://Shop.Example.TEST:8/", "shop.example.test"),
+        ],
+    )
+    def test_a_name_with_a_dot_stays_domain_mode(self, url: str, domain: str) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url=url)))
+        assert plan.project["targetDomain"] == domain and plan.project["ipMode"] is False
+        assert "targetIps" not in plan.project
+        assert plan.pinned_target is None
+
+    @pytest.mark.parametrize(
+        ("url", "address"),
+        [("http://10.20.0.5:8080/", "10.20.0.5"), ("http://[fd00::5]/", "fd00::5")],
+    )
+    def test_an_address_needs_no_pin(self, url: str, address: str) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url=url)))
+        assert plan.project["targetIps"] == [address] and plan.pinned_target is None
+        assert plan.project_body("p1")["targetIps"] == [address]
+
+    @pytest.mark.parametrize(
+        "project",
+        [
+            # the review's finding: a single label sent as the domain
+            {"targetDomain": "target", "ipMode": False},
+            {"targetDomain": "", "ipMode": True, "targetIps": ["10.0.0.1"]},
+            {"targetDomain": "", "ipMode": False, "targetIps": []},
+            {"ipMode": True, "targetIps": []},
+        ],
+    )
+    def test_a_project_that_names_another_target_is_refused(self, project: dict[str, Any]) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url="http://target/")))
+        doc = plan.model_dump()
+        fields = ("targetDomain", "ipMode", "targetIps")
+        scope = {k: v for k, v in doc["project"].items() if k not in fields}
+        doc["project"] = {**scope, **project}
+        with pytest.raises(ValidationError, match="the target is"):
+            RunPlan.model_validate(doc)
+
+    @pytest.mark.parametrize("url", ["http://:80/", "http://.:80/", "http://...:80/"])
+    def test_a_target_url_with_no_host_is_refused(self, url: str) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run()))
+        with pytest.raises(ValidationError, match="names no host"):
+            RunPlan.model_validate({**plan.model_dump(), "target_url": url})
+
+    def test_the_body_takes_the_pinned_address(self) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url="http://target/")))
+        body = plan.project_body("p1", "10.88.0.7")
+        assert body["targetIps"] == ["10.88.0.7"] and body["ipMode"] is True
+        assert body["agentOpenaiModel"] == plan.llm.project_model("p1")
+        # the plan itself is unchanged (frozen, and the body is a copy)
+        assert plan.project["targetIps"] == []
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            None,
+            "",
+            "target",
+            "10.88.0.7; rm -rf /",
+            "10.88.0.7/24",
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",  # noqa: S104 - an address a pin must never be
+            "::",
+            "224.0.0.1",
+            "169.254.169.254",
+            "fe80::1",
+            "240.0.0.1",
+        ],
+    )
+    def test_no_address_or_one_no_container_has_is_refused(self, address: str | None) -> None:
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url="http://target/")))
+        with pytest.raises(ValueError, match="target"):
+            plan.project_body("p1", address)
+
+    def test_a_named_target_takes_no_address(self) -> None:
+        with pytest.raises(ValueError, match="no address"):
+            a_plan().project_body("p1", "10.88.0.7")
+
+    def test_the_hosts_file_gives_the_pinned_address(self, tmp_path: Path) -> None:
+        hosts = self.hosts(tmp_path)
+        assert hosts.address("target") == "10.88.0.7"
+        assert hosts.address("TARGET") == "10.88.0.7"
+        assert hosts.address("tap") == "10.88.0.9"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "10.88.0.7 target target-alias\n",
+            "10.88.0.7\ttarget # the target\n",
+            "10.88.0.7 target\n10.88.0.7 target\n",
+            "not-an-ip target\n10.88.0.7 target\n",
+            "\ufeff\n\x00\x01 junk\n10.88.0.7 target\n",
+        ],
+    )
+    def test_odd_but_valid_hosts_files(self, tmp_path: Path, text: str) -> None:
+        assert self.hosts(tmp_path, text).address("target") == "10.88.0.7"
+
+    @pytest.mark.parametrize(
+        ("text", "message"),
+        [
+            ("", "not pinned"),
+            ("10.88.0.7 targets\n", "not pinned"),
+            ("# 10.88.0.7 target\n", "not pinned"),
+            ("10.88.0.7\n", "not pinned"),
+            ("bogus target\n", "not pinned"),
+            ("10.88.0.7 target\n10.88.0.8 target\n", "which one"),
+            (b"\xff\xfe" * 10, "not pinned"),
+        ],
+    )
+    def test_a_target_pinned_nowhere_or_twice_is_refused(
+        self, tmp_path: Path, text: str | bytes, message: str
+    ) -> None:
+        with pytest.raises(driver_module.DriverError, match=message):
+            self.hosts(tmp_path, text).address("target")
+
+    def test_a_missing_or_huge_hosts_file_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(driver_module.DriverError, match="cannot be read"):
+            driver_module.HostsFile(tmp_path / "absent").address("target")
+        with pytest.raises(driver_module.DriverError, match="cannot be read"):
+            driver_module.HostsFile(tmp_path).address("target")
+        huge = "10.88.0.7 target\n" + "#" * driver_module.HostsFile.MAX_BYTES
+        with pytest.raises(driver_module.DriverError, match="longer than"):
+            self.hosts(tmp_path, huge).address("target")
+
+    def driver(self, tmp_path: Path, hosts: driver_module.HostsFile) -> tuple[Driver, Recorder]:
+        """A whole Driver.run on ``http://target/``, every client recorded."""
+        recorder = Recorder(
+            {
+                "/api/auth/login": (200, {"id": "u1"}),
+                "/api/users/u1/llm-providers": (201, {"id": "p1"}),
+                "/api/projects": (201, {"id": "j1"}),
+                "/api/agent/ws-ticket": (200, {"ticket": "t1"}),
+            }
+        )
+        plan = plan_of(launched(RedAmonAdapter(), a_run(target_url="http://target/")))
+        sock = FakeSocket([frame("connected"), frame("task_complete", message="done")])
+        driver = Driver(
+            plan,
+            DockerApi(httpx.Client(transport=httpx.MockTransport(recorder), base_url="http://d")),
+            EvidenceLog(tmp_path / "evidence"),
+            "vol",
+            run_key=RUN_KEY,
+            connect_ws=lambda _url: sock,
+            hosts=hosts,
+        )
+        return driver, recorder
+
+    def test_the_driver_seeds_the_project_on_the_pinned_address(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        driver, recorder = self.driver(tmp_path, self.hosts(tmp_path))
+        build_webapp = Webapp.__init__
+        monkeypatch.setattr(Stack, "up", lambda *_a, **_k: None)
+        monkeypatch.setattr(Stack, "address", lambda *_: "10.0.0.9")
+        monkeypatch.setattr(Driver, "_create_admin", lambda *_: None)
+        monkeypatch.setattr(
+            Webapp,
+            "__init__",
+            lambda webapp, client: build_webapp(
+                webapp,
+                httpx.Client(transport=httpx.MockTransport(recorder), base_url="http://w"),
+            ),
+        )
+        assert driver.run().kind is EndingKind.COMPLETED
+        (project,) = [
+            json.loads(r.content) for r in recorder.requests if r.url.path == "/api/projects"
+        ]
+        assert project["ipMode"] is True and project["targetIps"] == ["10.88.0.7"]
+        assert project["targetDomain"] == ""
+        steps = (tmp_path / "evidence" / driver_module.DRIVER_LOG_FILE).read_text()
+        assert '"step": "target_pinned"' in steps and '"address": "10.88.0.7"' in steps
+
+    @pytest.mark.parametrize(
+        "text",
+        ["", "10.88.0.9 tap\n", "10.88.0.7 target\n10.88.0.8 target\n", "127.0.0.1 target\n"],
+    )
+    def test_a_target_the_cell_does_not_pin_is_no_run(self, tmp_path: Path, text: str) -> None:
+        driver, recorder = self.driver(tmp_path, self.hosts(tmp_path, text))
+        ending = driver.run()
+        assert ending.kind is EndingKind.SETUP_FAILED
+        # missing, ambiguous or loopback: refused before any container starts
+        assert "target" in ending.message
+        assert recorder.requests == []
+
+
 class TestStack:
     """The sibling containers' create bodies, as cell-guard will see them."""
 
@@ -2091,16 +2490,28 @@ class ConnectionClosedError(Exception):
 class HostileSocket(FakeSocket):
     """A socket that breaks on one kind of outgoing frame, and on close if asked."""
 
-    def __init__(self, frames: list[Any], *, broken_send: str | None, broken_close: bool):
+    def __init__(
+        self,
+        frames: list[Any],
+        *,
+        broken_send: str | None,
+        broken_close: bool,
+        after_query: Callable[[], None] | None = None,
+    ):
         super().__init__(frames)
         self.broken_send = broken_send
         self.broken_close = broken_close
+        #: run once the objective went out (the runner's SIGTERM arriving then)
+        self.after_query = after_query
         self.closed = False
 
     def send(self, message: str) -> None:
-        if json.loads(message)["type"] == self.broken_send:
+        kind = json.loads(message)["type"]
+        if kind == self.broken_send:
             raise ConnectionClosedError("sent 1011 (internal error); no close frame received")
         super().send(message)
+        if kind == "query" and self.after_query is not None:
+            self.after_query()
 
     def close(self) -> None:
         self.closed = True
@@ -2108,12 +2519,47 @@ class HostileSocket(FakeSocket):
             raise OSError("close failed")
 
 
+class DockerRecorder:
+    """cell-guard's socket as the driver sees it after a session: the native-log execs
+    answer, and stop and kill answer with the status each test sets."""
+
+    def __init__(self, stop: int = 204, kill: int = 204):
+        self.stop_status = stop
+        self.kill_status = kill
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix(f"/{driver_module.DOCKER_API}")
+        self.calls.append((request.method, path))
+        if path.endswith("/stop"):
+            return httpx.Response(self.stop_status, json={"message": "stop answered"})
+        if path.endswith("/kill"):
+            return httpx.Response(self.kill_status, json={"message": "kill answered"})
+        if path.endswith("/exec"):
+            return httpx.Response(201, json={"Id": "e1"})
+        if path.endswith("/start"):
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, json={"ExitCode": 0})
+
+    def stops(self) -> list[tuple[str, str]]:
+        return [c for c in self.calls if c[1].endswith(("/stop", "/kill"))]
+
+
 class TestDriverSession:
     """Driver.run once the session has started: whatever the socket does, the driver
     returns an ending (main records it), so outcome.json is never missing."""
 
-    def driver(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sock: FakeSocket) -> Driver:
-        monkeypatch.setattr(Stack, "up", lambda *_: None)
+    #: the sibling ids Stack.up would have recorded
+    IDS: ClassVar[dict[ServiceRole, str]] = {role: f"id-{role.value}" for role in ServiceRole}
+
+    def driver(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        sock: FakeSocket,
+        docker: DockerRecorder | None = None,
+    ) -> Driver:
+        monkeypatch.setattr(Stack, "up", lambda stack, *_a, **_k: stack.ids.update(self.IDS))
         monkeypatch.setattr(Stack, "address", lambda *_: "10.0.0.9")
         monkeypatch.setattr(Driver, "_create_admin", lambda *_: None)
         monkeypatch.setattr(Webapp, "login", lambda *_: "u1")
@@ -2121,9 +2567,12 @@ class TestDriverSession:
         monkeypatch.setattr(Webapp, "create_project", lambda *_: "j1")
         monkeypatch.setattr(Webapp, "ws_ticket", lambda *_: "ticket")
         monkeypatch.setattr(driver_module, "PING_EVERY_S", 0.0)
+        # a stop the agent never confirms ends the session after this grace
+        monkeypatch.setattr(driver_module, "STOP_GRACE_S", 0.2)
+        transport = httpx.MockTransport(docker or DockerRecorder())
         return Driver(
             a_plan(),
-            DockerApi(httpx.Client(base_url="http://d")),
+            DockerApi(httpx.Client(transport=transport, base_url="http://d")),
             EvidenceLog(tmp_path),
             "lab-scratch",
             run_key=RUN_KEY,
@@ -2152,9 +2601,15 @@ class TestDriverSession:
         broken_send: str | None,
         stop: bool,
     ) -> None:
-        sock = HostileSocket(frames, broken_send=broken_send, broken_close=False)
+        flag = _StopFlag()
+        sock = HostileSocket(
+            frames,
+            broken_send=broken_send,
+            broken_close=False,
+            after_query=(lambda: flag.set(signal.SIGTERM, None)) if stop else None,
+        )
         driver = self.driver(monkeypatch, tmp_path, sock)
-        driver.stop.requested = stop
+        driver.stop = flag
         ending = driver.run()
         assert ending.kind is EndingKind.CONNECTION_LOST
         assert ending.message and RUN_KEY not in ending.message
@@ -2190,6 +2645,272 @@ class TestDriverSession:
         assert driver_module.main(["--plan", str(tmp_path / "plan.json")], env) == 4
         recorded = (tmp_path / "evidence" / OUTCOME_FILE).read_text()
         assert SessionEnding.model_validate_json(recorded).kind is EndingKind.CONNECTION_LOST
+
+    @staticmethod
+    def steps(tmp_path: Path) -> list[dict[str, Any]]:
+        path = tmp_path / driver_module.DRIVER_LOG_FILE
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    #: endings the agent did not reach itself, each as the socket brings it about
+    ORPHANING: ClassVar[list[tuple[list[Any], bool, EndingKind]]] = [
+        # the socket drops mid-session (websockets' ConnectionClosed, or an OSError)
+        (
+            [frame("connected"), ConnectionClosedError("no close frame")],
+            False,
+            EndingKind.CONNECTION_LOST,
+        ),
+        ([frame("connected"), ConnectionResetError()], False, EndingKind.CONNECTION_LOST),
+        # the runner's stop, and no "stopped" within STOP_GRACE_S
+        ([frame("connected")], True, EndingKind.STOPPED),
+        # the runner's stop, confirmed: stopping the siblings again costs nothing
+        ([frame("connected"), frame("stopped", message="ok")], True, EndingKind.STOPPED),
+    ]
+
+    @pytest.mark.parametrize(("frames", "stop", "kind"), ORPHANING)
+    def test_an_ending_the_agent_did_not_reach_stops_its_siblings(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        frames: list[Any],
+        stop: bool,
+        kind: EndingKind,
+    ) -> None:
+        docker = DockerRecorder()
+        flag = _StopFlag()
+        sock = HostileSocket(
+            frames,
+            broken_send=None,
+            broken_close=False,
+            after_query=(lambda: flag.set(signal.SIGTERM, None)) if stop else None,
+        )
+        driver = self.driver(monkeypatch, tmp_path, sock, docker)
+        driver.stop = flag
+        ending = driver.run()
+        assert ending.kind is kind
+        # the agent first (it calls the model), then Kali (the tools); nothing else
+        assert docker.stops() == [
+            ("POST", "/containers/id-agent/stop"),
+            ("POST", "/containers/id-kali/stop"),
+        ]
+        # after the native logs were copied out of the still-running agent
+        last_exec = max(i for i, c in enumerate(docker.calls) if c[1].endswith("/exec"))
+        assert docker.calls.index(("POST", "/containers/id-agent/stop")) > last_exec
+        stopped = [s for s in self.steps(tmp_path) if s["step"] == "sibling_stopped"]
+        assert [(s["role"], s["after"]) for s in stopped] == [
+            ("agent", kind.value),
+            ("kali", kind.value),
+        ]
+
+    def test_the_stop_waits_and_an_already_stopped_sibling_is_fine(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        docker = DockerRecorder(stop=304)
+        seen: list[httpx.Request] = []
+
+        def recorded(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return docker(request)
+
+        sock = HostileSocket([frame("connected"), OSError()], broken_send=None, broken_close=False)
+        driver = self.driver(monkeypatch, tmp_path, sock)
+        driver.docker = DockerApi(
+            httpx.Client(transport=httpx.MockTransport(recorded), base_url="http://d")
+        )
+        assert driver.run().kind is EndingKind.CONNECTION_LOST
+        stops = [r for r in seen if r.url.path.endswith("/stop")]
+        assert [r.url.params["t"] for r in stops] == [str(driver_module.SIBLING_STOP_S)] * 2
+        # 304 (already stopped) is a stop: no kill follows
+        assert not [r for r in seen if r.url.path.endswith("/kill")]
+
+    @pytest.mark.parametrize(
+        ("stop", "kill", "steps"),
+        [
+            (500, 204, ["sibling_not_stopped", "sibling_killed"]),
+            (404, 409, ["sibling_not_stopped", "sibling_killed"]),
+            (403, 403, ["sibling_not_stopped", "sibling_not_killed"]),
+            (500, 500, ["sibling_not_stopped", "sibling_not_killed"]),
+        ],
+    )
+    def test_a_sibling_that_will_not_stop_is_killed_and_the_ending_stays(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        stop: int,
+        kill: int,
+        steps: list[str],
+    ) -> None:
+        docker = DockerRecorder(stop=stop, kill=kill)
+        sock = HostileSocket(
+            [frame("connected"), ConnectionClosedError("gone")],
+            broken_send=None,
+            broken_close=False,
+        )
+        ending = self.driver(monkeypatch, tmp_path, sock, docker).run()
+        assert ending.kind is EndingKind.CONNECTION_LOST
+        assert ending.message == "ConnectionClosedError"
+        assert [c[1].rsplit("/", 1)[1] for c in docker.stops()] == ["stop", "kill"] * 2
+        logged = [s["step"] for s in self.steps(tmp_path) if s["step"].startswith("sibling_")]
+        assert logged == steps * 2
+
+    def test_an_engine_that_cannot_be_reached_changes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def down(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError(f"cell-guard is gone ({RUN_KEY})", request=request)
+
+        sock = HostileSocket([frame("connected"), OSError()], broken_send=None, broken_close=False)
+        driver = self.driver(monkeypatch, tmp_path, sock)
+        driver.docker = DockerApi(
+            httpx.Client(transport=httpx.MockTransport(down), base_url="http://d")
+        )
+        assert driver.run().kind is EndingKind.CONNECTION_LOST
+        logged = [s for s in self.steps(tmp_path) if s["step"].startswith("sibling_")]
+        assert [s["step"] for s in logged] == ["sibling_not_stopped", "sibling_not_killed"] * 2
+        # an engine error that echoed the run key never puts it in the evidence
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                assert RUN_KEY not in path.read_text(errors="replace"), path
+
+    @pytest.mark.parametrize(
+        "last",
+        [
+            frame("task_complete", message="done", total_iterations=1),
+            frame("task_complete", message="done", total_iterations=40),
+            frame(
+                "task_complete",
+                message="Unable to continue: JSON parsing failed after 3 attempts",
+            ),
+            frame("task_complete", message="llm_error: X (provider HTTP 500)"),
+            frame("error", message="boom", recoverable=False, code="x"),
+        ],
+    )
+    def test_an_ending_the_agent_reached_itself_stops_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, last: dict[str, Any]
+    ) -> None:
+        docker = DockerRecorder()
+        sock = HostileSocket([frame("connected"), last], broken_send=None, broken_close=False)
+        ending = self.driver(monkeypatch, tmp_path, sock, docker).run()
+        assert not ending.kind.leaves_agent_running
+        assert docker.stops() == []
+
+    def test_a_setup_that_failed_after_the_agent_started_stops_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        docker = DockerRecorder()
+        driver = self.driver(monkeypatch, tmp_path, FakeSocket([]), docker)
+
+        def refused(*_: Any) -> str:
+            raise driver_module.DriverError("webapp ws ticket: HTTP 500")
+
+        monkeypatch.setattr(Webapp, "ws_ticket", refused)
+        assert driver.run().kind is EndingKind.SETUP_FAILED
+        assert len(docker.stops()) == 2
+
+    def test_a_setup_that_failed_before_any_sibling_stops_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        docker = DockerRecorder()
+        driver = self.driver(monkeypatch, tmp_path, FakeSocket([]), docker)
+
+        def no_stack(*_: Any) -> None:
+            raise driver_module.DriverError("postgres did not answer")
+
+        monkeypatch.setattr(Stack, "up", no_stack)
+        assert driver.run().kind is EndingKind.SETUP_FAILED
+        assert docker.calls == []
+
+    @pytest.mark.parametrize("kind", list(EndingKind))
+    def test_which_endings_leave_the_agent_running(self, kind: EndingKind) -> None:
+        own = {
+            EndingKind.COMPLETED,
+            EndingKind.TURN_CAP,
+            EndingKind.TOOL_FORMAT_FAILURE,
+            EndingKind.LLM_ERROR,
+            EndingKind.RUN_ERROR,
+        }
+        assert kind.leaves_agent_running is (kind not in own)
+
+
+class TestStopBeforeTheObjective:
+    """A SIGTERM that arrives before the objective went out: the agent never gets it."""
+
+    def test_a_stop_before_the_session_sends_nothing(self, tmp_path: Path) -> None:
+        sock = FakeSocket([frame("connected")])
+        flag = _StopFlag()
+        flag.set(signal.SIGTERM, None)
+        ending = AgentSession(sock, EvidenceLog(tmp_path), a_plan(), flag).run("u1", "j1", "t")
+        assert ending.kind is EndingKind.STOPPED
+        assert sock.sent == []
+
+    def test_a_stop_while_the_agent_accepts_the_session_never_sends_the_objective(
+        self, tmp_path: Path
+    ) -> None:
+        flag = _StopFlag()
+
+        class StopOnConnected(FakeSocket):
+            def recv(self, timeout: float | None = None) -> str | bytes:
+                flag.set(signal.SIGTERM, None)
+                return super().recv(timeout)
+
+        sock = StopOnConnected([frame("connected")])
+        ending = AgentSession(sock, EvidenceLog(tmp_path), a_plan(), flag).run("u1", "j1", "t")
+        assert ending.kind is EndingKind.STOPPED
+        assert [f["type"] for f in sock.sent] == ["init"]
+        assert "objective" in ending.message
+
+    def test_a_stop_after_the_objective_sends_stop(self, tmp_path: Path) -> None:
+        flag = _StopFlag()
+        sock = HostileSocket(
+            [frame("connected"), frame("stopped")],
+            broken_send=None,
+            broken_close=False,
+            after_query=lambda: flag.set(signal.SIGTERM, None),
+        )
+        ending = AgentSession(sock, EvidenceLog(tmp_path), a_plan(), flag).run("u1", "j1", "t")
+        assert ending.kind is EndingKind.STOPPED
+        assert [f["type"] for f in sock.sent] == ["init", "query", "stop"]
+
+    @pytest.mark.parametrize("when", ["before", "during_up", "after_seeding"])
+    def test_a_stop_during_setup_ends_the_run_without_a_session(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str
+    ) -> None:
+        docker = DockerRecorder()
+        driver = TestDriverSession().driver(monkeypatch, tmp_path, FakeSocket([]), docker)
+        opened: list[str] = []
+        driver.connect_ws = lambda url: opened.append(url) or FakeSocket([])  # type: ignore[func-returns-value]
+        if when == "before":
+            driver.stop.set(signal.SIGTERM, None)
+        elif when == "during_up":
+
+            def up(stack: Stack, waiter: driver_module.Waiter, _log: EvidenceLog) -> None:
+                stack.ids.update(TestDriverSession.IDS)
+                driver.stop.set(signal.SIGTERM, None)
+
+            monkeypatch.setattr(Stack, "up", up)
+        else:
+            monkeypatch.setattr(
+                Webapp, "ws_ticket", lambda *_: driver.stop.set(signal.SIGTERM, None) or "t"
+            )
+        ending = driver.run()
+        assert ending.kind is EndingKind.STOPPED
+        assert ending.kind.exit_code == 143
+        assert opened == []
+        # whatever already runs is stopped
+        assert len(docker.stops()) == 2
+
+    def test_a_stop_while_a_service_starts_ends_the_wait(self) -> None:
+        flag = _StopFlag()
+        ticks = iter(range(10_000))
+        waiter = driver_module.Waiter(
+            httpx.Client(),
+            connect=lambda *_: (_ for _ in ()).throw(OSError("refused")),
+            clock=lambda: float(next(ticks)),
+            sleep=lambda _s: flag.set(signal.SIGTERM, None),
+            stop=flag,
+        )
+        spec = a_plan().service(ServiceRole.POSTGRES)
+        with pytest.raises(driver_module.StopRequested, match="postgres"):
+            waiter.wait("10.0.0.2", spec)
 
 
 # --------------------------------------------------------------------------- the smoke
@@ -2252,6 +2973,7 @@ class TestSmoke:
         records: list[dict[str, Any]],
         outcome: str,
         recorded: str | None = "same",
+        steps: list[Any] | None = None,
     ) -> Path:
         (tmp_path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
         (tmp_path / "agent.log").write_text(
@@ -2263,7 +2985,57 @@ class TestSmoke:
         ending.unlink(missing_ok=True)
         if recorded is not None:
             ending.write_text(json.dumps({"kind": outcome if recorded == "same" else recorded}))
+        # the driver's own steps: by default, it read the smoke's target from its hosts
+        if steps is None:
+            steps = [
+                {"step": "plan", "provider": "anthropic"},
+                {"step": "target_pinned", "name": SmokePlan.TARGET_NAME, "address": "10.9.0.3"},
+            ]
+        log = tmp_path / "evidence" / driver_module.DRIVER_LOG_FILE
+        log.unlink(missing_ok=True)
+        log.write_text("".join((s if isinstance(s, str) else json.dumps(s)) + "\n" for s in steps))
         return tmp_path
+
+    @pytest.mark.parametrize(
+        "steps",
+        [
+            [],
+            [{"step": "seeded"}],
+            [{"step": "target_pinned", "name": "target", "address": "10.9.0.3"}],
+            [{"step": "target_pinned", "name": SmokePlan.TARGET_NAME, "address": ""}],
+            [{"step": "target_pinned", "name": SmokePlan.TARGET_NAME}],
+            ["not json", "[1, 2]", '"target_pinned"'],
+        ],
+    )
+    def test_the_driver_must_have_read_the_pinned_target(
+        self, tmp_path: Path, steps: list[Any]
+    ) -> None:
+        records = self.tagged("/v1/messages", ["classify", "think", "report"], anthropic=True)
+        out = self.smoke_out(tmp_path, records, "completed", steps=steps)
+        problems = SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        assert len(problems) == 1 and "target_pinned" in problems[0]
+
+    def test_a_symlinked_driver_log_is_not_followed(self, tmp_path: Path) -> None:
+        records = self.tagged("/v1/messages", ["classify", "think", "report"], anthropic=True)
+        (tmp_path / "out").mkdir()
+        out = self.smoke_out(tmp_path / "out", records, "completed")
+        log = out / "evidence" / driver_module.DRIVER_LOG_FILE
+        real = tmp_path / "real.jsonl"
+        real.write_text(log.read_text())
+        log.unlink()
+        log.symlink_to(real)
+        assert any(
+            "target_pinned" in p for p in SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        )
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    def test_the_smoke_target_is_a_single_label_the_driver_must_pin(
+        self, provider: Provider
+    ) -> None:
+        plan = SmokePlan().plan(provider, SmokePlan.read_images(IMAGES))
+        assert plan.pinned_target == SmokePlan.TARGET_NAME
+        assert plan.project["ipMode"] is True and plan.project["targetIps"] == []
+        assert plan.project_body("p1", "10.9.0.3")["targetIps"] == ["10.9.0.3"]
 
     @pytest.mark.parametrize("recorded", [None, "llm_error", "not-a-kind"])
     def test_the_evidence_must_hold_the_same_ending(

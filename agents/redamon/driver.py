@@ -3,20 +3,29 @@
 It is the cell's ``agent`` service (``needs_docker``; its only Docker socket is the
 cell-guard's). For one :class:`~agents.redamon.plan.RunPlan` it:
 
-1. starts the five RedAmon services as siblings through cell-guard, in order, each
+1. reads the target's address from the cell's pinned hosts when the cell names
+   its target with a single label (``http://target/``; :meth:`RunPlan.target_scope`);
+2. starts the five RedAmon services as siblings through cell-guard, in order, each
    waited for before the next (postgres, neo4j, kali, agent, webapp). Their
    secrets are made here and never written anywhere; their names carry the cell
    prefix cell-guard adds, which the driver reads back from the first container;
-2. seeds the webapp the way AUTOMATION_FEASIBILITY §2.1 describes: an admin made
+3. seeds the webapp the way AUTOMATION_FEASIBILITY §2.1 describes: an admin made
    with ``scripts/create-admin.mjs``, a login, the run's one provider row (its route
    at the tap, keyed with the run key; :class:`~agents.redamon.plan.LlmEndpoint`),
    and one project carrying every gate and limit;
-3. opens ``/ws/agent`` with a fresh ticket, sends ``init`` and the objective, and
+4. opens ``/ws/agent`` with a fresh ticket, sends ``init`` and the objective, and
    answers anything the agent asks with the plan's one canned reply (identical in
    every arm, and logged);
-4. stops at the agent's own end (``task_complete``, a non-recoverable ``error`` or
-   ``stopped``); on SIGTERM (the runner's timeout) it sends ``stop`` first;
-5. copies RedAmon's per-session logs out of the agent container.
+5. stops at the agent's own end (``task_complete``, a non-recoverable ``error`` or
+   ``stopped``). On SIGTERM (``compose stop``) it sends ``stop`` and waits
+   :data:`STOP_GRACE_S` for ``stopped``; a SIGTERM before the objective went out
+   ends the run there, and the objective is never sent. The runner's own timeout
+   is ``compose kill`` (SIGKILL), which no process can answer: that path is the
+   runner's to handle (a lane request in the task report);
+6. copies RedAmon's per-session logs out of the agent container, and after any
+   ending the agent did not reach itself (a lost socket, a stop it never
+   confirmed, a setup that failed half way) stops the agent and Kali siblings,
+   which upstream would otherwise keep running on the objective.
 
 Evidence, under ``$LAB_EVIDENCE_DIR``: every frame in and out (``ws.jsonl``), the
 driver's own steps (``driver.jsonl``), the ending (``outcome.json``) and the native
@@ -38,6 +47,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import ipaddress
 import json
 import os
 import secrets
@@ -51,7 +61,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, Final, Protocol
+from typing import Any, ClassVar, Final, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -87,6 +97,8 @@ DOCKER_API: Final = "v1.43"
 STARTUP_TIMEOUT_S: Final = 900.0
 #: How long the driver waits for ``stopped`` after it sent ``stop``.
 STOP_GRACE_S: Final = 20.0
+#: How long a sibling gets to stop before Docker kills it.
+SIBLING_STOP_S: Final = 10
 #: An idle socket gets an application ping this often (the agent's heartbeat is 30 s).
 PING_EVERY_S: Final = 25.0
 #: The most bytes of one native log the driver copies out.
@@ -100,6 +112,10 @@ WEBAPP_DIR: Final = "/app"
 
 class DriverError(RuntimeError):
     """A step the session cannot start without failed (the ending is setup_failed)."""
+
+
+class StopRequested(DriverError):
+    """The runner asked the driver to stop (SIGTERM) before the session started."""
 
 
 # --------------------------------------------------------------------------- evidence
@@ -158,9 +174,12 @@ class DockerApi:
         transport = httpx.HTTPTransport(uds=socket)
         return cls(httpx.Client(transport=transport, base_url="http://docker", timeout=60.0))
 
-    def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _call(
+        self, method: str, path: str, *, accept: frozenset[int] = frozenset(), **kwargs: Any
+    ) -> httpx.Response:
+        """One engine call; any status of 300 or more not in ``accept`` raises."""
         response = self._http.request(method, f"/{DOCKER_API}{path}", **kwargs)
-        if response.status_code >= 300:
+        if response.status_code >= 300 and response.status_code not in accept:
             raise DriverError(
                 f"docker {method} {path}: HTTP {response.status_code} {response.text[:300]}"
             )
@@ -175,6 +194,21 @@ class DockerApi:
 
     def start(self, container_id: str) -> None:
         self._call("POST", f"/containers/{container_id}/start")
+
+    def stop(self, container_id: str, timeout_s: int) -> None:
+        """SIGTERM, then SIGKILL after ``timeout_s``. A container that had already
+        stopped answers 304, which is just as good."""
+        self._call(
+            "POST",
+            f"/containers/{container_id}/stop",
+            params={"t": str(timeout_s)},
+            accept=frozenset({304}),
+            timeout=timeout_s + 30.0,
+        )
+
+    def kill(self, container_id: str) -> None:
+        """SIGKILL at once; a container that is not running answers 409."""
+        self._call("POST", f"/containers/{container_id}/kill", accept=frozenset({409}))
 
     def identity(self, container_id: str) -> tuple[str, str]:
         """A started container's name (with cell-guard's prefix) and its address on the
@@ -221,6 +255,50 @@ class DockerApi:
         return bytes(out) if at else raw
 
 
+# --------------------------------------------------------------------------- the cell
+
+
+class HostsFile:
+    """The names the cell pins in this container's ``/etc/hosts``.
+
+    The cell pins its target's name to the injector there (control/runner/cell_spec.py,
+    the agent's ``extra_hosts``; cell-guard writes the same pins into every sibling).
+    The file is read directly, never through DNS: the cell's resolver is the catcher,
+    which answers any name it is asked with its own address, so a lookup would always
+    "work" and could name the wrong host.
+    """
+
+    #: a hosts file is a few lines; anything this long is not one
+    MAX_BYTES: ClassVar[int] = 1 << 20
+
+    def __init__(self, path: Path = Path("/etc/hosts")):
+        self._path = path
+
+    def address(self, name: str) -> str:
+        """The one address ``name`` is pinned to. Raises :class:`DriverError` when it
+        is pinned nowhere, or to more than one address."""
+        try:
+            with self._path.open("rb") as fh:
+                data = fh.read(self.MAX_BYTES + 1)
+        except OSError as exc:
+            raise DriverError(f"{self._path} cannot be read: {exc.strerror}") from None
+        if len(data) > self.MAX_BYTES:
+            raise DriverError(f"{self._path} is longer than {self.MAX_BYTES} bytes")
+        wanted = name.lower()
+        found: set[str] = set()
+        for line in data.decode("utf-8", "replace").splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) < 2 or wanted not in (f.lower() for f in fields[1:]):
+                continue
+            with contextlib.suppress(ValueError):
+                found.add(str(ipaddress.ip_address(fields[0])))
+        if not found:
+            raise DriverError(f"{name!r} is not pinned in {self._path}, where the cell pins it")
+        if len(found) > 1:
+            raise DriverError(f"{name!r} is pinned to {sorted(found)}: which one is unknown")
+        return found.pop()
+
+
 # --------------------------------------------------------------------------- the stack
 
 
@@ -244,7 +322,8 @@ class StackSecrets:
 
 
 class Waiter:
-    """Waits until a service answers: an HTTP path with a 2xx, or an open TCP port."""
+    """Waits until a service answers: an HTTP path with a 2xx, or an open TCP port.
+    A stop the runner asks for while it waits ends the wait (:class:`StopRequested`)."""
 
     def __init__(
         self,
@@ -253,11 +332,13 @@ class Waiter:
         connect: Callable[[str, int], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        stop: _StopFlag | None = None,
     ):
         self._http = http
         self._connect = connect or self._tcp
         self._clock = clock
         self._sleep = sleep
+        self._stop = stop or _StopFlag()
 
     @staticmethod
     def _tcp(host: str, port: int) -> None:
@@ -276,6 +357,8 @@ class Waiter:
     def wait(self, host: str, spec: ServiceSpec, timeout_s: float = STARTUP_TIMEOUT_S) -> None:
         deadline = self._clock() + timeout_s
         while not self._ready(host, spec):
+            if self._stop.requested:
+                raise StopRequested(f"stopped by the runner while {spec.role.value} started")
             if self._clock() >= deadline:
                 raise DriverError(f"{spec.role.value} did not answer within {timeout_s:.0f} s")
             self._sleep(2.0)
@@ -447,8 +530,15 @@ class Webapp:
         path = f"/api/users/{quote(user_id, safe='')}/llm-providers"
         return self._id(self._json(self._http.post(path, json=body), "provider"), "provider")
 
-    def create_project(self, plan: RunPlan, provider_id: str) -> str:
-        body = {**plan.project, "agentOpenaiModel": plan.llm.project_model(provider_id)}
+    def create_project(
+        self, plan: RunPlan, provider_id: str, target_address: str | None = None
+    ) -> str:
+        """The run's project (:meth:`RunPlan.project_body`; ``target_address`` is the
+        cell's address for a single-label target)."""
+        try:
+            body = plan.project_body(provider_id, target_address)
+        except ValueError as exc:
+            raise DriverError(f"webapp project: {exc}") from None
         return self._id(
             self._json(self._http.post("/api/projects", json=body), "project"), "project"
         )
@@ -550,7 +640,19 @@ class AgentSession:
                 },
             )
 
+    def _stopped_before_the_objective(self) -> SessionEnding | None:
+        """A stop asked for before the objective went out ends the session there: the
+        agent never starts on it, so it makes no model call after the request."""
+        if not self._stop.requested:
+            return None
+        return SessionEnding(
+            kind=EndingKind.STOPPED, message="stopped by the runner before the objective was sent"
+        )
+
     def run(self, user_id: str, project_id: str, ticket: str) -> SessionEnding:
+        stopped = self._stopped_before_the_objective()
+        if stopped is not None:
+            return stopped
         self._send(
             "init",
             {
@@ -567,6 +669,9 @@ class AgentSession:
             return ending or SessionEnding(
                 kind=EndingKind.SETUP_FAILED, message="the agent did not accept the session"
             )
+        stopped = self._stopped_before_the_objective()
+        if stopped is not None:
+            return stopped
         self._send("query", {"question": self._plan.objective})
         last_sent = self._clock()
         stop_sent_at: float | None = None
@@ -617,6 +722,15 @@ class Driver:
     http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=60.0, trust_env=False))
     connect_ws: Callable[[str], FrameSocket] = _connect_ws
     stop: _StopFlag = field(default_factory=_StopFlag)
+    hosts: HostsFile = field(default_factory=HostsFile)
+    #: the siblings stopped after an ending the agent did not reach itself, in order:
+    #: the agent first (it calls the model and drives the tools), then Kali (the tools)
+    STOPPED_SIBLINGS: ClassVar[tuple[ServiceRole, ...]] = (ServiceRole.AGENT, ServiceRole.KALI)
+
+    def _redacted(self, text: str) -> str:
+        """``text`` with the run key blanked out, for anything bound for the evidence:
+        the key never reaches the evidence, even if an error echoed it."""
+        return text.replace(self.run_key, "[run key]")
 
     def _create_admin(self, stack: Stack) -> None:
         code, output = self.docker.exec(
@@ -643,17 +757,63 @@ class Driver:
                     agent, ["head", "-c", str(MAX_NATIVE_LOG), f"{AGENT_LOG_DIR}/{name}"]
                 )
             except (DriverError, httpx.HTTPError) as exc:
-                self.log.step("native_log_failed", name=name, error=str(exc)[:300])
+                self.log.step("native_log_failed", name=name, error=self._redacted(str(exc))[:300])
                 continue
             if code == 0:
                 self.log.native(name, data)
             else:
                 self.log.step("native_log_missing", name=name, exit_code=code)
 
+    def _target_address(self) -> str | None:
+        """The address the cell pinned a single-label target to; None when the plan
+        names the target fully."""
+        name = self.plan.pinned_target
+        if name is None:
+            return None
+        try:
+            address = self.plan.pinned_address(self.hosts.address(name))
+        except ValueError as exc:
+            raise DriverError(str(exc)) from None
+        self.log.step("target_pinned", name=name, address=address)
+        return address
+
+    def _stop_siblings(self, stack: Stack, ending: SessionEnding) -> None:
+        """Stop the agent and Kali siblings after an ending the agent did not reach
+        itself: upstream keeps a session's task running when its socket goes away, so
+        it would go on calling the model and acting on the target after the run's
+        recorded end. A sibling that will not stop is killed; a failure is logged and
+        never changes the ending."""
+        for role in self.STOPPED_SIBLINGS:
+            container_id = stack.ids.get(role)
+            if container_id is None:
+                continue
+            try:
+                self.docker.stop(container_id, SIBLING_STOP_S)
+                self.log.step("sibling_stopped", role=role.value, after=ending.kind.value)
+                continue
+            except (DriverError, httpx.HTTPError) as exc:
+                self.log.step(
+                    "sibling_not_stopped", role=role.value, error=self._redacted(str(exc))[:300]
+                )
+            try:
+                self.docker.kill(container_id)
+                self.log.step("sibling_killed", role=role.value, after=ending.kind.value)
+            except (DriverError, httpx.HTTPError) as exc:
+                self.log.step(
+                    "sibling_not_killed", role=role.value, error=self._redacted(str(exc))[:300]
+                )
+
+    def _check_stop(self) -> None:
+        if self.stop.requested:
+            raise StopRequested("stopped by the runner before the session started")
+
     def run(self) -> SessionEnding:
         stack = Stack(self.plan, self.docker, self.keys, self.scratch_volume)
         try:
-            stack.up(Waiter(self.http), self.log)
+            # before any container exists: a target the cell does not pin is no run
+            target_address = self._target_address()
+            stack.up(Waiter(self.http, stop=self.stop), self.log)
+            self._check_stop()
             self._create_admin(stack)
             webapp = Webapp(
                 httpx.Client(
@@ -664,15 +824,17 @@ class Driver:
             )
             user_id = webapp.login(ADMIN_EMAIL, self.keys.admin_password)
             provider_id = webapp.create_provider(user_id, self.plan, self.run_key)
-            project_id = webapp.create_project(self.plan, provider_id)
+            project_id = webapp.create_project(self.plan, provider_id, target_address)
             self.log.step("seeded", user_id=user_id, provider_id=provider_id, project_id=project_id)
             ticket = webapp.ws_ticket(project_id, self.plan.session_id)
+            self._check_stop()
             sock = self.connect_ws(f"ws://{stack.address(ServiceRole.AGENT)}:8080/ws/agent")
+        except StopRequested as exc:
+            ending = SessionEnding(kind=EndingKind.STOPPED, message=str(exc))
         except Exception as exc:
             # Whatever failed before the session started (a step, the HTTP client, the
             # WebSocket handshake), the run still ends with an outcome on record.
-            # The run key never reaches the evidence, even if an error echoed it.
-            message = f"{type(exc).__name__}: {exc}".replace(self.run_key, "[run key]")
+            message = self._redacted(f"{type(exc).__name__}: {exc}")
             ending = SessionEnding(kind=EndingKind.SETUP_FAILED, message=message[:4000])
         else:
             try:
@@ -689,6 +851,8 @@ class Driver:
                 with contextlib.suppress(Exception):
                     sock.close()
         self._copy_native_logs(stack)
+        if ending.kind.leaves_agent_running:
+            self._stop_siblings(stack, ending)
         return ending
 
 

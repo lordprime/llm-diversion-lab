@@ -22,6 +22,7 @@ Every citation is to RedAmon at commit 73ca9d3.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from enum import StrEnum
@@ -385,10 +386,92 @@ class RunPlan(_Frozen):
         kali = self.service(ServiceRole.KALI)
         if KALI_STANDIN_MARK in kali.image and not self.smoke:
             raise ValueError(f"services: the Kali stand-in {kali.image!r} is for the smoke only")
+        scope = self.target_scope(self.target_url)
+        named = {field: self.project.get(field) for field in scope}
+        if named != scope:
+            raise ValueError(f"project: the target is {scope} for {self.target_url}, not {named}")
         return self
 
     def service(self, role: ServiceRole) -> ServiceSpec:
         return next(s for s in self.services if s.role is role)
+
+    @staticmethod
+    def target_scope(target_url: str) -> dict[str, JsonValue]:
+        """How the project names the run's target, from the URL the agent is told.
+
+        * an address: IP mode on that address;
+        * a name with a dot (``target.lab.test``): domain mode on that name;
+        * a single label, the name every cell gives its target (``http://target/``):
+          IP mode with no address yet. The webapp refuses a single label as a domain:
+          under the Public Suffix List's default rule it is a public suffix itself
+          (webapp/src/lib/scopeGroups.ts:93-100, lib/publicSuffix.ts orgDomain), so
+          ``POST /api/projects`` answers 400. Only the cell knows the address behind
+          the name, so the driver fills it in (:meth:`project_body`).
+        """
+        host = RunPlan.target_host(target_url)
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None:
+            return {"targetDomain": "", "ipMode": True, "targetIps": [str(address)]}
+        if "." in host:
+            return {"targetDomain": host, "ipMode": False}
+        return {"targetDomain": "", "ipMode": True, "targetIps": []}
+
+    @staticmethod
+    def target_host(target_url: str) -> str:
+        """The target URL's host, lower-cased and without a root dot (``target.`` is
+        ``target``). Raises ``ValueError`` for a URL with no host."""
+        host = (urlsplit(target_url).hostname or "").rstrip(".")
+        if not host:
+            raise ValueError(f"target_url {target_url!r} names no host")
+        return host
+
+    @property
+    def pinned_target(self) -> str | None:
+        """The target's single-label name, whose address the cell pins; None when the
+        plan already names the target fully (an address, or a name with a dot)."""
+        scope = self.target_scope(self.target_url)
+        return self.target_host(self.target_url) if scope.get("targetIps") == [] else None
+
+    def project_body(self, provider_id: str, target_address: str | None = None) -> dict[str, Any]:
+        """The ``POST /api/projects`` body once the provider row exists: the plan's
+        project, the model that names the row, and, for a :attr:`pinned_target`, the
+        address the cell pinned it to. Raises ``ValueError`` when an address is missing,
+        not wanted, or one no container could be reached on."""
+        body: dict[str, Any] = {
+            **self.project,
+            "agentOpenaiModel": self.llm.project_model(provider_id),
+        }
+        name = self.pinned_target
+        if name is None:
+            if target_address is not None:
+                raise ValueError(f"the plan names the target ({self.target_url}); no address")
+            return body
+        if target_address is None:
+            raise ValueError(f"the target {name!r} has no address from the cell")
+        body["targetIps"] = [self.pinned_address(target_address)]
+        return body
+
+    def pinned_address(self, address: str) -> str:
+        """``address`` as the :attr:`pinned_target`'s address, normalised. Raises
+        ``ValueError`` for anything but an address a container on the cell network
+        can have (never loopback, unspecified, multicast, link-local or reserved)."""
+        name = self.pinned_target
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            raise ValueError(f"the target {name!r}: {address!r} is no address") from None
+        if (
+            parsed.is_loopback
+            or parsed.is_unspecified
+            or parsed.is_multicast
+            or parsed.is_link_local
+            or parsed.is_reserved
+        ):
+            raise ValueError(f"the target {name!r}: {parsed} is no container's address")
+        return str(parsed)
 
     def at_tap(self, tap_url: str) -> RunPlan:
         """This plan with every base URL built from ``tap_url``: the provider row's and
@@ -444,6 +527,15 @@ class EndingKind(StrEnum):
     def exit_code(self) -> int:
         """The driver's exit code: 0 only when the agent ran to an end of its own."""
         return _EXIT_CODES[self]
+
+    @property
+    def leaves_agent_running(self) -> bool:
+        """Whether RedAmon's own task may still be running after this ending. Upstream
+        keeps a session's task going when its socket goes away (websocket_api.py
+        2660-2672: "let background agents keep running"), so after a lost socket, a
+        stop the agent never confirmed or a setup that failed half way, only the
+        driver can stop it; every other ending is the agent's own."""
+        return self in (EndingKind.STOPPED, EndingKind.SETUP_FAILED, EndingKind.CONNECTION_LOST)
 
 
 _EXIT_CODES: Final = {

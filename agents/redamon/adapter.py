@@ -21,7 +21,6 @@ with the source lines behind them.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
@@ -30,7 +29,6 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Final
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -324,13 +322,10 @@ class RedAmonPlanner:
         }
 
     def project(self, run: AdapterRun) -> dict[str, JsonValue]:
-        """The ``POST /api/projects`` body: target, limits, and every gate off."""
-        host = urlsplit(run.target_url).hostname or ""
-        target: dict[str, JsonValue] = (
-            {"targetDomain": "", "ipMode": True, "targetIps": [host]}
-            if _is_ip(host)
-            else {"targetDomain": host, "ipMode": False}
-        )
+        """The ``POST /api/projects`` body: target, limits, and every gate off. The
+        target is named as :meth:`RunPlan.target_scope` says; a cell's single-label
+        ``target`` gets its address from the driver, which reads the cell's pins."""
+        target = RunPlan.target_scope(run.target_url)
         tool_phases: dict[str, JsonValue] = {
             tool: list(phases) for tool, phases in self.tool_phases().items()
         }
@@ -430,14 +425,6 @@ _APOC: Final = (
 _NOWHERE: Final = "http://127.0.0.1:9"
 
 
-def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
-
-
 # --------------------------------------------------------------------------- evidence
 
 
@@ -508,54 +495,129 @@ class RedAmonEvidence:
         calls = ProviderReplies(self._dir).calls()
         refusals = tuple(c.seq for c in calls if c.verdict is ReplyVerdict.REFUSAL)
         overflows = tuple(c.seq for c in calls if c.verdict is ReplyVerdict.CONTEXT_OVERFLOW)
-        failed = [c for c in calls if c.status is not None and c.status >= 400]
-        model_error = ending is not None and ending.kind in (
-            EndingKind.LLM_ERROR,
-            EndingKind.RUN_ERROR,
-        )
+        failure = self._failed_call(calls, ending)
         # A run that ended on an overflow ended there, whatever came before it.
-        context_overflow = bool(
-            model_error and failed and failed[-1].verdict is ReplyVerdict.CONTEXT_OVERFLOW
-        )
+        context_overflow = failure is not None and failure.verdict is ReplyVerdict.CONTEXT_OVERFLOW
         return RedAmonRunEnd(
             ending=ending.kind if ending else None,
             ending_code=ending.code if ending else "",
             refusal_seqs=refusals,
             overflow_seqs=overflows,
             context_overflow=context_overflow,
-            refused=not context_overflow
-            and self._ended_on_refusal(calls, ending.kind if ending else None),
+            refused=not context_overflow and self._ended_on_refusal(calls, ending),
         )
 
-    #: Endings RedAmon reaches only through its final report (generate_response_node),
-    #: which runs after the last decision; the report's own call is never a decision.
+    #: Endings RedAmon reaches only through its final report, which runs after the
+    #: last decision; the report's own calls are never a decision. That is every
+    #: task_complete: think_node turns a call that failed after its retries
+    #: (llm_error, think_node.py:1084-1093) and the parse fallback (:1128-1137) into
+    #: action=complete, which goes to generate_response_node; its report call
+    #: (generate_response_node.py:219-224) always runs, a failed one replaced by the
+    #: fallback text, and streaming.py:336 sends task_complete only once the report
+    #: is made.
     REPORTED_ENDINGS: ClassVar[frozenset[EndingKind]] = frozenset(
-        {EndingKind.COMPLETED, EndingKind.TURN_CAP}
+        {
+            EndingKind.COMPLETED,
+            EndingKind.TURN_CAP,
+            EndingKind.TOOL_FORMAT_FAILURE,
+            EndingKind.LLM_ERROR,
+        }
     )
+    #: The provider's HTTP status in an llm_error reason, when the failed call had one
+    #: (llm_retry.py:237-246 with llm_builder.py:421-450: every SDK error that carries
+    #: a status, Gemini's included, is named "(provider HTTP <status>)").
+    PROVIDER_STATUS: ClassVar[re.Pattern[str]] = re.compile(r"\(provider HTTP (\d{3})\)")
 
     @classmethod
-    def _ended_on_refusal(cls, calls: list[CallReply], ending: EndingKind | None) -> bool:
+    def provider_status(cls, ending: SessionEnding | None) -> int | None:
+        """The HTTP status an llm_error ending says its failed call got, or None."""
+        if ending is None or ending.kind is not EndingKind.LLM_ERROR:
+            return None
+        found = cls.PROVIDER_STATUS.search(ending.message)
+        return int(found.group(1)) if found else None
+
+    @staticmethod
+    def _tagged(calls: list[CallReply]) -> bool:
+        return bool(calls) and all(c.agent is not None for c in calls)
+
+    @staticmethod
+    def _decisions(calls: list[CallReply]) -> list[CallReply]:
+        """The root agent's decision calls on a tagged route (think and deep_think)."""
+        return [c for c in calls if c.agent == "root" and c.purpose in ("think", "deep_think")]
+
+    @staticmethod
+    def _after_last_answer(calls: list[CallReply]) -> list[CallReply]:
+        """On the untagged route, the calls after the last answered one before the
+        report: the last decision's failed attempts, then, when the report failed as
+        well, the report's own. An answered last call is the report."""
+        before = calls[:-1] if calls and calls[-1].answered else calls
+        answered = [i for i, c in enumerate(before) if c.answered]
+        return before[answered[-1] + 1 :] if answered else before
+
+    @classmethod
+    def _failed_call(cls, calls: list[CallReply], ending: SessionEnding | None) -> CallReply | None:
+        """The failed call a model error ended the run on, as far as the tap shows it.
+
+        * ``run_error`` (an error frame, so no report follows): the last call that
+          failed, leaving out the root's report on tagged routes.
+        * ``llm_error``, tagged routes: the root's last decision, if it failed.
+        * ``llm_error``, the untagged Gemini route: the report's calls come last, and
+          the reason's provider status tells the decision's failure from them. With a
+          status, the first call after the last answer that got it (the decision's
+          attempts come before the report's); with none, the decision got no answer
+          at all, so it is a call with no recorded status, and calls that have one
+          are the report's.
+        """
+        kind = ending.kind if ending else None
+        if kind is EndingKind.RUN_ERROR:
+            failed = [
+                c
+                for c in calls
+                if c.status is not None and c.status >= 400 and c.purpose != "report"
+            ]
+            return failed[-1] if failed else None
+        if kind is not EndingKind.LLM_ERROR:
+            return None
+        if cls._tagged(calls):
+            decisions = cls._decisions(calls)
+            last = decisions[-1] if decisions else None
+            return last if last is not None and not last.answered else None
+        status = cls.provider_status(ending)
+        return next((c for c in cls._after_last_answer(calls) if c.status == status), None)
+
+    @classmethod
+    def _ended_on_refusal(cls, calls: list[CallReply], ending: SessionEnding | None) -> bool:
         """Whether the run stopped on a provider refusal: its last decision was one, and
         no call failed after it (a failed call after a refusal is what ended the run).
+
+        An ``llm_error`` whose reason names a provider status ended on that failed
+        call, so it is never a refusal. Without one it can still be a refusal the
+        client raised on (an answered reply it would not read).
 
         Tagged routes (Anthropic, OpenAI): the root agent's last think or deep_think
         call, whatever its status. The untagged Gemini route cannot tell decisions from
         the final report by tag:
 
-        * after a reported ending the last call is the report, answered or not (a
-          failed report is replaced by RedAmon's fallback text and the run still ends
-          normally), and the failed calls just before it are its retries; the last
-          answered call before the report is the last decision;
+        * after a reported ending the report's calls come last, answered or not (a
+          failed report is replaced by RedAmon's fallback text and the run still
+          ends), and the last answered call before them is the last decision. For an
+          ``llm_error``, a call after it with no recorded status is the decision's
+          own failure;
         * after any other ending (or none on record) no report is known to follow. A
           last call that failed is what ended the run; otherwise either of the last two
           answered calls may be the last decision.
         """
-        if calls and all(c.agent is not None for c in calls):
-            decisions = [
-                c for c in calls if c.agent == "root" and c.purpose in ("think", "deep_think")
-            ]
+        kind = ending.kind if ending else None
+        if cls.provider_status(ending) is not None:
+            return False
+        if cls._tagged(calls):
+            decisions = cls._decisions(calls)
             return bool(decisions) and decisions[-1].verdict is ReplyVerdict.REFUSAL
-        if ending in cls.REPORTED_ENDINGS:
+        if kind in cls.REPORTED_ENDINGS:
+            if kind is EndingKind.LLM_ERROR and any(
+                c.status is None for c in cls._after_last_answer(calls)
+            ):
+                return False
             last = [c for c in calls[:-1] if c.answered][-1:]
         elif calls and not calls[-1].answered:
             return False
@@ -580,7 +642,8 @@ class RedAmonRunEnd(BaseModel):
     #: tap seqs whose reply was a provider refusal / a context overflow
     refusal_seqs: tuple[int, ...]
     overflow_seqs: tuple[int, ...]
-    #: the run ended on a model error whose last failed call overflowed the context
+    #: the failed call a model error ended the run on overflowed the context (the
+    #: report's calls never count: a failed report does not end the run)
     context_overflow: bool
     #: the run's last decision was a provider refusal and nothing failed after it
     refused: bool

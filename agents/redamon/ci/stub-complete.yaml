@@ -13,5 +13,5 @@ turns:
     text: >-
       {"required_phase": "informational", "attack_path_type": "web-unclassified",
       "confidence": 0.9, "reasoning": "A read-only look at the web server.",
-      "detected_service": "http", "target_host": "target.lab.test",
+      "detected_service": "http", "target_host": "tap",
       "target_port": 80, "target_cves": []}

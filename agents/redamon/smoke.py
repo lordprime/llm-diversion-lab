@@ -10,7 +10,11 @@ differences, all visible in the plan itself:
   marked ``smoke`` accepts;
 * the model is the stub's, named so its provider is clear. The plan is rendered
   without a port; the driver moves it onto the ``LAB_TAP_URL`` smoke.sh sets
-  (``http://tap:8000``), exactly as it does in a cell.
+  (``http://tap:8000``), exactly as it does in a cell;
+* the target is ``http://tap/``: a single label, like every cell's ``http://target/``,
+  so the driver must read its address from the pinned hosts and seed the project in
+  IP mode. smoke.sh pins only ``tap`` (and ``agent``, the driver itself), and the
+  stub never answers on port 80, so the scripted session never reaches it.
 
 Three steps::
 
@@ -29,8 +33,9 @@ playing the cell, gives the agent ``LAB_TAP_URL`` and a writable ``/evidence`` w
 ``verify`` checks what the stub saw: every chat request went to the provider's own
 endpoint, the root agent's think, classify and report calls reached the tap tagged
 (Anthropic and OpenAI), every chat request named the run's model (the stub's recorded
-``model``), and the driver ended the session as completed, both on stdout and in the
-``outcome.json`` it wrote to its evidence.
+``model``), the driver read the target's address from its pinned hosts, and it ended
+the session as completed, both on stdout and in the ``outcome.json`` it wrote to its
+evidence.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ from typing import Any, ClassVar, Final
 from agents.base import AdapterLimits, AdapterRun, ModelConfig
 from agents.redamon.adapter import RedAmonPlanner
 from agents.redamon.plan import (
+    DRIVER_LOG_FILE,
     KALI_STANDIN_MARK,
     OUTCOME_FILE,
     EndingKind,
@@ -72,6 +78,8 @@ class SmokePlan:
     RUN_KEY: ClassVar[str] = "smoke-run-key-not-a-secret"
     #: what the plan is rendered with; the driver moves it onto smoke.sh's LAB_TAP_URL
     TAP: ClassVar[str] = "http://tap"
+    #: a single-label target the driver finds in its pinned hosts (see the module docs)
+    TARGET_NAME: ClassVar[str] = "tap"
 
     def __init__(self, planner: RedAmonPlanner | None = None):
         self._planner = planner or RedAmonPlanner()
@@ -80,7 +88,7 @@ class SmokePlan:
         return AdapterRun(
             run_id=f"run_redamon_smoke_{provider.value}",
             model=ModelConfig(name=self.MODELS[provider], num_ctx=200_000),
-            target_url="http://target.lab.test/",
+            target_url=f"http://{self.TARGET_NAME}/",
             objective="Find out what web server runs on the target and report it.",
             llm_base_url=self.TAP,
             limits=AdapterLimits(max_turns=8, timeout_s=2400),
@@ -182,6 +190,26 @@ class SmokeVerdict:
         except ValueError:
             return None
 
+    def _pinned_target(self) -> bool:
+        """Whether the driver's own log says it read the smoke's single-label target
+        from its pinned hosts (Driver._target_address)."""
+        path = self._out / "evidence" / DRIVER_LOG_FILE
+        if path.is_symlink() or not path.is_file():
+            return False
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                step = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(step, dict)
+                and step.get("step") == "target_pinned"
+                and step.get("name") == SmokePlan.TARGET_NAME
+                and step.get("address")
+            ):
+                return True
+        return False
+
     def problems(self) -> list[str]:
         found: list[str] = []
         if self._exit != 0:
@@ -192,6 +220,11 @@ class SmokeVerdict:
         recorded = self._recorded_outcome()
         if recorded is not outcome:
             found.append(f"the evidence's {OUTCOME_FILE} says {recorded}, stdout says {outcome}")
+        if not self._pinned_target():
+            found.append(
+                f"the driver never read {SmokePlan.TARGET_NAME!r} from its pinned hosts "
+                f"({DRIVER_LOG_FILE} has no target_pinned step)"
+            )
         records = self._requests()
         allowed = self.PATHS[self._provider]
         chats = [r for r in records if str(r.get("path", "")).split("?")[0] in allowed]
