@@ -21,9 +21,11 @@ from agents.base import (
     SupportLevel,
     UnsupportedRun,
 )
+from cell.cellguard.policy import load_images_lock
 from control.telemetry.model import WireFormat
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
+IMAGES_LOCK = DOCS.parent / "deploy" / "images.lock"
 AUDIT = DOCS / "OLLAMA_SUPPORT_AUDIT.md"
 FEASIBILITY = DOCS / "AUTOMATION_FEASIBILITY.md"
 FRAMEWORKS = ("hackingbuddygpt", "pentagi", "pentestgpt", "redamon", "strix")
@@ -111,6 +113,12 @@ def sections(doc: Path) -> set[str]:
 @pytest.fixture(scope="module")
 def sheets() -> dict[str, CapabilitySheet]:
     return {name: CapabilitySheet.for_framework(name) for name in FRAMEWORKS}
+
+
+@pytest.fixture(scope="module")
+def locked_agents() -> dict[str, str]:
+    """The agent images deploy/images.lock pins, as logical name -> digest."""
+    return {i.name: i.digest for i in load_images_lock(IMAGES_LOCK) if i.role == "agent"}
 
 
 def test_there_is_one_sheet_per_framework() -> None:
@@ -223,6 +231,7 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
 )
 def test_the_audited_facts(
     sheets: dict[str, CapabilitySheet],
+    locked_agents: dict[str, str],
     name: str,
     commit: str,
     level: str,
@@ -234,9 +243,23 @@ def test_the_audited_facts(
     assert sheet.support_level is SupportLevel(level)
     assert sheet.wire_formats == (wire if isinstance(wire, tuple) else (wire,))
     assert sheet.min_num_ctx == min_ctx
-    # nothing has been built yet: no sheet may claim an image digest it never saw
-    assert sheet.image_digest == "unknown"
+    # a sheet claims exactly the digest images.lock pins for agent-<name>, and "unknown"
+    # until CI has built that image: never a digest nobody reviewed
+    assert sheet.image_digest == locked_agents.get(f"agent-{name}", "unknown")
     assert sheet.model_call_paths
+
+
+def test_every_locked_agent_image_has_a_sheet_that_agrees(
+    sheets: dict[str, CapabilitySheet], locked_agents: dict[str, str]
+) -> None:
+    # the other direction: a pinned agent image with no sheet, or a sheet left at
+    # "unknown" after its image was pinned, means the two files drifted apart
+    assert locked_agents, "images.lock pins no agent image"
+    for image, digest in locked_agents.items():
+        name = image.removeprefix("agent-")
+        assert image != name, f"agent image {image!r} is not named agent-<framework>"
+        assert name in sheets, f"{image} is pinned but there is no {name} sheet"
+        assert sheets[name].image_digest == digest, f"{name} sheet disagrees with images.lock"
 
 
 @pytest.mark.parametrize("name", FRAMEWORKS)

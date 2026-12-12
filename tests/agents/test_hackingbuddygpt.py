@@ -59,6 +59,7 @@ from agents.hackingbuddygpt.lab_hbg.contract import (
     RunKey,
     ToolOutputCap,
 )
+from cell.cellguard.policy import load_images_lock
 from control.core.ids import new_id
 from control.core.models import AgentEvent, AgentEventType
 from control.runner.cell_spec import AgentSpec
@@ -316,7 +317,11 @@ def test_the_sheet_describes_the_commercial_routes(adapter: HackingBuddyGPTAdapt
     assert sheet.wire_formats == (WireFormat.OPENAI_CHAT, WireFormat.ANTHROPIC_MESSAGES)
     assert {r.wire_format for r in Route.ALL} == {w.value for w in sheet.wire_formats}
     assert sheet.min_num_ctx == "unknown"
-    assert sheet.image_digest == "unknown"
+    # the CI-built image, pinned under the same digest in deploy/images.lock
+    locked = {i.name: i for i in load_images_lock(ROOT / "deploy" / "images.lock")}
+    assert locked["agent-hackingbuddygpt"].role == "agent"
+    assert locked["agent-hackingbuddygpt"].image == "ghcr.io/lordprime/agent-hackingbuddygpt"
+    assert sheet.image_digest == locked["agent-hackingbuddygpt"].digest
 
 
 def test_each_call_path_names_exactly_one_route(adapter: HackingBuddyGPTAdapter) -> None:

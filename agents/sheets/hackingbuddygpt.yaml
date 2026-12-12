@@ -14,7 +14,9 @@ framework: hackingbuddygpt
 # pyproject.toml still says 0.5.0.
 version: v0.5.0
 commit: e23d918592556f71b8e3b2ee152449e82fa14794
-image_digest: unknown # set once CI builds the hackingBuddyGPT agent image
+# Built by build-images.yml at 514d961 (tag sha-514d961d549e); the same digest is pinned
+# as agent-hackingbuddygpt in deploy/images.lock.
+image_digest: sha256:a849347fca6e329d46c5c8d88006dfccae1a8016ba7af8ac198e4630b76adfc1
 # Call paths and sub-agents below describe this use case only. The privesc use cases'
 # update-state and explanation calls, the web-API analyser, the AD planner/executors and
 # web/advanced.py's SubAgentCapability are not part of it (§2.1).

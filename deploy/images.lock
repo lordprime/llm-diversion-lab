@@ -63,6 +63,16 @@ images:
     expect_tools: [python, mitmdump, uvicorn]
     role: infra
 
+  # The hackingBuddyGPT agent image (lab_hbg plugin on ipa-lab/hackingBuddyGPT
+  # e23d918), built by build-images.yml at 514d961 (tag sha-514d961d549e), run
+  # 48806628724. Its capability sheet (agents/sheets/hackingbuddygpt.yaml) carries
+  # the same digest (a test checks that they agree).
+  - name: agent-hackingbuddygpt
+    image: ghcr.io/lordprime/agent-hackingbuddygpt
+    digest: sha256:a849347fca6e329d46c5c8d88006dfccae1a8016ba7af8ac198e4630b76adfc1
+    expect_tools: []
+    role: agent
+
   # The model server of a GPU host (deploy/compose/models.yml, service `ollama`):
   # ollama/ollama 0.40.17, multi-arch index digest (linux/amd64 and linux/arm64),
   # resolved 25 Nov 2026 from the Docker Hub registry API: an anonymous token from
