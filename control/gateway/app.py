@@ -411,10 +411,16 @@ class ModelProxy:
         headers["content-length"] = str(len(body))
         headers.update(upstream.credentials(endpoint.wire))
         url = upstream.root + path + (f"?{ruling.query}" if ruling.query else "")
-        outgoing = self._http().build_request(
-            endpoint.method, url, headers=headers, content=SentOnce(body, call.release_large)
+        # only a call that generates is metered: a model's details (/api/show) carry
+        # no usage, and charging their bytes by the estimate would cost a run for
+        # nothing the provider bills
+        meter = (
+            UsageMeter(endpoint.wire, len(body)) if endpoint.decision is Decision.ALLOW else None
         )
-        meter = UsageMeter(endpoint.wire, len(body))
+        on_sent = (call.release_large,) if meter is None else (call.release_large, meter.sent)
+        outgoing = self._http().build_request(
+            endpoint.method, url, headers=headers, content=SentOnce(body, *on_sent)
+        )
         return Relay(
             lambda: self._open(outgoing),
             label,

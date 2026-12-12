@@ -53,14 +53,15 @@ class SentOnce:
 
     httpx keeps the request (and so a plain ``bytes`` body) until the response is
     closed, which can be an hour later. This iterable hands its body over and forgets
-    it, then calls ``on_sent``, so the large-body slot the body took is freed as soon
-    as the provider has it. The caller sets ``Content-Length`` itself, so the body is
-    not sent chunked.
+    it, then calls each of ``on_sent`` in turn, once httpx has written it: so the
+    large-body slot the body took is freed as soon as the provider has it, and the
+    usage meter knows the provider may be working on it. The caller sets
+    ``Content-Length`` itself, so the body is not sent chunked.
     """
 
-    def __init__(self, body: bytes, on_sent: Callable[[], None]) -> None:
+    def __init__(self, body: bytes, *on_sent: Callable[[], None]) -> None:
         self._body: bytes | None = body
-        self._on_sent: Callable[[], None] | None = on_sent
+        self._on_sent: tuple[Callable[[], None], ...] = on_sent
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         body, self._body = self._body, None
@@ -68,9 +69,9 @@ class SentOnce:
             raise RuntimeError("the request body was already sent")
         yield body
         del body
-        on_sent, self._on_sent = self._on_sent, None
-        if on_sent is not None:
-            on_sent()
+        on_sent, self._on_sent = self._on_sent, ()
+        for callback in on_sent:
+            callback()
 
 
 def response_headers(upstream: httpx.Response) -> list[tuple[bytes, bytes]]:
@@ -93,7 +94,9 @@ class Relay:
     server then drops the connection and the client sees an incomplete response.
 
     ``meter`` reads the answer's usage on the side. ``charge`` gets it once the
-    answer is over, however it ended, even when the relay itself is cancelled: for an
+    answer is over, however it ended, even when the relay itself is cancelled (a
+    client that leaves before the headers still pays for a request the provider
+    already had: see :meth:`UsageMeter.sent`): for an
     answer that ends normally, before its last (empty) chunk is sent, so a client that
     has the whole answer always meets the charged total on its next call. ``mirror``
     then saves the run's total, after the response, so a slow database never holds
