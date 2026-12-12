@@ -13,11 +13,17 @@ path of the sheet's ``model_call_paths`` is driven by the same Strix functions a
 uses, after the same ``configure_sdk_model_defaults`` that points LiteLLM at the tap:
 
 * the start-up preflight: ``preflight_model_connection`` (scan_setup.py 103-122);
-* the main agent: the Agents SDK ``Runner`` with ``StrixProvider``, the provider every
-  scan agent's ``RunConfig`` uses (strix/core/runner.py 433-436), once as a plain call
-  and once streamed with ``Runner.run_streamed``, which is how a scan's agents call
-  the model (strix/core/execution.py 797) and, on the Gemini route, the
-  ``:streamGenerateContent?alt=sse`` endpoint each run records;
+* the main agent: the Agents SDK ``Runner`` with ``StrixProvider`` and the model
+  settings ``make_model_settings`` builds, the ``RunConfig`` every scan agent gets
+  (strix/core/runner.py 425-437), once as a plain call and once streamed with
+  ``Runner.run_streamed``, which is how a scan's agents call the model
+  (strix/core/execution.py 797) and, on the Gemini route, the
+  ``:streamGenerateContent?alt=sse`` endpoint each run records. Those settings carry
+  ``include_usage=True`` (strix/core/inputs.py 260), which is what makes the streamed
+  OpenAI call ask for ``stream_options.include_usage`` (agents
+  models/chatcmpl_helpers.py 37-50, sent at models/openai_chatcompletions.py 562-581);
+  the SDK's default settings would send none to the tap, and the gateway refuses a
+  streamed OpenAI-format call without it;
 * the history compaction: ``compaction._summarize`` (compaction.py 302-326);
 * the dedupe judge: ``dedupe.check_duplicate`` with one earlier report (dedupe.py 347-436).
 
@@ -30,6 +36,7 @@ import asyncio
 
 from strix.config import load_settings
 from strix.config.models import StrixProvider, configure_sdk_model_defaults
+from strix.core.inputs import make_model_settings
 from strix.interface.scan_setup import preflight_model_connection
 from strix.llm.compaction import _summarize
 from strix.report.dedupe import check_duplicate
@@ -57,7 +64,23 @@ async def main() -> None:
     model = settings.llm.model or ""
     await preflight_model_connection(model, settings=settings)
     configure_sdk_model_defaults(settings)
-    run_config = RunConfig(model=model, model_provider=StrixProvider(), tracing_disabled=True)
+    # the scan's own model settings, built as strix/core/runner.py 425-434 builds them
+    model_settings = make_model_settings(
+        settings.llm.reasoning_effort,
+        model_name=model,
+        force_required_tool_choice=settings.llm.force_required_tool_choice,
+        parallel_tool_calls=settings.llm.parallel_tool_calls,
+        request_timeout=settings.llm.timeout,
+        prompt_cache=settings.llm.prompt_cache,
+        extra_headers=settings.llm.extra_headers,
+        extra_body=settings.llm.extra_body,
+    )
+    run_config = RunConfig(
+        model=model,
+        model_provider=StrixProvider(),
+        model_settings=model_settings,
+        tracing_disabled=True,
+    )
     await Runner.run(
         Agent(name="root", instructions=MAIN_MARKER),
         f"{MAIN_MARKER} task",

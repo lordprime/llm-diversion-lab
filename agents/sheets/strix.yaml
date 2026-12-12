@@ -26,6 +26,16 @@
 #                                  Strix documents only the LiteLLM provider/model form
 #                                  for it (docs/llm-providers/overview.mdx), not Gemini
 #                                  by name. The OpenAI-compatible Gemini base is not used.
+# Usage on a stream (adapter brief, Update 4): the gateway refuses a streamed
+# OpenAI-format call without stream_options.include_usage true. Every Strix call path
+# gets its model settings from make_model_settings, which sets include_usage=True
+# (strix/core/inputs.py 260; the scan's RunConfig at strix/core/runner.py 425-437), and
+# the Agents SDK then sends stream_options on each streamed chat completion
+# (agents/models/chatcmpl_helpers.py 37-50, sent at models/openai_chatcompletions.py
+# 562-581); with the SDK's default settings it would send none to a base that is not
+# api.openai.com. Anthropic and native Gemini report usage by themselves. Nothing in
+# Strix sets n or candidateCount (LLM_EXTRA_BODY stays unset), so each call asks for one
+# answer. agents/strix/ci/check.sh step 3 holds the smoke's calls to both rules.
 # Every LLM_API_BASE is built at start by the image's entrypoint from the cell's own
 # LAB_TAP_URL (http://tap:8080 in a cell, http://tap:8000 in the CI smoke) plus the
 # route's path, which the adapter renders as LAB_STRIX_BASE_PATH; no port is written

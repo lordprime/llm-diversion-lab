@@ -1344,6 +1344,46 @@ def test_the_smoke_drives_the_streamed_main_agent_call() -> None:
     assert len(script["turns"]) == 5
 
 
+def test_the_smoke_main_agent_runs_with_the_scans_model_settings() -> None:
+    # A scan's RunConfig carries make_model_settings(...) (strix/core/runner.py 425-437),
+    # whose include_usage=True (strix/core/inputs.py 260) is what makes the streamed
+    # OpenAI call ask for its usage. The SDK's default settings send no stream_options
+    # to the tap, a call the gateway refuses, so the probe must not fall back to them.
+    tree = ast.parse((STRIX / "ci" / "probe_call_paths.py").read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    (built,) = [c for c in calls if c.func.id == "make_model_settings"]  # type: ignore[attr-defined]
+    (config,) = [c for c in calls if c.func.id == "RunConfig"]  # type: ignore[attr-defined]
+    # runner.py's own arguments, each from the same setting
+    assert ast.unparse(built.args[0]) == "settings.llm.reasoning_effort"
+    assert {k.arg: ast.unparse(k.value) for k in built.keywords} == {
+        "model_name": "model",
+        "force_required_tool_choice": "settings.llm.force_required_tool_choice",
+        "parallel_tool_calls": "settings.llm.parallel_tool_calls",
+        "request_timeout": "settings.llm.timeout",
+        "prompt_cache": "settings.llm.prompt_cache",
+        "extra_headers": "settings.llm.extra_headers",
+        "extra_body": "settings.llm.extra_body",
+    }
+    keywords = {k.arg: ast.unparse(k.value) for k in config.keywords}
+    assert keywords["model_settings"] == "model_settings"
+    assert keywords["model_provider"] == "StrixProvider()"
+    # both main-agent runs, the plain and the streamed one, use that one config
+    runs = [
+        c
+        for c in ast.walk(tree)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr in ("run", "run_streamed")
+        and ast.unparse(c.func.value) == "Runner"
+    ]
+    assert len(runs) == 2
+    for run in runs:
+        agent = run.args[0]
+        assert isinstance(agent, ast.Call)
+        assert "model_settings" not in {k.arg for k in agent.keywords}  # no override
+        assert {k.arg: ast.unparse(k.value) for k in run.keywords}["run_config"] == "run_config"
+
+
 def _smoke_models(check: str) -> dict[str, str]:
     """check.sh's SMOKE_MODELS literal, read without running anything."""
     found = re.search(r"^SMOKE_MODELS = (\{.*?^\})$", check, re.MULTILINE | re.DOTALL)
@@ -2601,6 +2641,21 @@ def test_an_attempt_without_an_agent_gives_no_ids(
     assert adapter.agent_ids(make_run(), built.folder.parents[3]) is None
 
 
+@pytest.mark.parametrize("agent_id", [None, ""])
+def test_an_attempt_without_an_agent_on_its_own_thread_gives_no_ids(
+    adapter: StrixAdapter, scan: tuple[HandBuiltStrixRun, TapCalls], agent_id: str | None
+) -> None:
+    # the dedupe judge's call (tap seq 5, run.json's second entry as they settle) is the
+    # only one on its thread, so no other agent's claim on the thread turns it away:
+    # only the agent-id check itself stops a None or empty id reaching telemetry
+    built, _ = scan
+    judge = built.record["llm_requests"][1]
+    assert (judge["agent_id"], judge["input_tokens"]) == (CHILD_A, 300)
+    judge["agent_id"] = agent_id
+    built.write()
+    assert adapter.agent_ids(make_run(), built.folder.parents[3]) is None
+
+
 @pytest.mark.parametrize(
     "requests",
     [
@@ -2812,10 +2867,11 @@ class SmokeReadBack:
         }
 
     @classmethod
-    def script(cls) -> str:
+    def script(cls, start: str = START) -> str:
+        """The Python check.sh feeds to the heredoc that opens with ``start``."""
         check = (STRIX / "ci" / "check.sh").read_text(encoding="utf-8")
-        assert check.count(cls.START) == 1
-        return check.split(cls.START, 1)[1].split("\nEOF\n", 1)[0] + "\n"
+        assert check.count(start) == 1
+        return check.split(start, 1)[1].split("\nEOF\n", 1)[0] + "\n"
 
     def run_step(self) -> subprocess.CompletedProcess[str]:
         self.write()
@@ -2833,10 +2889,14 @@ class SmokeReadBack:
         self.run_file.write_text(self.run.model_dump_json(), encoding="utf-8")
 
     def execute(self) -> subprocess.CompletedProcess[str]:
-        args = [str(self.out), str(self.run_file)]
+        return self.step(self.START, [str(self.out), str(self.run_file)])
+
+    @classmethod
+    def step(cls, start: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Runs the heredoc that opens with ``start`` with ``args``, as check.sh does."""
         return subprocess.run(  # noqa: S603 - our own interpreter and check.sh's own step
             [sys.executable, "-", *args],
-            input=self.script(),
+            input=cls.script(start),
             capture_output=True,
             text=True,
             cwd=ROOT,
@@ -2939,6 +2999,16 @@ class SmokeVerifyCall:
     """
 
     VERIFY = 'uv run python -m agents.ci.stub_model.verify "$SMOKE_OUT/requests.jsonl" \\\n'
+    #: where step 3's own check of the recorded requests opens
+    PATHS = '"$SMOKE_OUT/requests.jsonl" "$provider" "$model" <<\'EOF\'\n'
+    #: what the probe's five requests carry, in order (agents/strix/ci/probe_call_paths.py)
+    PROBE_TEXTS = (
+        "Reply with just 'OK'.",
+        "lab smoke: main agent task",
+        "lab smoke: streamed main agent task",
+        "lab smoke: compaction",
+        "You are an expert vulnerability report deduplication judge.",
+    )
     CASE = "\tcase $provider in\n"
     #: the route each provider's requests take, as StrixAdapter.ROUTES sends them
     KEYS: ClassVar[dict[str, dict[str, str]]] = {
@@ -3043,22 +3113,34 @@ class SmokeVerifyCall:
         self.send("/v1/messages", body, key)
 
     def probe(self, provider: str, model: str | None = None) -> None:
-        """Step 3's five probe requests on one provider's route, the fourth streamed."""
+        """Step 3's five probe requests on one provider's route, the third streamed.
+
+        Each carries its path's marker, and the streamed OpenAI one asks for its usage
+        as Strix's model settings make it (strix/core/inputs.py 260)."""
         model = self.MODELS[provider] if model is None else model
         key = self.KEYS[provider]
-        for n in range(5):
+        for n, text in enumerate(self.PROBE_TEXTS):
             stream = n == 2
             if provider == "gemini":
                 verb = "streamGenerateContent?alt=sse" if stream else "generateContent"
-                body: dict[str, Any] = {
-                    "contents": [{"role": "user", "parts": [{"text": f"p{n}"}]}]
-                }
+                body: dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": text}]}]}
                 self.send(f"/v1beta/models/{model}:{verb}", body, key)
                 continue
             path = "/v1/messages" if provider == "anthropic" else "/v1/chat/completions"
-            message = {"role": "user", "content": f"p{n}"}
+            message = {"role": "user", "content": text}
             body = {"model": model, "max_tokens": 64, "messages": [message], "stream": stream}
+            if stream and provider == "openai":
+                body["stream_options"] = {"include_usage": True}
             self.send(path, body, key)
+
+    def check_paths(
+        self, provider: str, records: list[dict[str, Any]] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Step 3's own check, as check.sh holds it, on what the stub recorded."""
+        records = self.records() if records is None else records
+        self.requests.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        args = [str(self.requests), provider, self.MODELS[provider]]
+        return SmokeReadBack.step(self.PATHS, args)
 
 
 def test_the_smoke_verify_calls_pin_each_step_to_its_route() -> None:
@@ -3225,3 +3307,171 @@ def test_the_gemini_verify_call_wants_the_key_in_its_header_and_both_endpoints(
         kept = [r for r in good if not r["path"].split("?")[0].endswith(f":{verb}")]
         code, err = call.verify(argv, kept)
         assert code == 1 and f"never called: /v1beta/models/gemini-2.5-pro:{verb}" in err, err
+
+
+# ------------------------------------------- step 3's own check (adapter brief, Update 4)
+
+
+def _streamed_openai(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The one streamed record of an OpenAI-route probe."""
+    (streamed,) = [r for r in records if r["body"].get("stream") is True]
+    return streamed
+
+
+@pytest.mark.parametrize("provider", sorted(StrixAdapter.ROUTES))
+def test_the_call_path_check_passes_each_route(tmp_path: Path, provider: str) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe(provider)
+    result = call.check_paths(provider)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"{provider}: all 4 call paths reached the tap (5 requests)" in result.stdout
+
+
+def test_the_call_path_check_lets_unstreamed_and_native_calls_go_without_usage(
+    tmp_path: Path,
+) -> None:
+    # only a streamed OpenAI-format call must ask; Anthropic and native Gemini report
+    # usage by themselves, and a plain chat completion carries it anyway
+    for provider in ("anthropic", "gemini"):
+        call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+        call.probe(provider)
+        assert not any("stream_options" in r["body"] for r in call.records())
+        assert call.check_paths(provider).returncode == 0
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    plain = [r for r in call.records() if r["body"].get("stream") is not True]
+    assert len(plain) == 4 and not any("stream_options" in r["body"] for r in plain)
+    assert call.check_paths("openai").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "missing",  # what the SDK sends with its default settings to a base not OpenAI's
+        None,
+        {},
+        {"include_usage": False},
+        {"include_usage": None},
+        {"include_usage": "true"},
+        {"include_usage": 1},
+        {"usage": True},
+        [True],
+        "include_usage",
+        {"include_usage": {"include_usage": True}},
+    ],
+)
+def test_the_call_path_check_wants_usage_on_a_streamed_openai_call(
+    tmp_path: Path, options: object
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    records = call.records()
+    body = _streamed_openai(records)["body"]
+    if options == "missing":
+        del body["stream_options"]
+    else:
+        body["stream_options"] = options
+    result = call.check_paths("openai", records)
+    assert result.returncode != 0
+    assert "seq 2 /v1/chat/completions streams without stream_options.include_usage true" in (
+        result.stderr
+    ), result.stderr
+
+
+def test_the_call_path_check_judges_a_stream_by_the_stub_too(tmp_path: Path) -> None:
+    # a body that hides its stream flag the stub still streamed for is held to the rule
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    records = call.records()
+    streamed = _streamed_openai(records)
+    del streamed["body"]["stream_options"]
+    streamed["body"]["stream"] = "yes"
+    assert streamed["stream"] is True
+    result = call.check_paths("openai", records)
+    assert result.returncode != 0 and "streams without stream_options" in result.stderr
+
+
+@pytest.mark.parametrize("body", ["a string", ["a", "list"], None, 42])
+def test_the_call_path_check_refuses_a_streamed_call_whose_body_is_not_an_object(
+    tmp_path: Path, body: object
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    records = call.records()
+    _streamed_openai(records)["body"] = body
+    result = call.check_paths("openai", records)
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "seq 2 /v1/chat/completions streams without" in result.stderr, result.stderr
+
+
+def test_the_call_path_check_holds_gemini_openai_base_to_the_same_rule(tmp_path: Path) -> None:
+    # not a route Strix takes here, but a call to it must ask for usage all the same
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("gemini")
+    records = call.records()
+    records.append(
+        {
+            "seq": 5,
+            "path": "/v1beta/openai/chat/completions",
+            "body": {"model": "gemini-2.5-pro", "messages": [], "stream": True},
+            "stream": True,
+        }
+    )
+    result = call.check_paths("gemini", records)
+    assert result.returncode != 0
+    assert "seq 5 /v1beta/openai/chat/completions streams without" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("n", "good"),
+    [
+        (1, True),
+        (None, True),
+        (2, False),
+        (0, False),
+        (-1, False),
+        ("1", False),
+        (True, False),
+        (1.0, False),
+        ([1], False),
+        (10**30, False),
+    ],
+)
+def test_the_call_path_check_wants_one_answer_a_call(tmp_path: Path, n: object, good: bool) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    records = call.records()
+    records[1]["body"]["n"] = n
+    result = call.check_paths("openai", records)
+    assert (result.returncode == 0) is good, result.stderr
+    if not good:
+        assert f"seq 1 /v1/chat/completions asks for n={n!r} answers" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("count", "good"), [(1, True), (None, True), (2, False), (0, False), ("2", False)]
+)
+def test_the_call_path_check_wants_one_gemini_candidate(
+    tmp_path: Path, count: object, good: bool
+) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("gemini")
+    records = call.records()
+    records[0]["body"]["generationConfig"] = {"candidateCount": count}
+    result = call.check_paths("gemini", records)
+    assert (result.returncode == 0) is good, result.stderr
+    if not good:
+        assert f"asks for candidateCount={count!r}" in result.stderr
+
+
+def test_the_call_path_check_still_wants_every_path_and_the_stream(tmp_path: Path) -> None:
+    call = SmokeVerifyCall(tmp_path, "stub-script.yaml")
+    call.probe("openai")
+    records = [r for r in call.records() if r["body"].get("stream") is not True]
+    result = call.check_paths("openai", records)
+    assert result.returncode != 0
+    assert "openai: no request from the main agent path" not in result.stderr
+    assert "the streamed main-agent call never reached /v1/chat/completions" in result.stderr
+    result = call.check_paths("openai", [])
+    assert result.returncode != 0 and "no request from the start-up preflight" in result.stderr

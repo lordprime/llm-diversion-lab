@@ -337,6 +337,35 @@ if not any(is_streamed_main_call(r) for r in records):
         f"{provider}: the streamed main-agent call never reached {stream_path} "
         f"(query {stream_query or 'none'}) as a stream"
     )
+
+
+def one_answer(value: object) -> bool:
+    return value is None or (type(value) is int and value == 1)
+
+
+# what the lab's gateway refuses and the stub does not (adapter brief, Update 4): a
+# streamed OpenAI-format call must ask for its usage, and no call may ask for more than
+# one answer. Strix's own model settings ask for usage (strix/core/inputs.py 260); the
+# Agents SDK sends nothing for a base that is not api.openai.com without them
+# (agents/models/chatcmpl_helpers.py 37-50). Anthropic and native Gemini report usage
+# by themselves, so only /chat/completions paths (Gemini's OpenAI base too) need it.
+for record in records:
+    seq, path = record.get("seq"), record.get("path", "").partition("?")[0]
+    body = record.get("body") if isinstance(record.get("body"), dict) else {}
+    if path.endswith("/chat/completions"):
+        options = body.get("stream_options")
+        usage = options.get("include_usage") if isinstance(options, dict) else None
+        if (body.get("stream") is True or record.get("stream") is True) and usage is not True:
+            failed.append(
+                f"{provider}: seq {seq} {path} streams without stream_options.include_usage "
+                f"true (stream_options {options!r})"
+            )
+        if not one_answer(body.get("n")):
+            failed.append(f"{provider}: seq {seq} {path} asks for n={body.get('n')!r} answers")
+    config = body.get("generationConfig")
+    count = config.get("candidateCount") if isinstance(config, dict) else None
+    if not one_answer(count):
+        failed.append(f"{provider}: seq {seq} {path} asks for candidateCount={count!r}")
 if failed:
     sys.exit("\n".join(failed))
 print(f"{provider}: all {len(markers)} call paths reached the tap ({len(records)} requests)")
