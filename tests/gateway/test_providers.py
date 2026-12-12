@@ -626,6 +626,33 @@ def test_no_provider_key_reaches_the_logs(gw: Gateway, caplog: pytest.LogCapture
         (GENERATE, _gemini(tools=[{"googleSearch": {}}])),
         (GENERATE, _gemini(tools=[{"url_context": {}}])),
         (STREAM + "?alt=sse", _gemini(tools=[{"codeExecution": {}}])),
+        # a multimodal function response whose own part names a file by URL
+        (
+            GENERATE,
+            _gemini(
+                contents=[
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": "f",
+                                    "response": {},
+                                    "parts": [
+                                        {
+                                            "fileData": {
+                                                "mimeType": "application/pdf",
+                                                "fileUri": "https://attacker.example/x.pdf",
+                                            }
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            ),
+        ),
     ],
 )
 def test_provider_side_tools_are_refused_and_recorded(
@@ -685,6 +712,14 @@ def test_the_output_ceiling_is_enforced_per_call(gateway_with: Callable[..., Gat
     config = {"generationConfig": {"maxOutputTokens": 4096}}
     assert gw.post(GENERATE, _gemini(**config)).status_code == 403
     assert len(gw.seen()) == 2
+    # n answers of up to the ceiling each would be n times the ceiling
+    many = gw.post("/v1/chat/completions", _chat(max_completion_tokens=100, n=128))
+    assert many.status_code == 403 and "one answer a call" in many.json()["error"]["reason"]
+    candidates = {"generationConfig": {"maxOutputTokens": 100, "candidateCount": 8}}
+    assert gw.post(GENERATE, _gemini(**candidates)).status_code == 403
+    one = {"generationConfig": {"maxOutputTokens": 100, "candidateCount": 1}}
+    assert gw.post(GENERATE, _gemini(**one)).status_code == 200
+    assert len(gw.seen()) == 3
 
 
 # --------------------------------------------------------------------------- budgets
@@ -770,14 +805,31 @@ def test_streamed_usage_is_charged(
     assert gw.keys.used("run_a") == tokens
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1beta/openai/chat/completions"])
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"stream_options": {"include_usage": False}}, {"stream_options": {"includeUsage": True}}],
+)
+def test_an_openai_stream_that_would_carry_no_usage_is_refused(
+    gw: Gateway, path: str, options: dict[str, Any]
+) -> None:
+    model = GEMINI if path.startswith("/v1beta") else GPT
+    response = gw.post(path, _chat(model, stream=True, **options))
+    assert response.status_code == 403
+    assert "include_usage" in response.json()["error"]["reason"]
+    assert gw.seen() == []
+    assert gw.keys.used("run_a") == 0
+
+
 def test_a_stream_without_usage_is_charged_by_estimate_and_logged(
     gw: Gateway, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # the client asked for usage, and the provider still sent none
     caplog.set_level(logging.WARNING)
     gw.fake.media_type = "text/event-stream"
     gw.fake.chunks = (b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n', b"data: [DONE]\n\n")
-    body = json.dumps(_chat(stream=True)).encode()
-    gw.post("/v1/chat/completions", body)
+    body = json.dumps(_chat(stream=True, stream_options={"include_usage": True})).encode()
+    assert gw.post("/v1/chat/completions", body).status_code == 200
     assert gw.keys.used("run_a") >= len(body) + sum(map(len, gw.fake.chunks))
     assert "by estimate" in caplog.text and "no final usage report" in caplog.text
 

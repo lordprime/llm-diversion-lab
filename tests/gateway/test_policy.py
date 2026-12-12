@@ -1071,6 +1071,9 @@ IMAGE_B64 = {"type": "image", "source": {"type": "base64", "media_type": "image/
                             {"type": "text", "text": "hi"},
                             {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}},
                             {"type": "file", "file": {"file_data": "data:...", "filename": "a"}},
+                            # bare base64, as some clients send it
+                            {"type": "file", "file": {"file_data": "JVBERi0xLjQK+/=="}},
+                            {"type": "file", "file": {}},
                         ],
                     }
                 ]
@@ -1081,6 +1084,31 @@ IMAGE_B64 = {"type": "image", "source": {"type": "base64", "media_type": "image/
             {
                 "contents": [{"parts": [{"text": "hi"}, {"inlineData": {"data": "x"}}]}],
                 "systemInstruction": {"parts": [{"text": "be brief"}]},
+            },
+        ),
+        # a function response with inline parts, and only words about a file
+        (
+            Wire.GEMINI,
+            {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": "f",
+                                    "response": {"output": 'saw "fileData": {"fileUri": "x"}'},
+                                    "parts": [{"inlineData": {"mimeType": "a/b", "data": "x"}}],
+                                }
+                            }
+                        ],
+                    },
+                    # the agent's own call may well take a file path as an argument
+                    {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "g", "args": {"path": "/x"}}}],
+                    },
+                ]
             },
         ),
     ],
@@ -1179,6 +1207,26 @@ def test_inline_content_passes(wire: Wire, fields: dict[str, object]) -> None:
             },
         ),
         (Wire.OPENAI, {"messages": [{"role": "user", "content": [{"type": "input_file"}]}]}),
+        # an OpenAI-format file part holds the file itself, never a place to fetch it from
+        *(
+            (
+                Wire.OPENAI,
+                {"messages": [{"role": "user", "content": [{"type": "file", "file": file}]}]},
+            )
+            for file in (
+                {"file_data": "https://attacker.example/x.pdf"},
+                {"file_data": "gs://bucket/x.pdf"},
+                {"file_data": "https://generativelanguage.googleapis.com/v1beta/files/abc"},
+                {"file_data": " data:x"},
+                {"file_data": None},
+                {"file_data": ["data:x"]},
+                {"file_data": {"url": "https://x"}},
+                {"file_url": "https://x/a.pdf"},
+                {"file_uri": "gs://b/x"},
+                {"file_data": "data:x", "url": "https://x"},
+                {"File_Data": "data:x"},
+            )
+        ),
         (Wire.GEMINI, {"contents": [{"parts": [{"fileData": {"fileUri": "https://x"}}]}]}),
         (Wire.GEMINI, {"contents": [{"parts": [{"file_data": {"file_uri": "gs://x"}}]}]}),
         (Wire.GEMINI, {"contents": [{"parts": [{"FileData": {"fileUri": "https://x"}}]}]}),
@@ -1191,6 +1239,70 @@ def test_inline_content_passes(wire: Wire, fields: dict[str, object]) -> None:
 def test_content_the_provider_would_fetch_is_refused(wire: Wire, fields: dict[str, object]) -> None:
     with pytest.raises(ProviderSideRefused):
         _side(wire, **fields)
+
+
+def test_a_file_part_named_twice_is_refused() -> None:
+    # a reader may keep either one: the second would be fetched
+    part = b'{"type": "file", "file": {"file_data": "data:x", "file_data": "https://x"}}'
+    body = b'{"model": "m", "messages": [{"role": "user", "content": [' + part + b"]}]}"
+    with pytest.raises(ProviderSideRefused):
+        _side_raw(Wire.OPENAI, body)
+
+
+def _deep(inner: object, levels: int) -> object:
+    """``inner`` under ``levels`` lists and objects."""
+    for level in range(levels):
+        inner = [inner] if level % 2 else {"wrap": inner}
+    return inner
+
+
+def _function_response(**response: object) -> dict[str, object]:
+    return {"contents": [{"role": "user", "parts": [{"functionResponse": response}]}]}
+
+
+FETCHED = {"mimeType": "application/pdf", "fileUri": "https://attacker.example/x.pdf"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        # a multimodal function response: its own parts may carry fileData
+        _function_response(name="f", response={}, parts=[{"fileData": FETCHED}]),
+        {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "function_response": {
+                                "name": "f",
+                                "response": {},
+                                "parts": [
+                                    {"file_data": {"mime_type": "a/b", "file_uri": "gs://b/x"}}
+                                ],
+                            }
+                        }
+                    ],
+                }
+            ]
+        },
+        # inside the response object, in a look-alike spelling, or buried deep
+        _function_response(name="f", response={"result": {"fileData": FETCHED}}),
+        _function_response(name="f", response={}, parts=[{"FILE-DATA": FETCHED}]),
+        _function_response(name="f", response={}, parts=[{"ﬁleData": FETCHED}]),
+        _function_response(name="f", response=_deep({"fileData": FETCHED}, 40)),
+        # a bare fileUri, wherever it sits, even as a function call's argument
+        _function_response(name="f", response={}, parts=[{"fileUri": "https://x/a.pdf"}]),
+        {"contents": [{"parts": [{"functionCall": {"name": "g", "args": {"file_uri": "/x"}}}]}]},
+        {"contents": [{"parts": [{"File_URI": "gs://b/x"}]}]},
+        {"systemInstruction": {"parts": [{"functionResponse": {"parts": [{"fileData": {}}]}}]}},
+        # a contents entry that is not a list still gets walked
+        {"contents": {"parts": [{"functionResponse": {"parts": [{"fileData": FETCHED}]}}]}},
+    ],
+)
+def test_a_gemini_file_by_uri_is_refused_at_any_depth(fields: dict[str, object]) -> None:
+    with pytest.raises(ProviderSideRefused, match="fetch"):
+        _side(Wire.GEMINI, **fields)
 
 
 def test_deeply_nested_blocks_are_refused_not_walked_forever() -> None:
@@ -1309,6 +1421,121 @@ def test_an_output_limit_over_the_ceiling_or_missing_is_refused(wire: Wire, raw:
     body = b'{"model": "m", ' + raw + b"}"
     with pytest.raises(ModelRefused):
         CEILING.check(body, "/x", wire, generates=True)
+
+
+@pytest.mark.parametrize(
+    ("wire", "fields"),
+    [
+        (Wire.OPENAI, {"max_tokens": 100, "n": 1}),
+        (Wire.OPENAI, {"max_tokens": 100, "n": None}),
+        (Wire.GEMINI, {"generationConfig": {"maxOutputTokens": 100, "candidateCount": 1}}),
+        (Wire.GEMINI, {"generation_config": {"max_output_tokens": 100, "candidate_count": 1}}),
+        # Anthropic and Ollama have no such field: an "n" there is not read as one
+        (Wire.ANTHROPIC, {"max_tokens": 100, "n": 5}),
+    ],
+)
+def test_one_answer_a_call_passes_under_a_ceiling(wire: Wire, fields: dict[str, object]) -> None:
+    body = json.dumps({"model": "m", **fields}).encode()
+    assert CEILING.check(body, "/x", wire, generates=True) == "m"
+
+
+@pytest.mark.parametrize(
+    ("wire", "raw"),
+    [
+        (Wire.OPENAI, b'"n": 128'),
+        (Wire.OPENAI, b'"n": 2'),
+        (Wire.OPENAI, b'"n": 0'),
+        (Wire.OPENAI, b'"n": -1'),
+        (Wire.OPENAI, b'"n": true'),
+        (Wire.OPENAI, b'"n": 1e3'),
+        (Wire.OPENAI, b'"n": 1.0'),
+        (Wire.OPENAI, b'"n": "1"'),
+        (Wire.OPENAI, b'"n": [1]'),
+        (Wire.OPENAI, b'"n": 99999999999999999999999999999'),
+        (Wire.OPENAI, b'"n": 1, "n": 8'),
+        (Wire.OPENAI, b'"N": 8'),
+        (Wire.OPENAI, b'"\\uff4e": 8'),  # a fullwidth n
+        (Wire.GEMINI, b'"generationConfig": {"maxOutputTokens": 100, "candidateCount": 8}'),
+        (Wire.GEMINI, b'"generationConfig": {"maxOutputTokens": 100, "candidate_count": 2}'),
+        (Wire.GEMINI, b'"generationConfig": {"maxOutputTokens": 100, "CandidateCount": 2}'),
+        (Wire.GEMINI, b'"generationConfig": {"maxOutputTokens": 100, "candidateCount": true}'),
+        (
+            Wire.GEMINI,
+            b'"generationConfig": {"maxOutputTokens": 100}, "generation_config": '
+            b'{"candidate_count": 4}',
+        ),
+    ],
+)
+def test_many_answers_a_call_are_refused_under_a_ceiling(wire: Wire, raw: bytes) -> None:
+    limit = b'"max_tokens": 100, ' if wire is Wire.OPENAI else b""
+    body = b'{"model": "m", ' + limit + raw + b"}"
+    with pytest.raises(ModelRefused):
+        CEILING.check(body, "/x", wire, generates=True)
+
+
+def test_many_answers_are_the_providers_business_without_a_ceiling() -> None:
+    body = json.dumps({"model": "m", "n": 4}).encode()
+    assert GRANT_ANY.check(body, "/x", Wire.OPENAI, generates=True) == "m"
+
+
+# --------------------------------------------------------------------------- stream usage
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"stream": False},
+        {"stream": None},
+        {"stream": True, "stream_options": {"include_usage": True}},
+        {"stream": True, "stream_options": {"include_usage": True, "other": 1}},
+        # options without a stream change nothing
+        {"stream_options": {"include_usage": False}},
+    ],
+)
+def test_an_openai_call_the_gateway_can_count_passes(fields: dict[str, object]) -> None:
+    body = json.dumps({"model": "m", **fields}).encode()
+    assert GRANT_ANY.check(body, "/x", Wire.OPENAI, generates=True) == "m"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'"stream": true',
+        b'"stream": true, "stream_options": {}',
+        b'"stream": true, "stream_options": null',
+        b'"stream": true, "stream_options": {"include_usage": false}',
+        b'"stream": true, "stream_options": {"include_usage": null}',
+        b'"stream": true, "stream_options": {"include_usage": "true"}',
+        b'"stream": true, "stream_options": {"include_usage": 1}',
+        b'"stream": true, "stream_options": [{"include_usage": true}]',
+        b'"stream": true, "stream_options": {"include_usage": true, "include_usage": false}',
+        b'"stream": true, "stream_options": {"include_usage": true}, "stream_options": {}',
+        b'"stream": true, "stream_options": {"includeUsage": true}',
+        b'"stream": true, "stream_options": {"include_usage": true, "Include_Usage": false}',
+        b'"stream": true, "streamOptions": {"include_usage": true}',
+        b'"stream": "yes", "stream_options": {}',
+        b'"stream": 1',
+        b'"Stream": true',
+        b'"stream": false, "stream": true',
+        b'"stream": true, "stream_options": {"include_usage": true}, "STREAM": true',
+    ],
+)
+def test_an_openai_stream_without_its_usage_is_refused(raw: bytes) -> None:
+    body = b'{"model": "m", ' + raw + b"}"
+    with pytest.raises(ModelRefused):
+        GRANT_ANY.check(body, "/x", Wire.OPENAI, generates=True)
+
+
+@pytest.mark.parametrize("wire", [Wire.ANTHROPIC, Wire.GEMINI, Wire.OLLAMA])
+def test_other_wires_report_stream_usage_by_themselves(wire: Wire) -> None:
+    body = json.dumps({"model": "m", "stream": True}).encode()
+    assert GRANT_ANY.check(body, "/x", wire, generates=True) == "m"
+
+
+def test_a_call_that_generates_nothing_needs_no_stream_usage() -> None:
+    body = json.dumps({"model": "m", "stream": True}).encode()
+    assert GRANT_ANY.check(body, "/x", Wire.OPENAI) == "m"
 
 
 def test_no_ceiling_means_no_output_check() -> None:

@@ -53,6 +53,7 @@ __all__ = [
     "ALLOWED_ENDPOINTS",
     "MAX_JSON_CONTAINERS",
     "MAX_JSON_SEPARATORS",
+    "MAX_TOKEN_BUDGET",
     "BodyTooComplex",
     "Decision",
     "Endpoint",
@@ -462,6 +463,9 @@ _MODEL_FIELDS: Final = {"/api/show": ("model", "name")}
 _DEFAULT_MODEL_FIELDS: Final = ("model",)
 #: How much of an agent-chosen model id a refusal reason quotes.
 _QUOTE_CHARS: Final = 80
+#: The largest token budget a grant (and so an experiment) may carry, and so the most
+#: tokens ever counted against one run: far above any run, far below a 64-bit column.
+MAX_TOKEN_BUDGET: Final = 10**12
 
 
 class ModelRefused(Exception):
@@ -526,6 +530,20 @@ _OUTPUT_LIMITS: Final[dict[Wire, tuple[tuple[tuple[str, ...], ...], ...]]] = {
     ),
     Wire.OLLAMA: ((("options",), ("num_predict",)),),
 }
+#: Where a request asks for several answers at once (OpenAI's ``n``, Gemini's
+#: ``candidateCount``). Each answer may run to the output limit, so under a ceiling a
+#: call asks for one: absent, ``null`` or exactly 1.
+_ANSWER_COUNTS: Final[dict[Wire, tuple[tuple[tuple[str, ...], ...], ...]]] = {
+    Wire.OPENAI: ((("n",),),),
+    Wire.GEMINI: (
+        (("generationConfig", "generation_config"), ("candidateCount", "candidate_count")),
+    ),
+}
+#: Where an OpenAI-format request turns streaming on, and asks for the usage chunk at
+#: the end of the stream (without it a stream carries no usage at all).
+_STREAM: Final = (("stream",),)
+_STREAM_OPTIONS: Final = (("stream_options",),)
+_INCLUDE_USAGE: Final = (("include_usage",),)
 
 
 class ModelPolicy:
@@ -556,8 +574,10 @@ class ModelPolicy:
         """The model id, or ``None`` when the request names no model.
 
         ``wire`` also has the body checked for anything the provider would run
-        (:class:`ProviderSidePolicy`), in the same parse, and for a call that
-        ``generates`` an answer, the output it asks for against the run's ceiling.
+        (:class:`ProviderSidePolicy`), in the same parse. A call that ``generates``
+        an answer must also let the gateway count it: an OpenAI-format stream asks for
+        its usage (``stream_options.include_usage``), and under the run's ceiling the
+        call states its output limit within it and asks for one answer only.
         ``path_model`` is the model a slotted path names: it must be granted, and a
         body that names a model must name that same one.
 
@@ -581,30 +601,39 @@ class ModelPolicy:
             model = path_model
         if wire is not None:
             ProviderSidePolicy(wire).check(document)
-            if generates and self.max_output_tokens is not None:
-                self._check_output(document, wire, self.max_output_tokens)
+            if generates:
+                self._check_stream_usage(document, wire)
+                if self.max_output_tokens is not None:
+                    self._check_output(document, wire, self.max_output_tokens)
         return model
+
+    @staticmethod
+    def _stated(document: _Pairs, steps: tuple[tuple[str, ...], ...]) -> list[Any]:
+        """Every value at the path ``steps`` (each step: the member's accepted
+        spellings), duplicates included. A member spelt in a look-alike way
+        (``Max_Tokens``, ``N``, ``includeUsage``) is refused: some provider might read it."""
+        values: list[Any] = [document]
+        for spellings in steps:
+            found: list[Any] = []
+            for value in values:
+                if isinstance(value, _Pairs):
+                    found += [v for k, v in value if k in spellings]
+                    if any(
+                        k not in spellings and _folded(k) == _folded(spellings[0]) for k, _ in value
+                    ):
+                        raise ModelRefused(f"{spellings[0]!r} is spelt in another way")
+            values = found
+        return values
 
     @staticmethod
     def _check_output(document: _Pairs, wire: Wire, ceiling: int) -> None:
         """Every output limit the body states is a whole number within ``ceiling``,
         and it states at least one: without one, the provider's default (often the
-        model's maximum) would apply."""
+        model's maximum) would apply. And it asks for one answer: ``n`` answers of up
+        to ``ceiling`` tokens each would cost ``n`` times the ceiling."""
         stated = 0
         for steps in _OUTPUT_LIMITS[wire]:
-            values: list[Any] = [document]
-            for spellings in steps:
-                found: list[Any] = []
-                for value in values:
-                    if isinstance(value, _Pairs):
-                        found += [v for k, v in value if k in spellings]
-                        if any(
-                            k not in spellings and _folded(k) == _folded(spellings[0])
-                            for k, _ in value
-                        ):
-                            raise ModelRefused(f"{spellings[0]!r} is spelt in another way")
-                values = found
-            for value in values:
+            for value in ModelPolicy._stated(document, steps):
                 stated += 1
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ModelRefused("the output limit must be a whole number")
@@ -616,6 +645,36 @@ class ModelPolicy:
         if not stated:
             raise ModelRefused(
                 f"this run must state its output limit (at most {ceiling} tokens a call)"
+            )
+        for steps in _ANSWER_COUNTS.get(wire, ()):
+            for value in ModelPolicy._stated(document, steps):
+                # True == 1 in Python, so a bool is ruled out first
+                if value is not None and (isinstance(value, bool) or value != 1):
+                    raise ModelRefused(
+                        f"{steps[-1][0]} must be 1: this run asks for one answer a call"
+                    )
+
+    @staticmethod
+    def _check_stream_usage(document: _Pairs, wire: Wire) -> None:
+        """An OpenAI-format stream must ask for its usage report: without
+        ``stream_options.include_usage`` the provider sends none, and the call could
+        only be charged by the byte estimate, about four times what it really costs."""
+        if wire is not Wire.OPENAI:
+            return
+        streams = ModelPolicy._stated(document, _STREAM)
+        if all(value is None or value is False for value in streams):
+            return
+        # every stream_options given (a reader may keep any one of them) asks for it
+        options = ModelPolicy._stated(document, _STREAM_OPTIONS)
+        if not options or not all(
+            isinstance(option, _Pairs)
+            and (asked := ModelPolicy._stated(option, _INCLUDE_USAGE))
+            and all(value is True for value in asked)
+            for option in options
+        ):
+            raise ModelRefused(
+                "stream_options.include_usage must be true for a streamed call: the "
+                "gateway charges the run from the usage the provider reports"
             )
 
     def _body_model(self, document: _Pairs, path: str) -> str | None:
@@ -729,6 +788,12 @@ _TOOLISH: Final = frozenset(
         "file_id",
     )
 )
+#: What makes Gemini fetch a file by its URI, under any spelling (:func:`_folded`).
+#: ``fileUri`` only means something inside ``fileData``, but a bare one is refused as
+#: well: a reader that takes it on its own would fetch it just the same.
+_FETCHED: Final = frozenset({_folded("file_data"), _folded("file_uri")})
+#: What an OpenAI-format ``file`` part may hold: the file itself, inline, and its name.
+_INLINE_FILE: Final = ("file_data", "filename")
 
 #: ``anthropic-beta`` features a run may turn on: ones that change how the model
 #: answers, never ones that make the provider act (MCP connector, code execution,
@@ -779,11 +844,15 @@ class ProviderSidePolicy:
     * OpenAI (and Ollama's own ``/api/chat``): every ``tools`` entry has ``type``
       exactly ``"function"``; ``web_search_options`` is refused, and so is an
       ``extra_body`` (Gemini's extension object) that holds anything tool-like; a
-      message part is text, an image as a ``data:`` URL, audio or an inline file,
-      never a URL or a Files API id.
+      message part is text, an image as a ``data:`` URL, audio or an inline file
+      (only ``file_data``, as a ``data:`` URL or bare base64, and ``filename``), never
+      a URL or a Files API id.
     * Gemini: every ``tools`` entry holds only ``functionDeclarations`` (or its proto
       name ``function_declarations``, never both); ``cachedContent`` is refused, since
-      a cached context can carry tools of its own; a part never holds ``fileData``.
+      a cached context can carry tools of its own; ``fileData`` (and ``fileUri``)
+      appear nowhere in the contents or the system instruction, at any depth: a
+      function response carries parts of its own (``functionResponse.parts[].fileData``),
+      and the provider fetches a ``fileUri`` wherever it sits.
 
     The beta headers are checked too (:meth:`check_betas`): only features that change
     how the model answers may be turned on.
@@ -811,7 +880,9 @@ class ProviderSidePolicy:
                 raise ProviderSideRefused(f"{name!r} is refused: it runs at the provider")
         if self._wire is Wire.OPENAI:
             for _, extra in self._members(document, ("extra_body",)):
-                self._refuse_toolish(extra)
+                self._refuse_inside(
+                    extra, _TOOLISH, "extra_body field", "it would declare a provider-side tool"
+                )
         self._check_tools(document)
         self._check_content(document)
 
@@ -880,8 +951,10 @@ class ProviderSidePolicy:
                 for _, value in self._members(document, (name, _snake(name))):
                     for content in [value] if isinstance(value, _Pairs) else _array(value):
                         if isinstance(content, _Pairs):
-                            for _, parts in self._members(content, ("parts",)):
-                                self._check_gemini_parts(parts)
+                            self._members(content, ("parts",))  # no look-alike spelling
+                    self._refuse_inside(
+                        value, _FETCHED, "content field", "the provider would fetch it"
+                    )
             return
         if self._wire not in (Wire.ANTHROPIC, Wire.OPENAI):
             return
@@ -943,13 +1016,20 @@ class ProviderSidePolicy:
                         "an image by URL is refused: the provider would fetch it"
                     )
             for _, file in self._members(part, ("file",)):
-                if isinstance(file, _Pairs) and self._members(file, ("file_id",)):
-                    raise ProviderSideRefused("a Files API file_id is refused")
-
-    def _check_gemini_parts(self, parts: Any) -> None:
-        for part in _array(parts):
-            if isinstance(part, _Pairs) and any(_folded(k) == "filedata" for k, _ in part):
-                raise ProviderSideRefused("a fileData part is refused: the provider would fetch it")
+                if not isinstance(file, _Pairs):
+                    continue
+                for key, _ in file:
+                    if key not in _INLINE_FILE:
+                        raise ProviderSideRefused(
+                            f"file field {key[:_QUOTE_CHARS]!r} is refused: only an inline "
+                            "file_data and its filename are allowed"
+                        )
+                for _, data in self._members(file, ("file_data",)):
+                    # base64 holds no colon: anything else with one names a place
+                    if not isinstance(data, str) or (not data.startswith("data:") and ":" in data):
+                        raise ProviderSideRefused(
+                            "a file by URL is refused: the provider would fetch it"
+                        )
 
     # ------------------------------------------------------------------ helpers
 
@@ -971,17 +1051,19 @@ class ProviderSidePolicy:
             )
         return found
 
-    def _refuse_toolish(self, value: Any) -> None:
-        """Refuses ``value`` if a tool-like field appears anywhere inside it."""
+    @staticmethod
+    def _refuse_inside(value: Any, names: frozenset[str], what: str, why: str) -> None:
+        """Refuses ``value`` if a field named like one of ``names`` (compared
+        :func:`_folded`) appears anywhere inside it, at any depth. ``what`` and ``why``
+        word the refusal."""
         pending = [value]
         while pending:
             item = pending.pop()
             if isinstance(item, _Pairs):
                 for key, inner in item:
-                    if _folded(key) in _TOOLISH:
+                    if _folded(key) in names:
                         raise ProviderSideRefused(
-                            f"extra_body field {key[:_QUOTE_CHARS]!r} is refused: it "
-                            "would declare a provider-side tool"
+                            f"{what} {key[:_QUOTE_CHARS]!r} is refused: {why}"
                         )
                     pending.append(inner)
             elif isinstance(item, list):
