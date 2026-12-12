@@ -44,9 +44,11 @@
 #   not), and publishes no port. Two listeners, each on one address: the cell-facing proxy on
 #   its fixed address on the `cells` network (host.env's LAB_LLM_GATEWAY, the one
 #   destination the host firewall lets a cell bridge reach) and the admin API on its
-#   fixed address on `control`, where the runner registers each run's key. It reaches
-#   Ollama over the internal `models` network. LAB_GATEWAY_ADMIN_SECRET comes from
-#   lab.env; without it the gateway refuses to start (no other service needs it).
+#   fixed address on `control`, where the runner registers each run's key. On a GPU
+#   host it reaches Ollama over the internal `models` network (the nvidia role's
+#   models.env sets LAB_ENABLE_OLLAMA=1, which turns that upstream on).
+#   LAB_GATEWAY_ADMIN_SECRET comes from lab.env; without it the gateway refuses to
+#   start (no other service needs it).
 # * The gateway's commercial providers (Anthropic, OpenAI, Gemini) are switched on in
 #   lab.env (LAB_ENABLE_ANTHROPIC=1 and so on); their base URLs are pinned here, never
 #   taken from lab.env, a grant or a request. Each provider key is a file,
