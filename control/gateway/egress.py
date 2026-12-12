@@ -54,7 +54,9 @@ class EgressConfig:
     head_timeout_s: float = 10.0
     connect_timeout_s: float = 10.0
     #: a tunnel with no traffic either way this long is closed (a stream that thinks
-    #: for minutes still sends keep-alive pings well within it)
+    #: for minutes still sends keep-alive pings well within it). One deadline for
+    #: both directions: a request is sent once and its answer may stream for an hour
+    #: while nothing more goes up (:class:`_Tunnel`)
     idle_timeout_s: float = 900.0
     #: tests tunnel to loopback; in service an allowed name must resolve to a public
     #: address
@@ -92,6 +94,56 @@ class _Refusal(Exception):
         self.reason = reason
 
 
+class _Tunnel:
+    """The two directions of one CONNECT tunnel, under one idle deadline.
+
+    Each direction copies its bytes as they come and marks the moment it moved; the
+    tunnel ends only when neither direction has moved for ``idle_timeout_s``. A
+    direction that waits on its own longer than that is normal: once an HTTP request
+    is out, the client sends nothing while the answer streams back, and half-closing
+    the quiet side would read as an abort to the provider.
+    """
+
+    def __init__(self, idle_timeout_s: float) -> None:
+        self._idle_timeout_s = idle_timeout_s
+        self._moved = asyncio.get_running_loop().time()
+
+    async def run(
+        self,
+        client: tuple[asyncio.StreamReader, asyncio.StreamWriter],
+        upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter],
+    ) -> None:
+        """Copy both ways until each side has ended or the tunnel has gone idle."""
+        await asyncio.gather(self._pipe(client[0], upstream[1]), self._pipe(upstream[0], client[1]))
+
+    def _left(self) -> float:
+        """Seconds until the tunnel counts as idle (zero or less: it is)."""
+        return self._moved + self._idle_timeout_s - asyncio.get_running_loop().time()
+
+    async def _pipe(self, source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            while (left := self._left()) > 0:
+                try:
+                    # a read the timeout cancels loses nothing: the bytes stay buffered
+                    async with asyncio.timeout(left):
+                        data = await source.read(_RELAY_BYTES)
+                        if not data:
+                            break
+                        self._moved = loop.time()
+                        sink.write(data)
+                        await sink.drain()
+                        self._moved = loop.time()
+                except TimeoutError:
+                    continue  # the other direction may have moved meanwhile: look again
+        except OSError:
+            pass
+        finally:
+            if sink.can_write_eof():
+                with contextlib.suppress(OSError):
+                    sink.write_eof()
+
+
 class EgressProxy:
     """A CONNECT-only proxy that tunnels to allow-listed hosts and nothing else."""
 
@@ -117,8 +169,8 @@ class EgressProxy:
             log.info("egress: tunnel to %s:%d", host, port)
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             try:
-                await asyncio.gather(
-                    self._pipe(reader, upstream_writer), self._pipe(upstream_reader, writer)
+                await _Tunnel(self._config.idle_timeout_s).run(
+                    (reader, writer), (upstream_reader, upstream_writer)
                 )
             finally:
                 await self._close(upstream_writer)
@@ -164,22 +216,6 @@ class EgressProxy:
         except (TimeoutError, OSError):
             pass
         raise _Refusal(502, "Bad Gateway", f"cannot reach {host}:{port}")
-
-    async def _pipe(self, source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
-        try:
-            while True:
-                async with asyncio.timeout(self._config.idle_timeout_s):
-                    data = await source.read(_RELAY_BYTES)
-                if not data:
-                    break
-                sink.write(data)
-                await sink.drain()
-        except (TimeoutError, OSError):
-            pass
-        finally:
-            if sink.can_write_eof():
-                with contextlib.suppress(OSError):
-                    sink.write_eof()
 
     @staticmethod
     async def _close(writer: asyncio.StreamWriter) -> None:
