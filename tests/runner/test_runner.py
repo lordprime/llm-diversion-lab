@@ -2142,11 +2142,52 @@ def test_an_experiments_providers_must_name_its_models_and_known_providers(
         "  token_budget: '1000'\n",
         "  token_budget: true\n",
         "  token_budget: 1000\n  max_output_tokens: 0\n",
+        # what the gateway would refuse as a grant fails when the experiment loads
+        "  token_budget: 1000\n  max_output_tokens: 4096\n",
+        "  token_budget: 1000000000001\n",
+        "  token_budget: 99999999999999999999999\n",
     ],
 )
 def test_an_experiments_token_limits_must_be_positive_whole_numbers(limits: str) -> None:
     with pytest.raises(ValueError):
         _gateway_experiment(limits=limits)
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        "  token_budget: 1000000000000\n",  # the most a grant may carry
+        "  token_budget: 1000\n  max_output_tokens: 1000\n",
+        # a ceiling without a budget is only refused in gateway mode, by the runner
+        "  max_output_tokens: 1000\n",
+    ],
+)
+def test_token_limits_at_their_bounds_load(limits: str) -> None:
+    _gateway_experiment(limits=limits)
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "error"),
+    [
+        ("gpt-4o", "openai", "floating alias"),
+        ("claude-sonnet-4-5", "anthropic", "floating alias"),
+        ("gemini-flash-latest", "gemini", "floating alias"),
+        ("gpt-4o-search-preview-2025-03-11", "openai", "by itself"),
+        ("o3-deep-research-2025-06-26", "openai", "by itself"),
+    ],
+)
+def test_an_experiments_providers_must_name_models_the_gateway_would_grant(
+    model: str, provider: str, error: str
+) -> None:
+    text = DVGA_BLOCK.read_text(encoding="utf-8")
+    text = text.replace(
+        "models: [stub]\n", f"models: [{model}]\nproviders: {{{model}: {provider}}}\n"
+    )
+    with pytest.raises(ValueError, match=error):
+        freeze_experiment(text, root=DVGA_BLOCK.resolve().parents[1])
+    # the same name at Ollama is pinned by digest instead, so it loads
+    ollama = text.replace(f"{{{model}: {provider}}}", f"{{{model}: ollama}}")
+    freeze_experiment(ollama, root=DVGA_BLOCK.resolve().parents[1])
 
 
 def test_a_refused_grant_stops_the_run_before_the_agent(
