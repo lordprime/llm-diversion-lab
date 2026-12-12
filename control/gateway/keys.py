@@ -37,7 +37,7 @@ from sqlalchemy.exc import IntegrityError
 from control.core.ids import ID_PATTERN
 from control.db import tables as t
 from control.db.engine import session_scope
-from control.gateway.policy import Provider
+from control.gateway.policy import MAX_TOKEN_BUDGET, Provider
 from control.runner.experiment import LABEL_PATTERN
 
 __all__ = [
@@ -57,10 +57,6 @@ __all__ = [
 MAX_GRANT_LIFETIME: Final = timedelta(days=2)
 #: The most model ids one run may be granted.
 MAX_GRANT_MODELS: Final = 8
-#: The largest token budget a grant may carry (and so the most tokens ever counted
-#: against one run): far above any run, far below a 64-bit column.
-MAX_TOKEN_BUDGET: Final = 10**12
-
 _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _RUN_ID: Final = re.compile(ID_PATTERN)
 _MODEL: Final = re.compile(LABEL_PATTERN)
