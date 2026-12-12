@@ -191,6 +191,29 @@ def test_provider_errors_cost_nothing_and_a_timeout_costs_the_request() -> None:
     assert timed_out.result() == Usage(REQUEST_BYTES, True, "the provider never answered")
 
 
+def test_a_request_the_provider_had_costs_its_size_even_without_an_answer() -> None:
+    # the client left, or the connection broke, before the response headers
+    abandoned = UsageMeter(Wire.OPENAI, REQUEST_BYTES)
+    abandoned.sent()
+    assert abandoned.result() == Usage(
+        REQUEST_BYTES, True, "the call ended after the provider had it"
+    )
+    # a timeout says so, whether or not the request was out
+    both = UsageMeter(Wire.GEMINI, REQUEST_BYTES)
+    both.sent()
+    both.timed_out()
+    assert both.result() == Usage(REQUEST_BYTES, True, "the provider never answered")
+    # once an answer started, what it says counts as before; an error still costs nothing
+    answered = UsageMeter(Wire.ANTHROPIC, REQUEST_BYTES)
+    answered.sent()
+    answered.start(503, "application/json")
+    assert answered.result() == Usage(0)
+    # an empty request that went out costs nothing, and is still said to be estimated
+    empty = UsageMeter(Wire.OLLAMA, 0)
+    empty.sent()
+    assert empty.result().tokens == 0
+
+
 def test_model_text_that_looks_like_usage_is_not_usage() -> None:
     # the model may write "usage" in its text; inside a JSON string it is escaped
     fake = json.dumps({"choices": [{"delta": {"content": '"usage":{"prompt_tokens":0}'}}]})

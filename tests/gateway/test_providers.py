@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -31,7 +32,7 @@ from control.gateway.app import ModelProxy
 from control.gateway.config import GatewayConfig, GatewayConfigError, Listener, Upstream
 from control.gateway.keys import RunKeys, key_sha256
 from control.gateway.policy import Provider, Wire
-from tests.gateway.conftest import FakeOllama, LiveServer, raw_http, status_of
+from tests.gateway.conftest import DripServer, FakeOllama, LiveServer, raw_http, status_of
 
 ADMIN_SECRET = secrets.token_urlsafe(32)
 KEY = secrets.token_urlsafe(32)
@@ -91,13 +92,15 @@ def gateway_with(fake: FakeOllama, tmp_path: Path) -> Iterator[Callable[..., Gat
                 Provider.GEMINI,
             ),
             models: dict[str, Provider] | None = None,
+            upstream: str | None = None,
             **grant: Any,
         ) -> Gateway:
             keys = {p: _provider_key() for p in providers}
             files = _key_files(tmp_path, keys)
             config = GatewayConfig(
                 upstreams=tuple(
-                    Upstream.from_key_file(p, fake.url, str(files[p])) for p in providers
+                    Upstream.from_key_file(p, upstream or fake.url, str(files[p]))
+                    for p in providers
                 ),
                 listen=Listener("172.31.232.10", 4000),
                 admin_listen=Listener("172.31.231.20", 4001),
@@ -843,6 +846,84 @@ def test_malformed_usage_is_charged_by_estimate(gw: Gateway, usage: bytes) -> No
     gw.fake.chunks = (b'{"type":"message","usage":' + usage + b"}",)
     gw.post("/v1/messages", _messages())
     assert gw.keys.used("run_a") > 0
+
+
+def _charged(gw: Gateway, at_least: int = 1, wait_s: float = 5.0) -> int:
+    """The run's total once it reaches ``at_least`` (the charge of a call the client
+    abandoned lands just after it), or whatever it is when ``wait_s`` runs out."""
+    deadline = time.monotonic() + wait_s
+    while gw.keys.used("run_a") < at_least and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return gw.keys.used("run_a")
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/messages", _messages()),
+        ("/v1/chat/completions", _chat()),
+        (GENERATE, _gemini()),
+    ],
+)
+def test_a_client_leaving_before_the_headers_still_pays_for_the_request(
+    gw: Gateway, path: str, body: dict[str, Any]
+) -> None:
+    # a plain (not streamed) answer sends its headers only once it is written: a
+    # client whose timeout is shorter leaves while the provider works, and bills
+    gw.fake.mode = "prefill"
+    content = json.dumps(body).encode()
+    with pytest.raises(httpx.ReadTimeout):
+        httpx.post(
+            gw.proxy + path,
+            headers={"authorization": f"Bearer {KEY}"},
+            content=content,
+            timeout=0.5,
+        )
+    assert gw.fake.closed.wait(5)  # the gateway hung up on the provider
+    assert _charged(gw, len(content)) == len(content)
+
+
+def test_a_client_that_keeps_leaving_runs_out_of_budget(
+    gateway_with: Callable[..., Gateway],
+) -> None:
+    gw = gateway_with(token_budget=500)
+    gw.fake.mode = "prefill"
+    content = json.dumps(_messages(system="x" * 200)).encode()
+    for _ in range(3):
+        with contextlib.suppress(httpx.ReadTimeout):
+            httpx.post(
+                gw.proxy + "/v1/messages",
+                headers={"authorization": f"Bearer {KEY}"},
+                content=content,
+                timeout=0.3,
+            )
+        _charged(gw, len(content))
+    assert gw.keys.used("run_a") >= 500
+    gw.fake.mode = "normal"
+    assert gw.post("/v1/messages", _messages()).status_code == 429
+
+
+def test_a_connection_that_breaks_after_the_request_still_pays_for_it(
+    gateway_with: Callable[..., Gateway],
+) -> None:
+    with DripServer(reply=b"") as hangs_up:
+        gw = gateway_with(upstream=hangs_up.url)
+        content = json.dumps(_messages()).encode()
+        response = gw.post("/v1/messages", content)
+        assert response.status_code == 502
+        assert hangs_up.received.endswith(content)  # the provider had all of it
+        assert _charged(gw, len(content)) == len(content)
+
+
+def test_a_provider_that_was_never_reached_costs_nothing(
+    gateway_with: Callable[..., Gateway],
+) -> None:
+    free = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{free.getsockname()[1]}"
+    free.close()
+    gw = gateway_with(upstream=url)
+    assert gw.post("/v1/messages", _messages()).status_code == 502
+    assert _charged(gw, wait_s=0.5) == 0
 
 
 def test_a_provider_error_costs_nothing(gw: Gateway) -> None:
