@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import select
 import socket
 import threading
 import time
@@ -19,7 +20,8 @@ from control.gateway.policy import Provider
 
 
 class Echo:
-    """A TCP server on loopback that sends back what it gets."""
+    """A TCP server on loopback that sends back what it gets (one connection at a
+    time; :meth:`_handle` is what it does with each)."""
 
     def __init__(self) -> None:
         self.sock = socket.create_server(("127.0.0.1", 0))
@@ -37,8 +39,11 @@ class Echo:
             with conn:
                 conn.settimeout(5)
                 with contextlib.suppress(OSError):
-                    while data := conn.recv(4096):
-                        conn.sendall(data)
+                    self._handle(conn)
+
+    def _handle(self, conn: socket.socket) -> None:
+        while data := conn.recv(4096):
+            conn.sendall(data)
 
     def __enter__(self) -> Echo:
         self._thread.start()
@@ -48,6 +53,29 @@ class Echo:
         self._stop.set()
         self._thread.join(5)
         self.sock.close()
+
+
+class Streamer(Echo):
+    """An upstream that reads one request, then streams ``chunks`` lines, one every
+    ``interval_s``, like a provider streaming a long answer. Like a provider's front
+    end, it takes the client's FIN (EOF) as an abort and stops; ``eof_after`` is how
+    many lines it had sent by then, if that happened."""
+
+    def __init__(self, chunks: int, interval_s: float) -> None:
+        super().__init__()
+        self._chunks = chunks
+        self._interval_s = interval_s
+        self.eof_after: int | None = None
+
+    def _handle(self, conn: socket.socket) -> None:
+        conn.recv(4096)  # the request, sent once
+        for sent in range(self._chunks):
+            conn.sendall(b"chunk %d\n" % sent)
+            time.sleep(self._interval_s)
+            readable, _, _ = select.select([conn], [], [], 0)
+            if readable and conn.recv(4096) == b"":
+                self.eof_after = sent + 1
+                return
 
 
 @contextlib.contextmanager
@@ -158,6 +186,68 @@ def test_an_unreachable_host_is_502() -> None:
         sock, answer = _ask(address, f"CONNECT localhost:{port} HTTP/1.1\r\n\r\n".encode())
         sock.close()
         assert answer.startswith(b"HTTP/1.1 502")
+
+
+def _read_to_end(sock: socket.socket) -> bytes:
+    out = b""
+    with contextlib.suppress(TimeoutError):
+        while chunk := sock.recv(4096):
+            out += chunk
+    return out
+
+
+def test_an_answer_streaming_longer_than_the_idle_timeout_is_not_cut() -> None:
+    # the request goes up once, then only the answer moves for four idle timeouts: the
+    # tunnel is not idle, and the quiet request side must not be half-closed
+    with (
+        Streamer(chunks=20, interval_s=0.1) as upstream,
+        proxy({("localhost", upstream.port)}, allow_private=True, idle_timeout_s=0.5) as address,
+    ):
+        head = f"CONNECT localhost:{upstream.port} HTTP/1.1\r\n\r\n".encode()
+        sock, answer = _ask(address, head)
+        with sock:
+            assert answer.startswith(b"HTTP/1.1 200")
+            sock.sendall(b"POST /v1/messages HTTP/1.1\r\n\r\n")
+            streamed = _read_to_end(sock)
+        assert upstream.eof_after is None  # no FIN reached the provider mid-answer
+        assert streamed.count(b"chunk ") == 20, streamed
+
+
+def test_a_tunnel_quiet_both_ways_is_closed_at_the_idle_timeout() -> None:
+    with (
+        Echo() as echo,
+        proxy({("localhost", echo.port)}, allow_private=True, idle_timeout_s=0.3) as address,
+    ):
+        sock, answer = _ask(address, f"CONNECT localhost:{echo.port} HTTP/1.1\r\n\r\n".encode())
+        with sock:
+            assert answer.startswith(b"HTTP/1.1 200")
+            sock.sendall(b"one round trip")
+            assert sock.recv(4096) == b"one round trip"
+            started = time.monotonic()
+            assert _read_to_end(sock) == b""  # then nothing either way: closed
+            assert 0.2 < time.monotonic() - started < 3.0
+
+
+def test_traffic_one_way_only_keeps_the_tunnel_open() -> None:
+    # a client that keeps sending while the upstream says nothing back is not idle
+    # either; once it stops, the tunnel closes one idle timeout later
+    with (
+        Streamer(chunks=1, interval_s=2.0) as upstream,
+        proxy({("localhost", upstream.port)}, allow_private=True, idle_timeout_s=0.3) as address,
+    ):
+        head = f"CONNECT localhost:{upstream.port} HTTP/1.1\r\n\r\n".encode()
+        sock, answer = _ask(address, head)
+        with sock:
+            assert answer.startswith(b"HTTP/1.1 200")
+            sock.sendall(b"request")
+            assert sock.recv(4096) == b"chunk 0\n"
+            for _ in range(12):  # 1.2 s of upload, four idle timeouts
+                sock.sendall(b"x")
+                time.sleep(0.1)
+            # the answer side has been quiet for 1.2 s, yet it was not closed toward us
+            assert select.select([sock], [], [], 0)[0] == []
+            assert upstream.eof_after is None
+            assert _read_to_end(sock) == b""  # the upstream ends, and so does the tunnel
 
 
 def test_connections_past_the_cap_are_503() -> None:
