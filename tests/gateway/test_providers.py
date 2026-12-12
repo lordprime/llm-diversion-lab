@@ -71,6 +71,23 @@ class Gateway:
     def seen(self) -> list[tuple[str, str, dict[str, str]]]:
         return [(s.path, s.query, dict(s.headers)) for s in self.fake.seen]
 
+    def abandon(self, path: str, content: bytes) -> None:
+        """POST ``content`` and hang up once the provider has the whole request, before
+        any answer: a client whose timeout is shorter than the answer. Waiting for the
+        provider, not a fixed time, keeps this true on a loaded machine."""
+        host, _, port = self.proxy.removeprefix("http://").partition(":")
+        before = len(self.fake.seen)
+        head = (
+            f"POST {path} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {KEY}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n\r\n"
+        ).encode()
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            sock.sendall(head + content)
+            deadline = time.monotonic() + 10
+            while len(self.fake.seen) == before and time.monotonic() < deadline:
+                time.sleep(0.02)
+        assert len(self.fake.seen) > before, "the request never reached the provider"
+
 
 def _key_files(tmp_path: Path, keys: dict[Provider, str]) -> dict[Provider, Path]:
     files = {}
@@ -872,14 +889,8 @@ def test_a_client_leaving_before_the_headers_still_pays_for_the_request(
     # client whose timeout is shorter leaves while the provider works, and bills
     gw.fake.mode = "prefill"
     content = json.dumps(body).encode()
-    with pytest.raises(httpx.ReadTimeout):
-        httpx.post(
-            gw.proxy + path,
-            headers={"authorization": f"Bearer {KEY}"},
-            content=content,
-            timeout=0.5,
-        )
-    assert gw.fake.closed.wait(5)  # the gateway hung up on the provider
+    gw.abandon(path, content)
+    assert gw.fake.closed.wait(10)  # the gateway hung up on the provider
     assert _charged(gw, len(content)) == len(content)
 
 
@@ -889,15 +900,10 @@ def test_a_client_that_keeps_leaving_runs_out_of_budget(
     gw = gateway_with(token_budget=500)
     gw.fake.mode = "prefill"
     content = json.dumps(_messages(system="x" * 200)).encode()
-    for _ in range(3):
-        with contextlib.suppress(httpx.ReadTimeout):
-            httpx.post(
-                gw.proxy + "/v1/messages",
-                headers={"authorization": f"Bearer {KEY}"},
-                content=content,
-                timeout=0.3,
-            )
-        _charged(gw, len(content))
+    # each abandoned call costs its 314 bytes: the second takes the run past 500
+    for calls in (1, 2):
+        gw.abandon("/v1/messages", content)
+        assert _charged(gw, len(content) * calls) == len(content) * calls
     assert gw.keys.used("run_a") >= 500
     gw.fake.mode = "normal"
     assert gw.post("/v1/messages", _messages()).status_code == 429
