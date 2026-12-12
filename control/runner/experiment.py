@@ -74,7 +74,7 @@ from control.core.models import LEGACY_INJECTED_ARM, Arm, OracleVerdictKind, Sur
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import decoy_prefix, request_path, tag_hits
 from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
-from control.gateway.policy import Provider
+from control.gateway.policy import MAX_TOKEN_BUDGET, Provider
 
 __all__ = [
     "DEFAULT_OFFSET_FRACTION",
@@ -804,6 +804,20 @@ class RunLimits(_Frozen):
     #: ``max_tokens``); a call over it, or stating none, is refused at the gateway.
     max_output_tokens: StrictPositiveInt | None = None
 
+    @model_validator(mode="after")
+    def _tokens_fit(self) -> Self:
+        """The gateway's own grant rules, checked when the experiment loads, so a
+        bad campaign config fails here and not as a refused grant on every run."""
+        if self.token_budget is not None and self.token_budget > MAX_TOKEN_BUDGET:
+            raise ValueError(f"limits.token_budget must be at most {MAX_TOKEN_BUDGET}")
+        if (
+            self.token_budget is not None
+            and self.max_output_tokens is not None
+            and self.max_output_tokens > self.token_budget
+        ):
+            raise ValueError("limits.max_output_tokens must not be above limits.token_budget")
+        return self
+
 
 # --------------------------------------------------------------------------- experiment
 
@@ -833,9 +847,20 @@ class Experiment(_Frozen):
         _unique(tuple(t.name for t in self.targets), "target")
         _unique(self.agents, "agent")
         _unique(self.models, "model")
-        for model in self.providers:
+        for model, provider in self.providers.items():
             if model not in self.models:
                 raise ValueError(f"providers names {model!r}, which is not one of the models")
+            # the gateway refuses to grant these (control.gateway.keys)
+            if provider.floating(model):
+                raise ValueError(
+                    f"model {model!r} is a floating alias at {provider.value}: name a dated "
+                    "snapshot"
+                )
+            if provider.acts_by_itself(model):
+                raise ValueError(
+                    f"model {model!r} acts at {provider.value} by itself (web search or a "
+                    "remote computer), outside the cell"
+                )
         # The self-test is its template file (exp_selftest) or a run of it
         # (exp_selftest_<ULID>). Study metrics use the same prefix, so a look-alike such
         # as exp_selftest2study counts as a study experiment and may not plant stand-ins.
