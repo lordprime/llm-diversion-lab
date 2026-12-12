@@ -60,3 +60,28 @@ All work is pushed. The details are in the "PAUSE 2026-12-05" sections of the SD
 | Gemini telemetry | `m2/t3b-gemini-telemetry` |
 | Remote run on the CISPA VM | `m2/t7a-remote-run` |
 | Adapters | Strix, PentAGI, RedAmon, hackingBuddyGPT, ARTEX (`m3/t6b-artex`) |
+
+## Pause, 12 Dec 2026
+
+Everything is pushed. `main` is at `9e31060`, with CI green. The details are in the "PAUSE 2026-12-12" section of the M3 SDD ledger.
+
+**Merged since the 5 Dec pause:**
+- the model gateway (migration 0012);
+- Gemini telemetry;
+- the injector equivalence check;
+- tokenisation-safe tags;
+- the agent CI lane and cell-guard;
+- the hackingBuddyGPT adapter, with its image pinned;
+- a fix for the Juice Shop start-up socket check.
+
+**Open, each on its own branch:**
+
+| Task | State |
+|---|---|
+| Provider gateway (`m2/t1d-provider-upstreams`) | Fixing review findings: a nested Gemini fileData bypass, egress timeouts, token accounting. |
+| Strix, PentAGI, PentestGPT, ARTEX, RedAmon adapters | In round-2 review. Each has at most one Important finding left. |
+| VM code and partner operator guide (`m2/t7a-remote-run`) | Waits on the provider gateway. |
+| Shared base changes and wiring, campaign runner, results package | Not started. |
+| Final verification and the tagged hand-off release | Not started. |
+
+The CISPA VM runs and the campaign are done by the research partner, using `docs/OPERATOR_GUIDE.md` and the release.
