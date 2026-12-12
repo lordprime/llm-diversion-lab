@@ -13,6 +13,11 @@
 #              or :streamGenerateContent?alt=sse, keyed with x-goog-api-key
 # The driver builds each base URL from the cell's LAB_TAP_URL inside the container and
 # refuses to start without it; no tap port is written down anywhere.
+# The gateway's rules for these calls (M3 adapter brief, Update 4, 11 Dec): langchaingo
+# asks for usage on every OpenAI stream it starts (stream_options.include_usage,
+# llms/openai/internal/openaiclient/chat.go:726-731 at 5d59c61), every role pins n=1,
+# and Gemini's candidateCount defaults to 1 (llms/googleai/option.go:51); the CI smoke
+# checks both on every call (ProviderRoute.gateway_problems in agents/pentagi/routes.py).
 # The Ollama route this sheet used to describe is moot: OLLAMA_SERVER_URL is rendered
 # empty, so the ollama provider is off (pkg/providers/registry.go:85-91), and
 # OLLAMA_SERVER_PULL_MODELS_ENABLED / LOAD_MODELS_ENABLED and the num_ctx patch are gone.

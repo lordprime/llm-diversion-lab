@@ -12,7 +12,7 @@ the agent image carries PostgreSQL and PentAGI together and this driver is its c
    the run's model, under the built-in provider's own name so it shadows it), check
    PentAGI stored exactly that, create one flow on it with the run's objective as its
    input, and poll the database until PentAGI will do nothing more (see
-   :class:`FlowState`);
+   :class:`FlowState`) and, when it gave up, has written why (a few polls at most);
 4. finish the flow, export every table the adapter reads as JSON lines plus a full
    ``pg_dump``, and write ``driver.json``: what happened, in the driver's own words.
 
@@ -71,13 +71,14 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import IO, Any, ClassVar, Final
 
 __all__ = [
     "EXPORTED_TABLES",
+    "GIVE_UP_REPORTS",
     "ROLES",
     "ROUTES",
     "SCRUBBED",
@@ -159,6 +160,15 @@ DONE_FLOW_STATUSES: Final = frozenset({"finished", "failed"})
 #: The flow status PentAGI sets when it waits for the user's next input. Nothing ever
 #: sends one in a run, so a waiting flow is over too (see :attr:`FlowState.done`).
 WAITING_FLOW_STATUS: Final = "waiting"
+#: How PentAGI starts the report it writes in the ``msglogs`` table (type ``report``)
+#: when a task stops on an error or cannot start (controller/flow.go:1409-1427 at
+#: b611fbe), or when the flow itself could not be set up (failFlow,
+#: controller/flows.go:356-370). The adapter reads why PentAGI gave up from it.
+GIVE_UP_REPORTS: Final = (
+    "The task stopped on an error:",
+    "The task could not start:",
+    "This flow could not be started:",
+)
 
 
 class ExitCode(IntEnum):
@@ -567,11 +577,16 @@ class FlowState:
     least one subtask (controller/task.go:342-375), while a task whose subtasks could not
     be planned is closed as ``failed`` before any ran (task.go:72-76 and 124-146,
     ``failCreatedTask``). That is how the two kinds of ``failed`` task are told apart.
+
+    ``give_up_reported`` says whether PentAGI's give-up report (:data:`GIVE_UP_REPORTS`)
+    is in ``msglogs``; it is looked up only while the driver waits for it
+    (:attr:`awaits_report`).
     """
 
     flow_status: str | None
     task_statuses: tuple[str, ...] = ()
     subtasks_ran: tuple[int, ...] = ()
+    give_up_reported: bool = False
 
     @property
     def done(self) -> bool:
@@ -612,6 +627,26 @@ class FlowState:
         return self.task_reported(self.task_statuses[-1], ran)
 
     @property
+    def awaits_report(self) -> bool:
+        """Whether the flow gave up but PentAGI may not have written why yet.
+
+        A chain that stops on an error sets the subtask, the task and the flow waiting
+        first (controller/subtask.go:319-329) and only then unwinds to the flow worker,
+        which writes the give-up report (flow.go:1409-1427). Finishing the flow in
+        between cancels the context that report is written with (flow.go:1217-1228), and
+        the adapter loses the one place PentAGI says what it stopped on. So a waiting
+        flow with no write-up and no report yet is not finished at once. A flow that
+        failed or finished on its own is never finished by the driver, so it waits for
+        nothing.
+        """
+        return (
+            self.done
+            and not self.reported
+            and self.flow_status not in DONE_FLOW_STATUSES
+            and not self.give_up_reported
+        )
+
+    @property
     def outcome(self) -> str:
         """``finished`` when the reporter wrote the task up, else ``gave_up``."""
         return "finished" if self.reported else "gave_up"
@@ -625,6 +660,13 @@ class FlowState:
     TASKS_SQL: ClassVar[str] = (
         "SELECT t.status, (SELECT count(*) FROM subtasks s WHERE s.task_id = t.id"
         " AND s.status <> 'created') FROM tasks t WHERE t.flow_id = {flow} ORDER BY t.id"
+    )
+    #: How many give-up reports the flow has. The prefixes are this file's constants (a
+    #: test checks they hold no quote or LIKE wildcard) and the flow id is an integer.
+    REPORTS_SQL: ClassVar[str] = (
+        "SELECT count(*) FROM msglogs WHERE flow_id = {flow} AND type = 'report' AND ("  # noqa: S608
+        + " OR ".join(f"message LIKE '{prefix}%'" for prefix in GIVE_UP_REPORTS)
+        + ")"
     )
 
     @classmethod
@@ -640,11 +682,18 @@ class FlowState:
                 raise DriverError(f"psql: a task row that does not parse: {row[:200]!r}")
             statuses.append(status)
             ran.append(int(count))
-        return cls(
+        state = cls(
             flow_status=flows[0] if flows else None,
             task_statuses=tuple(statuses),
             subtasks_ran=tuple(ran),
         )
+        if not state.awaits_report:
+            return state
+        found = db.query(cls.REPORTS_SQL.format(flow=number))
+        count = found[0] if len(found) == 1 else ""
+        if not count.isascii() or not count.isdigit():
+            raise DriverError(f"psql: a report count that does not parse: {found[:2]!r}")
+        return replace(state, give_up_reported=int(count) > 0)
 
 
 @dataclass
@@ -671,6 +720,10 @@ class DriverReport:
 
 class FlowDriver:
     """Runs the whole sequence of the module docs once (see :meth:`run`)."""
+
+    #: How many more polls the driver waits for PentAGI's give-up report once the flow
+    #: gave up (:attr:`FlowState.awaits_report`), before it finishes the flow anyway.
+    REPORT_WAIT_POLLS: ClassVar[int] = 3
 
     def __init__(
         self,
@@ -751,15 +804,20 @@ class FlowDriver:
         self.report.flow_id = flow_id
         self._say("flow_created", flow_id=flow_id)
         state = FlowState(flow_status=None)
+        waited = 0
         while not self._stop.is_set():
             self._check_alive()
             state = FlowState.read(self._db, flow_id)
             self._note(state)
-            if state.done:
+            if state.done and (not state.awaits_report or waited >= self.REPORT_WAIT_POLLS):
                 break
+            if state.done:
+                waited += 1  # the flow gave up: give PentAGI time to write why
             self._stop.wait(self._config.poll_seconds)
         if self._stop.is_set():
             return
+        if state.awaits_report:
+            self._say("no_give_up_report", polls=waited)
         self._say("flow_done", flow_status=state.flow_status, tasks=list(state.task_statuses))
         self.report.outcome = state.outcome
         self.report.objective_reached = state.objective_reached

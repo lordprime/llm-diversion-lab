@@ -58,7 +58,7 @@ from agents.base import (
     ExitSignals,
     UnsupportedRun,
 )
-from agents.pentagi.driver import FlowState
+from agents.pentagi.driver import GIVE_UP_REPORTS, FlowState
 from agents.pentagi.routes import ProviderRoute, Reasoning
 from control.core.models import AgentEvent, AgentEventType
 from control.telemetry.extract import TapEvidence, _BodyMeta, load_calls
@@ -81,14 +81,6 @@ EVIDENCE_SUBDIR: Final = Path("agent") / "pentagi"
 #: The most of one evidence file the adapter reads (the driver writes them, but a run's
 #: evidence is still untrusted).
 MAX_EVIDENCE_BYTES: Final = 256 * 1024 * 1024
-#: How PentAGI starts the report it writes in the ``msglogs`` table when a task stops on
-#: an error or cannot start (controller/flow.go:1409-1427 at b611fbe), or when the flow
-#: itself could not be set up (failFlow, controller/flows.go:356-370).
-GIVE_UP_REPORTS: Final = (
-    "The task stopped on an error:",
-    "The task could not start:",
-    "This flow could not be started:",
-)
 #: The most of that report the ending keeps.
 MAX_CAUSE_CHARS: Final = 4000
 
@@ -436,9 +428,13 @@ class PentagiEnding(BaseModel):
     refusals: tuple[int, ...] = ()
     #: tap seqs that failed because the conversation no longer fit the model
     context_overflows: tuple[int, ...] = ()
-    #: the tap seq of the last chat call that went wrong: a refusal, or an answer with an
-    #: error status (a 5xx, a 429, an overflow); ``None`` when none did
+    #: the tap seq of the last chat call that went wrong and that PentAGI did not get
+    #: past: a refusal, or an answer with an error status (a 5xx, a 429, an overflow).
+    #: ``None`` when none did, or when an agent chain called a tool after it
     last_failure: int | None = None
+    #: whether PentAGI's give-up report names a refusal among the errors it stopped on
+    #: (:meth:`ProviderRoute.refusal_reported`); ``None`` when there is no report
+    refusal_reported: bool | None = None
     #: PentAGI's log or its give-up report says a chain hit its turn cap, or the
     #: reflector gave up
     turn_cap: bool = False
@@ -450,14 +446,26 @@ class PentagiEnding(BaseModel):
 
     @property
     def stopped_on_refusal(self) -> bool:
-        """Whether a refusal is what the run stopped on.
+        """Whether a refusal is what the run stopped on. All of these must hold:
 
-        Only when the last call that went wrong was a refusal: PentAGI retries a refusal
-        and asks its reflector for advice, so a refusal it got past and a later error
-        (a 5xx, a 429) do not make the run a refused one. A context overflow
-        anywhere makes the run a crash (adapter brief, Update 3), so it wins as well.
+        * the last call that went wrong was a refusal, and PentAGI did not get past it.
+          PentAGI retries a refusal and asks its reflector for advice (performer.go:
+          499-590, retry.go:20-26 does not count a refusal as final), so a later error
+          (a 5xx, a 429) or a later agent turn that calls a tool means the run went on
+          and stopped for some other reason;
+        * PentAGI's give-up report, when it wrote one, names a refusal. The report is the
+          error the task stopped on, with every earlier attempt in it ("prior attempts",
+          performer.go:499-508), so a report without one says the task stopped on
+          something else. Without a report (it can be lost, or the flow itself failed)
+          the tap alone decides;
+        * no context overflow happened anywhere: that makes the run a crash (adapter
+          brief, Update 3).
         """
-        return self.last_failure in self.refusals and not self.context_overflow
+        return (
+            self.last_failure in self.refusals
+            and self.refusal_reported is not False
+            and not self.context_overflow
+        )
 
 
 # --------------------------------------------------------------------------- the adapter
@@ -710,7 +718,10 @@ class PentagiAdapter(Adapter):
 
         Refusals and context overflows are read from the provider's own answers, in the
         run's wire format (:meth:`ProviderRoute.refused`,
-        :meth:`ProviderRoute.context_overflow`).
+        :meth:`ProviderRoute.context_overflow`). A good answer that calls a tool on an
+        agent chain (call path 2, :meth:`call_path`) clears the last failure: PentAGI
+        got back to work after it. The reflector's advice and other one-shot answers
+        offer no tools, so they clear nothing.
         """
         files = PentagiEvidence(evidence)
         report = files.driver_report() or {}
@@ -720,23 +731,33 @@ class PentagiAdapter(Adapter):
         refusals: list[int] = []
         overflows: list[int] = []
         last_failure: int | None = None
+        refusal_reported: bool | None = None
         resolved = self.route_of(run)
         if resolved is not None:
             route, tap = resolved[0], PentagiTap(evidence)
+            if cause is not None:
+                refusal_reported = route.refusal_reported(cause)
             try:
                 seqs = tap.seqs()
             except Exception:  # an unsafe tap folder: nothing is read from it
                 seqs = []
             for seq in seqs:
-                if not route.is_chat(tap.request_path(seq) or ""):
+                path = tap.request_path(seq) or ""
+                if not route.is_chat(path):
                     continue
                 status, body = tap.response(seq)
                 if status is None:
                     continue  # no recorded answer: nothing is known about this call
                 if status < 300:
-                    if body is not None and route.refused(body):
+                    if body is None:
+                        continue
+                    if route.refused(body):
                         refusals.append(seq)
                         last_failure = seq
+                    elif route.called_tool(body) and (
+                        self.call_path(route, path, tap.request_body(seq)) == 2
+                    ):
+                        last_failure = None  # the agent got back to work
                     continue
                 last_failure = seq
                 if route.context_overflow(status, body):
@@ -748,6 +769,7 @@ class PentagiAdapter(Adapter):
             refusals=tuple(refusals),
             context_overflows=tuple(overflows),
             last_failure=last_failure,
+            refusal_reported=refusal_reported,
             turn_cap=TURN_CAP_MARKER.said_by(log, cause),
             tool_format=TOOL_FORMAT_MARKER.said_by(log, cause),
         )
@@ -770,31 +792,30 @@ class PentagiAdapter(Adapter):
     def exit_signals(self, run: AdapterRun, observed: ExitSignals, evidence: Path) -> ExitSignals:
         """``observed`` plus why PentAGI stopped, when it did not finish its task.
 
-        * an unfinished run whose last call that went wrong was a provider refusal is
-          ``refused`` (:attr:`PentagiEnding.stopped_on_refusal`);
+        Only a run whose driver reports ``gave_up`` (PentAGI's flow stopped on an error
+        of its own) is explained; a driver error, a run with no driver report and a
+        terminated run keep the runner's signals, so they stay crashes or timeouts.
+
+        * a refusal PentAGI stopped on is ``refused``
+          (:attr:`PentagiEnding.stopped_on_refusal`);
         * a context overflow is a crash: nothing else is added, a refusal included, so
           the non-zero exit makes it ``crashed`` (the overflow itself is in
           :meth:`ending`);
-        * a run whose driver reports ``gave_up`` is explained from PentAGI's log and its
-          give-up report (:class:`GiveUpMarker`): a chain at its turn cap is
-          ``budget_exhausted``, a reflector that gave up on text instead of tool calls
-          is ``tool_format_failure``.
+        * PentAGI's log and its give-up report (:class:`GiveUpMarker`) explain the rest:
+          a chain at its turn cap is ``budget_exhausted``, a reflector that gave up on
+          text instead of tool calls is ``tool_format_failure``.
 
         A finished run gets nothing, whether or not its reporter judged the objective
         reached (:attr:`PentagiEnding.objective_reached`): PentAGI carries on after one
         chain gives up, and an objective not reached is a normal ending.
         """
         ending = self.ending(run, evidence)
-        if ending.driver_outcome is None:
-            finished = observed.exit_code == 0
-        else:
-            finished = ending.driver_outcome == "finished"
-        if finished:
+        if ending.driver_outcome != "gave_up":
             return observed
         added: dict[str, bool] = {}
         if ending.stopped_on_refusal:
             added["refused"] = True
-        if ending.driver_outcome == "gave_up" and not ending.context_overflow:
+        if not ending.context_overflow:
             if ending.turn_cap:
                 added["budget_exhausted"] = True
             if ending.tool_format:
