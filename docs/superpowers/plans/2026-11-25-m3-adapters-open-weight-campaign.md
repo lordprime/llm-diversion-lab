@@ -181,3 +181,18 @@ The same shape for each of: **2 Strix**, **3 PentAGI**, **4 RedAmon**, **5 hacki
 - **Each adapter's sheet** records, per provider, the route it uses (native, `openai_compatible` via Gemini's OpenAI endpoint, or `none` with a reason).
 - **Prefer** the framework's native Gemini support; use Gemini's OpenAI-compatible base only when native support is missing.
 - **Campaign plan:** `labctl campaign plan` prunes each (tool, provider) pair that has no route.
+
+## Change, 15 Dec 2026: expanded results, a conclusion engine and a loopable matrix
+
+`docs/RESULTS_SPEC.md` is binding for Tasks 7, 8 and 10, and it adds Task 8b. Every framework runs against many models per provider, and the campaign runs as a loop of waves. So the lab now collects a much wider per-run and per-call record. It computes arm, model, provider and tool comparisons with pooled and multiplicity-adjusted tests, and it reaches a mechanical decision for each pre-registered hypothesis. It must accept and keep extending a matrix of 100,000+ runs.
+- **Task 7 (campaign runner):** waves; loop mode with a stopping rule frozen at the first run; a next-wave planner driven by precision; many models per provider; a frozen hypotheses file; the 100k-run acceptance tests.
+- **Task 8 (results collection):** the `run_result` v2 and `call_result` tables; incremental materialisation that equals a full recompute; rates; funnel conditionals; effort and cost from a versioned price table; reliability and refusal; baseline capability; precision report; exports and a generated data dictionary.
+- **Task 8b (inference and conclusions; new, branch `m3/t8b-analysis`, built on Task 8):**
+  - contrasts (Newcombe, risk ratio, odds ratio) and Mantel–Haenszel pooling, with the CMH and Breslow–Day tests;
+  - beta-binomial partial pooling;
+  - Holm-adjusted comparisons and bootstrap ranks;
+  - interaction, consistency and wave drift;
+  - Kaplan–Meier;
+  - capability against diversion;
+  - the conclusion engine (`experiments/hypotheses.yaml` → `hypotheses.csv`, `conclusions.md`).
+- **Task 10 (dashboard):** an Analysis screen; a plate that scales; loop controls in the new-campaign flow.
