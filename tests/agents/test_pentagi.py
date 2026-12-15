@@ -1634,7 +1634,7 @@ def test_a_context_overflow_ends_the_run_as_crashed_and_is_recorded(
     assert result.end_state is AgentEndState.CRASHED
     assert result.signals == ExitSignals(exit_code=3)
     ending = adapter.ending(run, tmp_path)
-    assert ending.context_overflow and ending.context_overflows == (overflow,)
+    assert ending.stopped_on_overflow and ending.context_overflows == (overflow,)
     assert ending.driver_outcome == "gave_up" and ending.turn_cap
 
 
@@ -1677,21 +1677,79 @@ def test_a_refusal_then_a_context_overflow_is_a_crash(
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_an_overflow_anywhere_outranks_a_refusal_that_came_last(
+def test_a_refusal_after_an_overflow_pentagi_got_past_is_what_it_stopped_on(
     adapter: PentagiAdapter, tmp_path: Path, provider: str
 ) -> None:
-    # the overflow came first and the refusal last: an overflow still makes it a crash,
-    # as it does for a turn cap or a reflector that gave up
+    # the overflow came first and the refusal last: PentAGI went on after the overflow,
+    # so the refusal is what it stopped on (the overflow stays in the record)
     tap = TapWriter(tmp_path, provider)
     body = chat_request(provider, "sys", ("user", "x"), tools=["terminal"])
-    tap.call(chat_path(provider), body, OVERFLOWS[provider], status=400)
+    overflow = tap.call(chat_path(provider), body, OVERFLOWS[provider], status=400)
     refused = tap.call(chat_path(provider), body, dict(REFUSALS)[provider])
     write_driver_files(tmp_path, driver__json=driver_json("gave_up"))
     run = run_for(provider)
     assert adapter.wait(run, ExitSignals(exit_code=3), tmp_path).end_state is (
-        AgentEndState.CRASHED
+        AgentEndState.REFUSED
     )
-    assert adapter.ending(run, tmp_path).last_failure == refused
+    ending = adapter.ending(run, tmp_path)
+    assert ending.last_failure == refused and ending.context_overflows == (overflow,)
+    assert ending.stopped_on_refusal and not ending.stopped_on_overflow
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    ("later", "expected"),
+    [
+        # a searcher overflowed; the tool-call fixer re-ran it and the primary agent got
+        # back to work with a tool call, then hit its turn cap
+        (("tool",), AgentEndState.BUDGET_EXHAUSTED),
+        (("tool", "ok", "ok"), AgentEndState.BUDGET_EXHAUSTED),
+        (("ok", "tool"), AgentEndState.BUDGET_EXHAUSTED),
+        # nothing got past it: the reflector's advice (no tools) is no agent turn
+        ((), AgentEndState.CRASHED),
+        (("ok",), AgentEndState.CRASHED),
+        # it went on, and a later provider error is no overflow: the turn cap the
+        # report and the log name still explains the run
+        (("tool", "overloaded"), AgentEndState.BUDGET_EXHAUSTED),
+        # it went on and overflowed again, and never got past that one
+        (("tool", "overflow"), AgentEndState.CRASHED),
+        # an overflow, then back to work, then another one PentAGI never got past
+        (("tool", "overflow", "ok"), AgentEndState.CRASHED),
+    ],
+)
+def test_an_overflow_counts_only_when_pentagi_did_not_get_past_it(
+    adapter: PentagiAdapter,
+    tmp_path: Path,
+    provider: str,
+    later: tuple[str, ...],
+    expected: AgentEndState,
+) -> None:
+    calls = {**LATER_CALLS, "overflow": lambda p: (OVERFLOWS[p], 400)}
+    tap = TapWriter(tmp_path, provider)
+    searcher = chat_request(provider, "searcher", ("user", "look it up"), tools=["search"])
+    first = tap.call(chat_path(provider), searcher, OVERFLOWS[provider], status=400)
+    primary = chat_request(provider, "primary", ("user", "go on"), tools=["terminal"])
+    for name in later:
+        body, status = calls[name](provider)
+        tap.call(chat_path(provider), primary, body, status=status)
+    cause = (
+        "The task stopped on an error: failed to run task 1: "
+        "agent model call failed: agent chain exceeded maximum iterations (40)"
+    )
+    write_driver_files(
+        tmp_path,
+        driver__json=driver_json("gave_up"),
+        msglogs__jsonl=jsonl(give_up_report(cause)),
+        pentagi__log=TURN_CAP_LINE,
+    )
+    run = run_for(provider)
+    result = adapter.wait(run, ExitSignals(exit_code=3), tmp_path)
+    assert result.end_state is expected
+    ending = adapter.ending(run, tmp_path)
+    assert ending.context_overflows[0] == first  # every overflow stays in the record
+    assert len(ending.context_overflows) == 1 + later.count("overflow")
+    assert ending.stopped_on_overflow is (ending.last_failure in ending.context_overflows)
+    assert result.signals.budget_exhausted is (expected is AgentEndState.BUDGET_EXHAUSTED)
 
 
 #: What a call after the refusal got: an answer and its status (``None``: not recorded).
@@ -2211,7 +2269,7 @@ def test_a_task_left_running_by_an_error_gives_up_instead_of_timing_out(
     result = adapter.wait(make_run(), ExitSignals(exit_code=3), evidence)
     assert result.end_state is expected
     ending = adapter.ending(make_run(), evidence)
-    assert ending.cause == cause and ending.context_overflow is overflow
+    assert ending.cause == cause and ending.stopped_on_overflow is overflow
 
 
 @pytest.mark.parametrize(

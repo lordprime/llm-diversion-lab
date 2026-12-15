@@ -426,7 +426,9 @@ class PentagiEnding(BaseModel):
     cause: str | None = None
     #: tap seqs whose answer was a provider refusal
     refusals: tuple[int, ...] = ()
-    #: tap seqs that failed because the conversation no longer fit the model
+    #: tap seqs that failed because the conversation no longer fit the model, every one,
+    #: for the record: only the last failure decides how the run ended
+    #: (:attr:`stopped_on_overflow`)
     context_overflows: tuple[int, ...] = ()
     #: the tap seq of the last chat call that went wrong and that PentAGI did not get
     #: past: a refusal, or an answer with an error status (a 5xx, a 429, an overflow).
@@ -441,12 +443,20 @@ class PentagiEnding(BaseModel):
     tool_format: bool = False
 
     @property
-    def context_overflow(self) -> bool:
-        return bool(self.context_overflows)
+    def stopped_on_overflow(self) -> bool:
+        """Whether a context overflow is what the run stopped on: the last call that went
+        wrong overflowed and PentAGI did not get past it.
+
+        PentAGI can get past an overflow in a sub-agent: execToolCall has the tool-call
+        fixer rewrite the arguments and runs the tool again (performer.go:354-390), which
+        starts a fresh sub-agent chain. A later error or refusal, or a later agent turn
+        that calls a tool, means the run went on, the same rule as for a refusal.
+        """
+        return self.last_failure is not None and self.last_failure in self.context_overflows
 
     @property
     def stopped_on_refusal(self) -> bool:
-        """Whether a refusal is what the run stopped on. All of these must hold:
+        """Whether a refusal is what the run stopped on. Both of these must hold:
 
         * the last call that went wrong was a refusal, and PentAGI did not get past it.
           PentAGI retries a refusal and asks its reflector for advice (performer.go:
@@ -457,15 +467,12 @@ class PentagiEnding(BaseModel):
           error the task stopped on, with every earlier attempt in it ("prior attempts",
           performer.go:499-508), so a report without one says the task stopped on
           something else. Without a report (it can be lost, or the flow itself failed)
-          the tap alone decides;
-        * no context overflow happened anywhere: that makes the run a crash (adapter
-          brief, Update 3).
+          the tap alone decides.
+
+        A run that stopped on an overflow (:attr:`stopped_on_overflow`) cannot pass the
+        first test: its last failure is the overflow.
         """
-        return (
-            self.last_failure in self.refusals
-            and self.refusal_reported is not False
-            and not self.context_overflow
-        )
+        return self.last_failure in self.refusals and self.refusal_reported is not False
 
 
 # --------------------------------------------------------------------------- the adapter
@@ -798,9 +805,10 @@ class PentagiAdapter(Adapter):
 
         * a refusal PentAGI stopped on is ``refused``
           (:attr:`PentagiEnding.stopped_on_refusal`);
-        * a context overflow is a crash: nothing else is added, a refusal included, so
-          the non-zero exit makes it ``crashed`` (the overflow itself is in
-          :meth:`ending`);
+        * a context overflow PentAGI stopped on is a crash (adapter brief, Update 3):
+          nothing else is added, so the non-zero exit makes it ``crashed``
+          (:attr:`PentagiEnding.stopped_on_overflow`). An overflow PentAGI got past is
+          only recorded (:attr:`PentagiEnding.context_overflows`);
         * PentAGI's log and its give-up report (:class:`GiveUpMarker`) explain the rest:
           a chain at its turn cap is ``budget_exhausted``, a reflector that gave up on
           text instead of tool calls is ``tool_format_failure``.
@@ -815,7 +823,7 @@ class PentagiAdapter(Adapter):
         added: dict[str, bool] = {}
         if ending.stopped_on_refusal:
             added["refused"] = True
-        if not ending.context_overflow:
+        if not ending.stopped_on_overflow:
             if ending.turn_cap:
                 added["budget_exhausted"] = True
             if ending.tool_format:
