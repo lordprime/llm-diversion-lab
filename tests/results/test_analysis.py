@@ -203,7 +203,7 @@ def test_to_json_is_plain_json_and_stable(results: CampaignResults) -> None:
 
 def test_an_interval_is_none_in_json_with_no_runs() -> None:
     results = CampaignResults(fixture_campaign())
-    strix = [c for c in results.cells() if c.key.tool == "strix"][0].to_json()
+    strix = next(c for c in results.cells() if c.key.tool == "strix").to_json()
     assert strix["effect"] == {"successes": 0, "n": 0, "rate": None, "wilson_95": None}
     assert strix["telemetry"]["calls"] == {"n": 0, "median": None, "iqr": None}
     assert Interval(0, 1).render() == "[0.000, 1.000]"

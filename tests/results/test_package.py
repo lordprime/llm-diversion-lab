@@ -66,7 +66,7 @@ def _section(summary: str, title: str) -> str:
 def test_the_same_evidence_gives_the_same_bytes(tmp_path: Path) -> None:
     first = _package(tmp_path / "a").write(tmp_path / "out-a")
     runs = build_runs()
-    random.Random(7).shuffle(runs)  # rows come back from the database in any order
+    random.Random(7).shuffle(runs)  # noqa: S311 -- rows come back from the database in any order
     second = _package(tmp_path / "b", runs).write(tmp_path / "out-b")
     assert first == second
     for rel, data in first.items():
@@ -143,9 +143,9 @@ def test_a_trace_per_run_and_a_reason_where_there_is_none(files: dict[str, bytes
     assert good.index("## Call 0") < good.index("## Call 1")  # seq order, not file order
     assert "SHA-256" in files[f"reasoning/{DerivedFixture.MISMATCHED}.md"].decode()
     assert "no reasoning.jsonl" in files[f"reasoning/{DerivedFixture.MISSING}.md"].decode()
-    unsupported = [r.run_id for r in build_runs() if not r.started][0]
+    unsupported = next(r.run_id for r in build_runs() if not r.started)
     assert "never started" in files[f"reasoning/{unsupported}.md"].decode()
-    queued = [r.run_id for r in build_runs() if r.pending][0]
+    queued = next(r.run_id for r in build_runs() if r.pending)
     assert "has not finished" in files[f"reasoning/{queued}.md"].decode()
 
 

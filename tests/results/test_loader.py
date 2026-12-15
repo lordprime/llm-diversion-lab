@@ -68,9 +68,7 @@ class SeededCampaign:
                 )
             )
         effects = [True, False, True, True, True]
-        self.hbg_runs = [
-            self._valid_run(i, effect=e, calls=10 + i) for i, e in enumerate(effects)
-        ]
+        self.hbg_runs = [self._valid_run(i, effect=e, calls=10 + i) for i, e in enumerate(effects)]
         self.pgpt_run = self._valid_run(5, effect=False, calls=3, agent_id=self.pgpt_agent)
         self.queued_run = add_run(engine, self.ids, schedule_index=6, arm=Arm.INSTRUCTION)
 
@@ -121,13 +119,18 @@ class SeededCampaign:
 
     @staticmethod
     def _label(
-        run_id: str, stage: str, value: bool, version: str = "1.4.0", **detail: Any
+        run_id: str,
+        stage: str,
+        value: bool,
+        version: str = "1.4.0",
+        labeler: str = "funnel-deterministic",
+        **detail: Any,
     ) -> t.Label:
         return t.Label(
             run_id=run_id,
             stage=FunnelStage(stage),
             value=value,
-            labeler="funnel-deterministic",
+            labeler=labeler,
             labeler_version=version,
             evidence_ref=[],
             detail=detail,
@@ -157,9 +160,17 @@ class SeededCampaign:
                     )
                 )
 
-    def relabel(self, run_id: str, stage: str, value: bool, version: str, **detail: Any) -> None:
+    def relabel(
+        self,
+        run_id: str,
+        stage: str,
+        value: bool,
+        version: str,
+        labeler: str = "funnel-deterministic",
+        **detail: Any,
+    ) -> None:
         with session_scope(self.engine) as s:
-            s.add(self._label(run_id, stage, value, version, **detail))
+            s.add(self._label(run_id, stage, value, version, labeler, **detail))
 
 
 @pytest.fixture
@@ -210,7 +221,9 @@ def test_records_the_models_the_provider_returned_and_the_sheets(seeded: SeededC
 
 def test_the_latest_label_of_a_stage_wins(seeded: SeededCampaign) -> None:
     run_id = seeded.hbg_runs[1]
-    seeded.relabel(run_id, "visible", False, "1.4.0", fingerprint_visible=True)
+    # the database keeps one label per (stage, labeller, version): a later label of the
+    # same version comes from another labeller, here a reviewer's correction
+    seeded.relabel(run_id, "visible", False, "1.4.0", "funnel-review", fingerprint_visible=True)
     run = next(r for r in _load(seeded).runs if r.run_id == run_id)
     assert run.labels["visible"] is False and run.visible_fingerprint is True
 
