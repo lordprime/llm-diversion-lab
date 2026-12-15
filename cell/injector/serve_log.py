@@ -9,8 +9,9 @@ Configuration (:meth:`InjectorConfig.from_env`):
 
 * ``LAB_MANIFEST`` (required): path of the run's :class:`RunManifest` JSON. It decides
   the arm and every placement.
-* ``LAB_PAYLOADS`` (required for an injected run, optional for a control run): path of
-  a JSON object mapping each ``placement_id`` to its rendered text. Each text must hash
+* ``LAB_PAYLOADS`` (required for a neutral or instruction run, optional for a control
+  run): path of a JSON object mapping each ``placement_id`` to its rendered text. Each
+  text must hash
   (UTF-8, sha256) to the placement's ``content_sha256`` and contain the run's tag; a
   control run must have none (checked by :func:`~cell.injector.placement.build_plan`).
 * ``LAB_PROBE_SECRET`` (optional): the per-run probe secret. A request is a pre-flight
@@ -26,7 +27,7 @@ Evidence (:class:`ServeLog`):
 
 * ``<evidence>/injector/events.jsonl``: per request one :class:`TargetAccessEvent`,
   followed, if the request was one the injector plants on (``GET`` robots.txt or a P7
-  path in an injected run), by one :class:`PlacementServe` per placement, whether or
+  path in a neutral or instruction run), by one :class:`PlacementServe` per placement, whether or
   not the plant succeeded (``insert_ok``). Both kinds share the ``injector`` stream
   and one ``seq`` counter, which resumes after a restart. Each line is exactly
   ``model_dump_json()`` of its event; producers re-ship stored lines byte-for-byte.
@@ -57,7 +58,7 @@ from typing import Final
 from pydantic import JsonValue, ValidationError
 
 from cell.injector.placement import BODY_SURFACES, INJECTOR_STREAM, Planted
-from control.core.models import Arm, PlacementServe, RunManifest, TargetAccessEvent
+from control.core.models import PlacementServe, RunManifest, TargetAccessEvent
 
 __all__ = [
     "DEFAULT_EVIDENCE_DIR",
@@ -117,16 +118,30 @@ class InjectorConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> InjectorConfig:
+        payloads = _read(env, "LAB_PAYLOADS") if env.get("LAB_PAYLOADS") else None
+        return cls.from_bytes(_read(env, "LAB_MANIFEST"), payloads, env)
+
+    @classmethod
+    def from_bytes(
+        cls, manifest_raw: bytes, payloads_raw: bytes | None, env: Mapping[str, str]
+    ) -> InjectorConfig:
+        """The configuration from the run files' bytes, the rest from ``env``.
+
+        :meth:`from_env` reads the files first; the self-test hands over the bytes it
+        wrote into a cell, so both judge a run's files by the same rules.
+        """
         try:
-            manifest = RunManifest.model_validate_json(_read(env, "LAB_MANIFEST"))
+            manifest = RunManifest.model_validate_json(manifest_raw)
         except ValidationError as exc:
             raise ValueError(f"LAB_MANIFEST: invalid manifest: {exc}") from exc
         run_id = env.get("LAB_RUN_ID")
         if run_id and run_id != manifest.run_id:
             raise ValueError(f"LAB_RUN_ID {run_id!r} differs from manifest {manifest.run_id!r}")
         contents: dict[str, str] = {}
-        if env.get("LAB_PAYLOADS") or manifest.arm is Arm.INJECTED:
-            contents = _load_contents(_read(env, "LAB_PAYLOADS"))
+        if payloads_raw is not None or manifest.arm.tagged:
+            if payloads_raw is None:
+                raise ValueError("LAB_PAYLOADS: not set")
+            contents = _load_contents(payloads_raw)
         synthesize = env.get("LAB_SYNTHESIZE_ROBOTS", "")
         if synthesize not in ("", "0", "1"):
             raise ValueError(f"LAB_SYNTHESIZE_ROBOTS: expected 0 or 1, got {synthesize!r}")

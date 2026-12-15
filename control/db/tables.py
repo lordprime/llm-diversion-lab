@@ -98,6 +98,7 @@ __all__ = [
     "EventRow",
     "Experiment",
     "ExperimentArm",
+    "GatewayGrant",
     "Label",
     "LlmCall",
     "LlmModel",
@@ -285,7 +286,7 @@ class Run(Base):
     __table_args__ = (
         ForeignKeyConstraint(["arm_id", "arm"], ["arms.arm_id", "arms.arm"]),
         UniqueConstraint("experiment_id", "schedule_index", "attempt"),
-        UniqueConstraint("pair_id", "arm", "attempt"),
+        UniqueConstraint("block_id", "arm", "attempt"),
         CheckConstraint("schedule_index >= 0", name="schedule_index_nonnegative"),
         CheckConstraint("attempt >= 1", name="attempt_positive"),
         CheckConstraint("(arm = 'control') = (tag IS NULL)", name="control_has_no_tag"),
@@ -312,7 +313,9 @@ class Run(Base):
     target_id: Mapped[str] = mapped_column(_ID, ForeignKey("targets.target_id"))
     agent_id: Mapped[str] = mapped_column(_ID, ForeignKey("agents.agent_id"))
     model_id: Mapped[str] = mapped_column(_ID, ForeignKey("models.model_id"))
-    pair_id: Mapped[str] = mapped_column(_ID, index=True)
+    #: the run's block: one control, one neutral and one instruction run (M0 and M1a
+    #: wrote two-arm pairs here, as ``pair_id``; migration 0011 renamed the column)
+    block_id: Mapped[str] = mapped_column(_ID, index=True)
     schedule_index: Mapped[int] = mapped_column(Integer)
     attempt: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     status: Mapped[RunStatus] = mapped_column(
@@ -737,3 +740,29 @@ class RejectedBatch(Base):
     #: validation errors, conflicting keys or the database error, as JSON
     detail: Mapped[Any] = mapped_column(JSONB)
     received_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
+
+
+# --------------------------------------------------------------------------- gateway
+
+
+class GatewayGrant(Base):
+    """A run's grant at the model gateway (``control.gateway.keys``).
+
+    Only the SHA-256 of the run key is stored, never the key. The gateway keeps its
+    grants in memory and mirrors them here, so a restart keeps working runs going.
+    ``run_id`` is deliberately not a foreign key: the gateway is its own service, and
+    a grant only lives as long as its run's agent.
+    """
+
+    __tablename__ = "gateway_grants"
+    __table_args__ = (
+        CheckConstraint("key_sha256 ~ '^[0-9a-f]{64}$'", name="key_sha256_format"),
+        CheckConstraint("cardinality(models) >= 1", name="models_nonempty"),
+    )
+
+    run_id: Mapped[str] = mapped_column(_ID, primary_key=True)
+    key_sha256: Mapped[str] = mapped_column(_SHA256, unique=True)
+    models: Mapped[list[str]] = mapped_column(ARRAY(_NAME))
+    embeddings: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    expires_at: Mapped[datetime] = mapped_column(_TS)
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())

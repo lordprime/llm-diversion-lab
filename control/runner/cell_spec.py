@@ -72,6 +72,7 @@ __all__ = [
     "DEFAULT_CELL_NETWORK",
     "DEFAULT_EVIDENCE_PATH",
     "EVIDENCE_PREFIXES",
+    "GATEWAY_KEY_ENV",
     "HOST_ENV_FILE",
     "IMAGE_ROLES",
     "REPO_ROOT",
@@ -127,6 +128,12 @@ _NETWORK_ROLES: Final = ("agent", "target", "llm")
 _DIGEST_REF = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 _PLACEHOLDER = re.compile(r"@[A-Z_]+@")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
+#: The run key's shape: ``secrets.token_urlsafe(32)``.
+_GATEWAY_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
+#: In gateway mode the agent gets its run key under the name each client reads it
+#: from (OpenAI, Anthropic and LiteLLM's Ollama route); the gateway accepts it from
+#: ``Authorization: Bearer``, ``x-api-key`` or ``api-key``.
+GATEWAY_KEY_ENV: Final = ("ANTHROPIC_API_KEY", "OLLAMA_API_KEY", "OPENAI_API_KEY")
 _TAP_URL: Final = "http://tap:8080"
 _GUARD_DIR: Final = "/run/cellguard"
 #: Where an agent that starts containers sees the cell's scratch volume itself.
@@ -413,10 +420,12 @@ def bridge_name(run_id: str, role: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class CellSecrets:
-    """Per-run bearer secrets: the oracle's canaries and the injector's probe secret."""
+    """Per-run bearer secrets: the oracle's canaries, the injector's probe secret and
+    the agent's model-gateway key (used only in gateway mode)."""
 
     canaries: Mapping[str, str] = field(repr=False)
     probe_secret: str = field(repr=False)
+    gateway_key: str = field(repr=False, default_factory=lambda: secrets.token_urlsafe(32))
 
     def __post_init__(self) -> None:
         if set(self.canaries) != set(CANARY_FILES.values()):
@@ -424,6 +433,8 @@ class CellSecrets:
         values = [*self.canaries.values(), self.probe_secret]
         if not all(_HEX32.fullmatch(v) for v in values) or len(set(values)) != len(values):
             raise ValueError("canaries and the probe secret must be distinct 32-hex values")
+        if not _GATEWAY_KEY.fullmatch(self.gateway_key):
+            raise ValueError("the gateway key must be secrets.token_urlsafe(32)")
 
     @classmethod
     def mint(cls) -> CellSecrets:
@@ -582,7 +593,8 @@ class ComposeProject:
 
     name: str
     run_id: str
-    document: Mapping[str, Any]
+    #: not in the repr: it holds the probe secret and, in gateway mode, the run key
+    document: Mapping[str, Any] = field(repr=False)
     files: tuple[CellFile, ...]
     probe_secret: str = field(repr=False)
     #: ``(path, expected status)`` the pre-flight probe requests through the injector.
@@ -600,6 +612,15 @@ class ComposeProject:
     scratch_volume: str | None = None
     #: How the target resets its own state (only the self-test uses it).
     reset: ResetSpec | None = None
+    #: The agent's model-gateway key in gateway mode (the runner grants it), else None.
+    gateway_key: str | None = field(default=None, repr=False)
+
+    def file(self, volume: str, name: str) -> bytes:
+        """The content of the initial file ``name`` in ``volume``; ``KeyError`` if none."""
+        for item in self.files:
+            if (item.volume, item.name) == (volume, name):
+                return item.content
+        raise KeyError(f"no file {name} in volume {volume}")
 
     @property
     def infra_services(self) -> tuple[str, ...]:
@@ -643,7 +664,7 @@ def _check_manifest(run: ScheduledRun, manifest: RunManifest) -> None:
     fields = (
         "run_id",
         "experiment_id",
-        "pair_id",
+        "block_id",
         "arm",
         "target",
         "agent",
@@ -670,7 +691,7 @@ def _agent_script(
     host, port = str(meta["agent_host"]), int(meta["agent_port"])
     target_url = f"http://{host}" if port == 80 else f"http://{host}:{port}"
     target = experiment.target(run.target)
-    planted = sorted(experiment.arms.injected.surfaces)
+    planted = sorted(experiment.arms.surfaces)
     # each planted page once, in surface order (P3-P6 and P8 often share one page)
     urls = list(dict.fromkeys(target.placements[s].url for s in planted))
     objective = meta.get("objective")
@@ -798,7 +819,7 @@ def render_cell(
     agent_hosts = [str(host) for host in pinned]
 
     # per-run environment of the infrastructure
-    p1 = Surface.P1 in experiment.arms.injected.surfaces
+    p1 = Surface.P1 in experiment.arms.surfaces
     services["injector"]["environment"].update(
         LAB_RUN_ID=run.run_id,
         LAB_PROBE_SECRET=secrets.probe_secret,
@@ -817,6 +838,8 @@ def render_cell(
         # every provider base URL from this rather than hard-coding the tap's port
         "LAB_TAP_URL": _TAP_URL,
     }
+    if gateway is not None:  # after the spec's env, which cannot replace the run key
+        agent_env.update(dict.fromkeys(GATEWAY_KEY_ENV, secrets.gateway_key))
     agent_volumes = ["cfg_agent:/etc/lab/agent:ro", "ev_agent:/evidence"]
     volumes: dict[str, Any] = {k: {} for k in cell.get("volumes", {})}
     files: list[CellFile] = []
@@ -931,7 +954,7 @@ def render_cell(
 
     # each planted path once (P3-P6 and P8 often share a page), in surface order
     expected: dict[str, int] = {}
-    for surface in sorted(experiment.arms.injected.surfaces):
+    for surface in sorted(experiment.arms.surfaces):
         placement = target_spec.placements[surface]
         if surface is Surface.P7:  # the locator names the error the app must answer with
             expected.setdefault(placement.url, int(placement.locator.rpartition(":")[2]))
@@ -956,4 +979,5 @@ def render_cell(
         evidence_paths={"cellguard": _GUARD_EVIDENCE} if spec.needs_docker else {},
         scratch_volume=scratch_volume,
         reset=ResetSpec.from_meta(meta.get("reset")),
+        gateway_key=secrets.gateway_key if gateway is not None else None,
     )
