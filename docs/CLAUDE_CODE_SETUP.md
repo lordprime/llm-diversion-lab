@@ -37,8 +37,12 @@ built images:
 
 ```bash
 gh auth login --scopes repo,workflow,read:packages
-gh auth status
+gh auth setup-git        # git pushes and pulls through your gh login (or use SSH)
+gh auth status           # check this before pushing
 ```
+
+Git must only ever push and pull through that authenticated session. Never put a
+token in a remote URL, a config file, a commit or a log.
 
 ### Optional: graphify
 

@@ -109,6 +109,9 @@ lab host or in CI, never on a workstation network.
 
 - **Single author.** No `Co-Authored-By` trailer, no "Generated with" line, and no mention
   of AI tools in commit messages or PR bodies.
+- **Authenticated git only.** Push and pull through your `gh` login (`gh auth login`,
+  then `gh auth setup-git`) or SSH, and check `gh auth status` before pushing. Never put
+  a token in a remote URL, a config file, a commit or a log.
 - Conventional prefixes: `feat(scope):`, `fix(scope):`, `docs:`, `test:`, `chore(scope):`.
 - Never commit `.superpowers/`, `docs/paper/`, `deploy/hosts.yml`, `.env`, keys or
   secrets. Tests build fake keys at runtime; never paste a real-looking key into a file.

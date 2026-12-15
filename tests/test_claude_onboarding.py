@@ -281,6 +281,16 @@ def test_results_spec_is_where_contributors_look() -> None:
     assert RESULTS_SPEC in manifest.description
 
 
+def test_contributors_are_told_to_use_authenticated_git() -> None:
+    # CLAUDE.md requires pushes and pulls through an authenticated gh session, never a
+    # token in a remote URL; a contributor who follows only the setup guide or the
+    # lab-workflow skill must be told how to wire git to that session.
+    for doc in (SETUP_GUIDE, SKILLS / "lab-workflow" / "SKILL.md"):
+        text = doc.read_text(encoding="utf-8")
+        assert "gh auth setup-git" in text, f"{doc.name} does not wire git to gh"
+        assert "token in a remote URL" in text, f"{doc.name} does not warn about tokens"
+
+
 @pytest.mark.parametrize("path", list(_scanned_files()), ids=lambda p: str(p.relative_to(ROOT)))
 def test_no_personal_data_or_keys_in_kit_files(path: Path) -> None:
     text = path.read_text(encoding="utf-8", errors="replace")
