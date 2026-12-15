@@ -64,9 +64,7 @@ asyncio_mode = "auto"
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# .claude/ holds verbatim third-party skill copies (superpowers, graphify) and local
-# Claude Code state; ruff must neither reformat nor lint them
-extend-exclude = ["forks", "targets", "tools", ".claude"]
+extend-exclude = [".claude", "forks", "targets", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "SIM", "RUF"]
