@@ -3068,14 +3068,20 @@ class FakeDb:
     """LocalPostgres' interface, with scripted flow states.
 
     Each task is given as psql prints its row (``<status>|<subtasks that ran>``); a bare
-    status means one subtask ran.
+    status means one subtask ran. ``reports`` is what each look at msglogs finds (the
+    count of give-up reports, as psql prints it); the last answer stays.
     """
 
     def __init__(
-        self, states: Sequence[tuple[str | None, tuple[str, ...]]], fail: str = ""
+        self,
+        states: Sequence[tuple[str | None, tuple[str, ...]]],
+        fail: str = "",
+        reports: Sequence[str] = ("1",),
     ) -> None:
         self.states = list(states)
         self.fail = fail
+        self.reports = list(reports)
+        self.report_looks = 0
         self.dumped = False
         self.started = False
         self.exported: list[str] = []
@@ -3097,6 +3103,9 @@ class FakeDb:
             if self.looks > 200:  # the runner's timeout, in a test: never reached
                 raise drv.DriverError("the driver kept polling a flow that was over")
             return [] if flow is None else [flow]
+        if "FROM msglogs" in sql:
+            self.report_looks += 1
+            return [self.reports[min(self.report_looks, len(self.reports)) - 1]]
         if len(self.states) > 1:
             self.states.pop(0)
         return [task if "|" in task else f"{task}|1" for task in tasks]
@@ -3281,6 +3290,126 @@ def test_finishing_a_flow_that_gave_up_does_not_rewrite_its_statuses(tmp_path: P
     assert driver.run() == 3
     report = report_of(tmp_path)
     assert (report["flow_status"], report["task_statuses"]) == ("waiting", ["waiting"])
+
+
+@pytest.mark.parametrize(
+    ("reports", "looks"),
+    [
+        (("1",), 1),  # already written when the flow was seen waiting
+        (("0", "1"), 2),
+        (("0", "0", "0", "2"), 4),  # found on the last look the driver allows
+    ],
+)
+def test_the_driver_finishes_a_flow_that_gave_up_only_once_pentagi_said_why(
+    tmp_path: Path, reports: tuple[str, ...], looks: int
+) -> None:
+    # PentAGI sets the flow waiting before it writes its give-up report, and finishing
+    # the flow cancels the context that report is written with (flow.go:1217-1228)
+    db = FakeDb([("running", ("running|1",)), ("waiting", ("waiting|1",))], reports=reports)
+    api = FakeApi()
+    original = api.finish_flow
+
+    def finish_after_the_report(flow_id: int) -> None:
+        assert db.report_looks == looks  # nothing finished the flow before that
+        original(flow_id)
+
+    api.finish_flow = finish_after_the_report  # type: ignore[method-assign]
+    driver, out = make_driver(tmp_path, db, FakeServer(), api)
+    assert driver.run() == 3
+    assert "finish:7" in api.calls and db.report_looks == looks
+    assert "no_give_up_report" not in out.getvalue()
+    assert report_of(tmp_path)["outcome"] == "gave_up"
+
+
+def test_without_a_give_up_report_the_driver_finishes_after_a_few_polls(tmp_path: Path) -> None:
+    db = FakeDb([("waiting", ("waiting|1",))], reports=("0",))
+    api = FakeApi()
+    driver, out = make_driver(tmp_path, db, FakeServer(), api)
+    assert driver.run() == 3  # not a wait for the runner's timeout
+    assert db.report_looks == drv.FlowDriver.REPORT_WAIT_POLLS + 1
+    assert "finish:7" in api.calls
+    assert '"driver": "no_give_up_report"' in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        [("waiting", ("finished|2",))],  # written up: nothing to wait for
+        [("waiting", ("failed|3",))],
+        [("failed", ("running|1",))],  # the flow failed: the driver never finishes it
+        [("finished", ("waiting|1",))],
+        # not over yet, then written up
+        [("running", ("waiting|1",)), ("waiting", ("finished|1",))],
+    ],
+)
+def test_the_driver_looks_for_a_give_up_report_only_when_it_would_finish_a_give_up(
+    tmp_path: Path, states: list[tuple[str | None, tuple[str, ...]]]
+) -> None:
+    db = FakeDb(states)
+    driver, _ = make_driver(tmp_path, db, FakeServer(), FakeApi())
+    driver.run()
+    assert db.report_looks == 0
+
+
+def test_sigterm_while_waiting_for_the_give_up_report_exits_143(tmp_path: Path) -> None:
+    db = FakeDb([("waiting", ("waiting|1",))], reports=("0",))
+    api = FakeApi()
+    driver, _ = make_driver(tmp_path, db, FakeServer(), api)
+    original = db.query
+
+    def query_then_stop(sql: str, *, database: str = "pentagidb") -> list[str]:
+        if "FROM msglogs" in sql and db.report_looks == 1:
+            driver.request_stop()
+        return original(sql, database=database)
+
+    db.query = query_then_stop  # type: ignore[method-assign]
+    assert driver.run() == 143
+    assert not any(call.startswith("finish") for call in api.calls)
+
+
+@pytest.mark.parametrize(
+    ("flow", "tasks", "ran", "reported", "awaits"),
+    [
+        ("waiting", ("waiting",), (1,), False, True),
+        ("waiting", ("waiting",), (1,), True, False),
+        ("waiting", (), (), False, True),  # the task could not start
+        ("waiting", ("running",), (2,), False, True),  # the reporter failed
+        ("weird", ("waiting",), (1,), False, True),  # the driver would finish it too
+        ("waiting", ("finished",), (2,), False, False),  # written up
+        ("waiting", ("failed",), (2,), False, False),
+        ("failed", ("waiting",), (1,), False, False),  # never finished by the driver
+        ("finished", (), (), False, False),
+        ("running", ("waiting",), (1,), False, False),  # not over
+        (None, (), (), False, False),
+    ],
+)
+def test_which_flows_wait_for_a_give_up_report(
+    flow: str | None, tasks: tuple[str, ...], ran: tuple[int, ...], reported: bool, awaits: bool
+) -> None:
+    state = drv.FlowState(flow, tasks, ran, give_up_reported=reported)
+    assert state.awaits_report is awaits
+
+
+def test_the_give_up_report_lookup_reads_only_this_flows_reports(tmp_path: Path) -> None:
+    runner = FakeRunner(stdout=["waiting\n", "waiting|1\n", "1\n"])
+    state = drv.FlowState.read(drv.LocalPostgres(tmp_path, run=runner), 7)
+    assert state == drv.FlowState("waiting", ("waiting",), (1,), give_up_reported=True)
+    sql = runner.commands[2][-1]
+    assert "FROM msglogs WHERE flow_id = 7 AND type = 'report'" in sql
+    for prefix in drv.GIVE_UP_REPORTS:
+        assert f"message LIKE '{prefix}%'" in sql
+    # every prefix is a plain constant: no quote, and no LIKE wildcard of its own
+    assert not any(set(prefix) & set("'%_\\") for prefix in drv.GIVE_UP_REPORTS)
+    none = FakeRunner(stdout=["waiting\n", "waiting|1\n", "0\n"])
+    state = drv.FlowState.read(drv.LocalPostgres(tmp_path, run=none), 7)
+    assert not state.give_up_reported and state.awaits_report
+
+
+@pytest.mark.parametrize("count", ["", "x", "-1", "1\n2", "\u0661", " ", "1.0", "0x1"])
+def test_a_report_count_that_does_not_parse_is_a_driver_error(tmp_path: Path, count: str) -> None:
+    runner = FakeRunner(stdout=["waiting\n", "waiting|1\n", count + "\n"])
+    with pytest.raises(drv.DriverError, match="report count"):
+        drv.FlowState.read(drv.LocalPostgres(tmp_path, run=runner), 7)
 
 
 @pytest.mark.parametrize(("task", "reached"), [("finished|2", True), ("failed|3", False)])

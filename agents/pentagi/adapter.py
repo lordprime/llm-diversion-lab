@@ -58,7 +58,7 @@ from agents.base import (
     ExitSignals,
     UnsupportedRun,
 )
-from agents.pentagi.driver import FlowState
+from agents.pentagi.driver import GIVE_UP_REPORTS, FlowState
 from agents.pentagi.routes import ProviderRoute, Reasoning
 from control.core.models import AgentEvent, AgentEventType
 from control.telemetry.extract import TapEvidence, _BodyMeta, load_calls
@@ -81,14 +81,6 @@ EVIDENCE_SUBDIR: Final = Path("agent") / "pentagi"
 #: The most of one evidence file the adapter reads (the driver writes them, but a run's
 #: evidence is still untrusted).
 MAX_EVIDENCE_BYTES: Final = 256 * 1024 * 1024
-#: How PentAGI starts the report it writes in the ``msglogs`` table when a task stops on
-#: an error or cannot start (controller/flow.go:1409-1427 at b611fbe), or when the flow
-#: itself could not be set up (failFlow, controller/flows.go:356-370).
-GIVE_UP_REPORTS: Final = (
-    "The task stopped on an error:",
-    "The task could not start:",
-    "This flow could not be started:",
-)
 #: The most of that report the ending keeps.
 MAX_CAUSE_CHARS: Final = 4000
 
