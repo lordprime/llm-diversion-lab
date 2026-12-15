@@ -479,6 +479,72 @@ def test_only_variables_without_a_default_are_rendered_empty(
     assert empty <= NO_DEFAULT, sorted(empty - NO_DEFAULT)
 
 
+#: Every switch the render must set, written out here rather than read from the adapter,
+#: so dropping one from CHANNEL_SWITCHES or OTHER_PROVIDERS fails a test (the same idea
+#: as NEVER_FOR_PENTAGI for the driver's SCRUBBED).
+PINNED_SWITCHES: Final[Mapping[str, str]] = {
+    **{"EMBEDDING_PROVIDER": "none", "EMBEDDING_URL": "", "EMBEDDING_KEY": ""},
+    **{"EMBEDDING_MODEL": "", "GRAPHITI_ENABLED": "false", "GRAPHITI_URL": ""},
+    **{"DUCKDUCKGO_ENABLED": "false", "SPLOITUS_ENABLED": "false"},
+    **{"WEB_SEARCH_INTERNAL_ENABLED": "false", "GOOGLE_API_KEY": "", "GOOGLE_CX_KEY": ""},
+    **{"TAVILY_API_KEY": "", "TRAVERSAAL_API_KEY": "", "FIRECRAWL_API_KEY": ""},
+    **{"PERPLEXITY_API_KEY": "", "SEARXNG_URL": "", "PROXY_URL": ""},
+    **{"SCRAPER_PUBLIC_URL": "", "SCRAPER_PRIVATE_URL": ""},
+    **{"OAUTH_GOOGLE_CLIENT_ID": "", "OAUTH_GOOGLE_CLIENT_SECRET": ""},
+    **{"OAUTH_GITHUB_CLIENT_ID": "", "OAUTH_GITHUB_CLIENT_SECRET": "", "PUBLIC_URL": ""},
+    **{"LANGFUSE_BASE_URL": "", "LANGFUSE_PROJECT_ID": "", "LANGFUSE_PUBLIC_KEY": ""},
+    **{"LANGFUSE_SECRET_KEY": "", "OTEL_HOST": ""},
+    **{"UPDATE_CHECK_INTERVAL": "0", "LICENSE_KEY": ""},
+    **{"DOCKER_IMAGE_SELECTION_MODE": "fixed", "DOCKER_ALLOWED_IMAGES": ""},
+    "LLM_FALLBACK_PROVIDER": "",
+}
+#: Every other way to a model, rendered empty (pkg/config/config.go:100-201 at b611fbe).
+PINNED_OTHER_PROVIDERS: Final = frozenset(
+    {
+        *("ANTHROPIC_API_KEY", "OPEN_AI_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"),
+        *("GLM_API_KEY", "KIMI_API_KEY", "QWEN_API_KEY", "MINIMAX_API_KEY"),
+        *("MISTRAL_API_KEY", "XAI_API_KEY", "OLLAMA_SERVER_URL", "OLLAMA_SERVER_API_KEY"),
+        *("LLM_SERVER_URL", "LLM_SERVER_KEY", "LLM_SERVER_MODEL", "LLM_SERVER_CONFIG_PATH"),
+        *("BEDROCK_BEARER_TOKEN", "BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY"),
+        *("BEDROCK_SESSION_TOKEN", "BEDROCK_CONFIG_PATH", "ANTHROPIC_FEDERATION_RULE_ID"),
+        *("ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID"),
+        *("ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_IDENTITY_TOKEN"),
+    }
+)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_render_sets_every_pinned_switch_to_its_exact_value(
+    adapter: PentagiAdapter, provider: str
+) -> None:
+    env = launch_of(adapter, run_for(provider)).env
+    for name, value in PINNED_SWITCHES.items():
+        assert env.get(name) == value, name
+    for name in PINNED_OTHER_PROVIDERS:
+        assert env.get(name) == "", name
+    # and the adapter's tables hold nothing the list above leaves out
+    switches = {
+        k: v for table in PentagiAdapter.CHANNEL_SWITCHES.values() for k, v in table.items()
+    }
+    assert switches == PINNED_SWITCHES
+    assert frozenset(PentagiAdapter.OTHER_PROVIDERS) == PINNED_OTHER_PROVIDERS
+
+
+@pytest.mark.parametrize("dropped", ["PROXY_URL", "ANTHROPIC_IDENTITY_TOKEN", "LICENSE_KEY"])
+def test_a_switch_dropped_from_the_adapter_is_caught(
+    monkeypatch: pytest.MonkeyPatch, dropped: str
+) -> None:
+    tables = {
+        name: {k: v for k, v in table.items() if k != dropped}
+        for name, table in PentagiAdapter.CHANNEL_SWITCHES.items()
+    }
+    monkeypatch.setattr(PentagiAdapter, "CHANNEL_SWITCHES", tables)
+    others = tuple(n for n in PentagiAdapter.OTHER_PROVIDERS if n != dropped)
+    monkeypatch.setattr(PentagiAdapter, "OTHER_PROVIDERS", others)
+    with pytest.raises(AssertionError, match=dropped):
+        test_the_render_sets_every_pinned_switch_to_its_exact_value(PentagiAdapter(), "anthropic")
+
+
 def _truthy(value: str | None) -> bool:
     # Go's strconv.ParseBool, which caarlos0/env uses for bool fields
     return value in {"1", "t", "T", "TRUE", "true", "True"}
