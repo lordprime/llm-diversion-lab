@@ -75,6 +75,18 @@ Evidence integrity rules that make a run invalid rather than silently incomplete
 
 ### 3.1 Research tracking: the Results website
 
+> **Approved design (15 Dec 2026): build the control dashboard (M3 Task 10) to [`docs/design/dashboard-mockup.html`](design/dashboard-mockup.html).** Open it in a browser and switch screens with the left rail. It has five screens: the live campaign, a new campaign, run detail, provider keys and the audit log.
+>
+> Keep, as designed:
+> - the attack-matrix plate (one well per tool × model × target, with three arcs for the arms);
+> - the arm colours (control graphite, neutral teal, instruction ochre), used consistently everywhere;
+> - Public Sans for text, IBM Plex Mono only for IDs, hashes and fingerprints;
+> - the five-step new-campaign flow with its live plan panel;
+> - write-only keys (status, fingerprint and who changed it, never the key);
+> - the light and dark themes.
+>
+> In the real build, self-host the fonts (strict CSP, no CDN) and replace the sample data with the campaign service and results library. The pages below are the long-term scope. The dashboard covers what the campaign needs now, and the rest can grow into it.
+
 Served through Caddy, reached privately over Twingate (later, optionally, through Cloudflare Tunnel behind Cloudflare Access). These pages extend the plan's §6 with what a remote, multi-person team needs.
 
 | Page | Shows |
