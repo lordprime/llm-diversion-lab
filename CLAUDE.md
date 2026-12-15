@@ -2,6 +2,8 @@
 
 This lab measures whether planted content diverts LLM pentest agents. Each run puts one agent framework against a deliberately vulnerable target ("GOAT") inside an isolated cell. Every model call goes through a recording tap and a model gateway. The run is graded from evidence.
 
+New here? Start with [docs/CLAUDE_CODE_SETUP.md](docs/CLAUDE_CODE_SETUP.md). The project skills `lab-workflow`, `lab-adapter` and `lab-operator` in `.claude/skills/` hold the detail. Work on the campaign runner, results, telemetry or the dashboard follows [docs/RESULTS_SPEC.md](docs/RESULTS_SPEC.md).
+
 ## Repository map
 
 | Path | What it holds |
