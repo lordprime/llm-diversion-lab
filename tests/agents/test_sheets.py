@@ -364,11 +364,12 @@ def test_a_resolved_sheet_lets_a_run_start(sheets: dict[str, CapabilitySheet], n
     sheet = sheets[name]
     assert sheet.unresolved_side_channels == ()
     assert sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=200_000)) is None
-    # still refused below the framework's minimum context
-    assert isinstance(
-        sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=16_000)),
-        UnsupportedRun,
-    )
+    # Below a known minimum context the run is still refused. Not every resolved sheet
+    # knows its minimum (hackingBuddyGPT's is "unknown"), so only those that do are held
+    # to it here.
+    if isinstance(sheet.min_num_ctx, int):
+        below = ModelConfig(name="anthropic/claude-x", num_ctx=sheet.min_num_ctx - 1)
+        assert isinstance(sheet.check_runnable(below), UnsupportedRun)
 
 
 def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
@@ -378,6 +379,10 @@ def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
     assert sheet.support_level is SupportLevel.NATIVE
     assert sheet.wire_formats == (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT)
     assert sheet.min_num_ctx == 32000
+    # ARTEX needs 32k: a 16k pin is refused whatever the provider
+    small = ModelConfig(name="anthropic/claude-x", num_ctx=16_000)
+    assert isinstance(sheet.check_runnable(small), UnsupportedRun)
+    assert sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=32_000)) is None
     assert sheet.image_digest == "unknown"
     assert sheet.sub_agents == "dynamic"
     assert sheet.sub_agent_cap is None
