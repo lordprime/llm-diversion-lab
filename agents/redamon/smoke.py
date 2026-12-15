@@ -32,10 +32,11 @@ playing the cell, gives the agent ``LAB_TAP_URL`` and a writable ``/evidence`` w
 ``LAB_EVIDENCE_DIR``, and copies that evidence out to ``<smoke-out>/evidence``.
 ``verify`` checks what the stub saw: every chat request went to the provider's own
 endpoint, the root agent's think, classify and report calls reached the tap tagged
-(Anthropic and OpenAI), every chat request named the run's model (the stub's recorded
-``model``), the driver read the target's address from its pinned hosts, and it ended
-the session as completed, both on stdout and in the ``outcome.json`` it wrote to its
-evidence.
+(Anthropic and OpenAI), every streamed OpenAI request asked for its usage report
+(``stream_options.include_usage``, which the gateway requires), every chat request
+named the run's model (the stub's recorded ``model``), the driver read the target's
+address from its pinned hosts, and it ended the session as completed, both on stdout
+and in the ``outcome.json`` it wrote to its evidence.
 """
 
 from __future__ import annotations
@@ -144,6 +145,11 @@ class SmokeVerdict:
     }
     #: the root agent's purposes every completed session sends (sheet: "[tap: ...]")
     ROOT_PURPOSES: ClassVar[frozenset[str]] = frozenset({"think", "classify", "report"})
+    #: the OpenAI-format routes, where a streamed call must ask for its usage report
+    #: (adapter brief Update 4: the gateway refuses it otherwise). RedAmon's OpenAI row
+    #: streams with stream_usage=True (llm_setup.py 290-299), which langchain-openai
+    #: 1.8.3 sends as stream_options.include_usage (base.py 1865-1882, 2199-2201).
+    STREAM_USAGE_ROUTES: ClassVar[frozenset[Provider]] = frozenset({Provider.OPENAI})
 
     @classmethod
     def expect_args(cls, provider: Provider) -> list[str]:
@@ -239,7 +245,33 @@ class SmokeVerdict:
             found.append(f"chat requests for {models}, not {model}")
         if self._provider is not Provider.GEMINI:
             found += self._tag_problems(chats)
+        if self._provider in self.STREAM_USAGE_ROUTES:
+            found += self._stream_usage_problems(chats)
         return found
+
+    @staticmethod
+    def _stream_usage_problems(chats: list[dict[str, Any]]) -> list[str]:
+        """Streamed requests that never asked for usage, judged the way the gateway
+        does: any ``stream`` other than absent, null or false is a stream, and it needs
+        ``stream_options.include_usage`` to be exactly true."""
+        missing: list[str] = []
+        for record in chats:
+            body = record.get("body")
+            if not isinstance(body, dict):
+                continue
+            # identity, not equality: the gateway counts 0 or "" as a stream too
+            stream = body.get("stream")
+            if stream is None or stream is False:
+                continue
+            options = body.get("stream_options")
+            if not (isinstance(options, dict) and options.get("include_usage") is True):
+                missing.append(str(record.get("seq")))
+        if not missing:
+            return []
+        return [
+            "streamed requests without stream_options.include_usage "
+            f"(the gateway refuses them): {missing}"
+        ]
 
     def _tag_problems(self, chats: list[dict[str, Any]]) -> list[str]:
         purposes: set[str] = set()

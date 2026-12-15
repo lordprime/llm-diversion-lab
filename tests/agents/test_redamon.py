@@ -726,6 +726,12 @@ class TestSideChannels:
         assert set(lines) == {p.value for p in Provider}
         assert set(lines.values()) <= {"native", "openai_compatible", "none"}
 
+    def test_the_sheet_cites_the_openai_rows_usage_switch(self) -> None:
+        # Update 4: a streamed OpenAI-format call must ask for usage; the sheet says how
+        sheet = CapabilitySheet.for_framework("redamon")
+        (route,) = [p for p in sheet.model_call_paths if p.startswith("provider route, openai")]
+        assert "stream_usage=True" in route and "include_usage" in route
+
 
 class TestPatches:
     """The patches' text: what each channel's resolution relies on. They are applied
@@ -734,6 +740,24 @@ class TestPatches:
     def text(self, name: str) -> str:
         (path,) = PATCHES.glob(f"{name}-*.patch")
         return path.read_text(encoding="utf-8")
+
+    def test_patch_0002_keeps_upstreams_streamed_usage_on_the_openai_row(self) -> None:
+        # The OpenAI row asks for usage only through upstream's streaming=True and
+        # stream_usage=True (llm_setup.py 298-299); a patch hunk that drops either
+        # line, or sets stream_options itself, changes what the gateway sees.
+        changed = [
+            line
+            for line in self.text("0002").splitlines()
+            if line[:1] in "+-" and not line.startswith(("+++", "---"))
+        ]
+        assert changed
+        touched = [
+            line
+            for line in changed
+            # \b keeps the member_streaming context (the agent tag) out of it
+            if re.search(r"\bstream(ing|_usage|_options)\b|include_usage", line)
+        ]
+        assert touched == []
 
     def test_every_patch_is_in_the_sheet(self) -> None:
         sheet = CapabilitySheet.for_framework("redamon")
@@ -3111,6 +3135,95 @@ class TestSmoke:
         assert "/v1/responses" in text
         assert "untagged" in text
         assert "['gpt-4o'], not gpt-smoke-stub" in text
+
+    def openai_streamed(self, **extra: Any) -> list[dict[str, Any]]:
+        """The three root calls on the OpenAI route, each body carrying ``extra``."""
+        records = self.tagged(
+            "/v1/chat/completions", ["classify", "think", "report"], anthropic=False
+        )
+        for record in records:
+            record["body"].update(extra)
+        return records
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            # what langchain-openai sends for RedAmon's streaming, stream_usage=True row
+            {"stream": True, "stream_options": {"include_usage": True}},
+            # a whole reply carries usage by itself; nothing to ask for
+            {},
+            {"stream": False},
+            {"stream": None},
+            {"stream": False, "stream_options": {"include_usage": False}},
+        ],
+    )
+    def test_an_openai_smoke_that_asks_for_usage_or_never_streams_passes(
+        self, tmp_path: Path, extra: dict[str, Any]
+    ) -> None:
+        out = self.smoke_out(tmp_path, self.openai_streamed(**extra), "completed")
+        assert SmokeVerdict(Provider.OPENAI, out, 0).problems() == []
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"stream": True},
+            {"stream": True, "stream_options": {}},
+            {"stream": True, "stream_options": {"include_usage": False}},
+            {"stream": True, "stream_options": {"include_usage": None}},
+            # truthy look-alikes are not true
+            {"stream": True, "stream_options": {"include_usage": "true"}},
+            {"stream": True, "stream_options": {"include_usage": 1}},
+            {"stream": True, "stream_options": None},
+            {"stream": True, "stream_options": [{"include_usage": True}]},
+            {"stream": True, "stream_options": "include_usage"},
+            {"stream": True, "include_usage": True},
+            # the gateway counts any stream value but null and false as a stream
+            {"stream": 0},
+            {"stream": ""},
+            {"stream": "yes"},
+        ],
+    )
+    def test_a_streamed_openai_call_without_usage_fails_the_smoke(
+        self, tmp_path: Path, extra: dict[str, Any]
+    ) -> None:
+        out = self.smoke_out(tmp_path, self.openai_streamed(**extra), "completed")
+        problems = SmokeVerdict(Provider.OPENAI, out, 0).problems()
+        assert problems == [
+            "streamed requests without stream_options.include_usage "
+            "(the gateway refuses them): ['0', '1', '2']"
+        ]
+
+    def test_only_the_streams_that_forgot_usage_are_named(self, tmp_path: Path) -> None:
+        records = self.openai_streamed(stream=True, stream_options={"include_usage": True})
+        records[1]["body"]["stream_options"] = {"include_usage": False}
+        records.append({"seq": 7, "path": "/v1/chat/completions", "body": "not a dict"})
+        records[-1]["model"] = "gpt-smoke-stub"
+        out = self.smoke_out(tmp_path, records, "completed")
+        problems = SmokeVerdict(Provider.OPENAI, out, 0).problems()
+        assert any(p.endswith("(the gateway refuses them): ['1']") for p in problems)
+
+    @pytest.mark.parametrize(
+        ("provider", "path"),
+        [
+            (Provider.ANTHROPIC, "/v1/messages"),
+            (Provider.GEMINI, "/v1beta/models/gemini-smoke-stub:streamGenerateContent"),
+        ],
+    )
+    def test_native_routes_report_usage_by_themselves(
+        self, tmp_path: Path, provider: Provider, path: str
+    ) -> None:
+        # Anthropic and Gemini streams carry usage with no stream_options (Update 4)
+        anthropic = provider is Provider.ANTHROPIC
+        model = SmokePlan.MODELS[provider]
+        records = [
+            {"seq": i, "path": path, "model": model, "body": {**anthropic_req(p), "stream": True}}
+            for i, p in enumerate(["classify", "think", "report"])
+        ]
+        if not anthropic:
+            for record in records:
+                record["body"] = {"stream": True}
+        out = self.smoke_out(tmp_path, records, "completed")
+        assert SmokeVerdict(provider, out, 0).problems() == []
 
     @pytest.mark.parametrize("provider", list(Provider))
     def test_the_lane_reader_expects_the_providers_path(self, provider: Provider) -> None:

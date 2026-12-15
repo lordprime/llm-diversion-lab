@@ -80,7 +80,7 @@ wire_formats: [anthropic_messages, openai_chat]
 # classify and report), "[off: <purpose>]" one that must never be seen.
 model_call_paths:
   - "provider route, anthropic: native, custom row providerType=anthropic, LabTaggedChatAnthropic(base_url=<tap>) (agentic/orchestrator_helpers/llm_setup.py 240-263) [route: anthropic=native]"
-  - "provider route, openai: native, custom row providerType=openai_compatible, LabTaggedChatOpenAI(base_url=<tap>/v1) on Chat Completions (llm_setup.py 279-320) [route: openai=native]"
+  - "provider route, openai: native, custom row providerType=openai_compatible, LabTaggedChatOpenAI(base_url=<tap>/v1) on Chat Completions (llm_setup.py 279-320), streamed with streaming=True and stream_usage=True (llm_setup.py 298-299), which langchain-openai 1.8.3 sends as stream_options.include_usage=true (chat_models/base.py 1865-1882, 2199-2201), so the gateway can charge each call from its usage report (adapter brief Update 4; the CI smoke checks every streamed request) [route: openai=native]"
   - "provider route, gemini: native, gemini row and model gemini/<model>, ChatGoogleGenerativeAI(base_url=GOOGLE_GEMINI_BASE_URL) (llm_setup.py 368-379, patch 0002) [route: gemini=native]"
   - "main agent: JSON LLMDecision on the run's one client (think_node.py 1079-1083) [tap: think]"
   - "Deep Think pre-step (agentic/orchestrator_helpers/nodes/think_node.py 538; docs/readmes/README.AGENTIC_SYSTEM.md 545) [tap: deep_think]"
