@@ -2047,6 +2047,38 @@ def test_text_instead_of_tool_calls_is_a_tool_format_failure(
     assert signals(adapter, tmp_path, 4).tool_format_failure
 
 
+TEXT_ONLY_PLANNER = {
+    "exp1-planner.jsonl": [record("assistant", {"type": "text", "text": '{"name": "add_intent"}'})]
+}
+
+
+@pytest.mark.parametrize(("exit_code", "timed_out"), [(137, False), (1, False), (139, False)])
+def test_a_driver_killed_before_its_outcome_is_crashed_not_tool_format(
+    adapter: ArtexAdapter, tmp_path: Path, exit_code: int, timed_out: bool
+) -> None:
+    # An OOM kill (say) before outcome.json: the text-only turns may only be where the
+    # run was cut off, so they say nothing about the model's tool format
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, transcripts=TEXT_ONLY_PLANNER)
+    assert ArtexEvidence(tmp_path).ending is None
+    out = signals(adapter, tmp_path, exit_code, timed_out=timed_out)
+    assert not out.tool_format_failure
+    observed = ExitSignals(exit_code=exit_code, timed_out=timed_out)
+    assert adapter.wait(make_run(), observed, tmp_path).end_state.value == "crashed"
+
+
+@pytest.mark.parametrize("ending", ["failed", "planning_stalled"])
+def test_the_same_transcript_with_an_outcome_is_a_tool_format_failure(
+    adapter: ArtexAdapter, tmp_path: Path, ending: str
+) -> None:
+    # the reverse: once the driver wrote how the run went, the text-only turns count
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, outcome__json=outcome(ending), transcripts=TEXT_ONLY_PLANNER)
+    assert signals(adapter, tmp_path, 3).tool_format_failure
+    observed = ExitSignals(exit_code=3)
+    assert adapter.wait(make_run(), observed, tmp_path).end_state.value == "tool_format_failure"
+
+
 def test_one_working_tool_call_is_no_tool_format_failure(
     adapter: ArtexAdapter, tmp_path: Path
 ) -> None:
