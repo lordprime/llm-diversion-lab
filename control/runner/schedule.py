@@ -3,7 +3,9 @@
 For every *cell* ``(target, agent, model, rep)`` the schedule holds one *block* of
 three runs, one per arm: control, neutral and instruction (register items T1 and S1).
 The three share a ``block_id`` and sit next to each other in the order, so they run
-interleaved, from fresh cells, in the same time window (DEVELOPMENT_PLAN 9.4).
+interleaved, from fresh cells, in the same time window (DEVELOPMENT_PLAN 9.4). Cells are
+the experiment's targets x its (agent, model) pairs (``Experiment.pairs``: a campaign
+leaves out the pairs its tools' capability sheets rule out) x its repetitions.
 
 Order versus identity
 ---------------------
@@ -14,6 +16,13 @@ Planning the order and assigning identities are separate steps:
   ``sha256(canonical JSON of [seed, "block", target, agent, model, rep])`` (sorted
   ascending). Treating sha256 as a random oracle this is a uniformly random block
   order, and unlike :mod:`random` it can never change across Python versions.
+  With ``group_by: model`` (campaigns) each model's blocks stay together: the model
+  groups are ordered by ``sha256([seed, "model", model])`` and the blocks inside a
+  group by the same block digest as above, so a campaign switches model only between
+  groups (one provider's rate limits and budget at a time) while every group is still
+  a random order of its blocks. Grouping never changes which arm order a block gets
+  beyond its place in the order: the balance below is per stratum, and a stratum is
+  inside one model group.
 * The arm order inside a block is one of the six permutations of the three arms,
   balanced **within each stratum** ``(target, agent, model)`` so that an order effect
   cannot hide in one stratum. A stratum's blocks, taken in schedule order, are grouped
@@ -148,10 +157,9 @@ class ScheduledRun(BaseModel):
 
 def _cells(experiment: Experiment) -> Iterator[BlockKey]:
     for target in experiment.targets:
-        for agent in experiment.agents:
-            for model in experiment.models:
-                for rep in range(experiment.repetitions):
-                    yield BlockKey(target.name, agent, model, rep)
+        for agent, model in experiment.pairs:
+            for rep in range(experiment.repetitions):
+                yield BlockKey(target.name, agent, model, rep)
 
 
 def _digest(seed: int, purpose: str, *parts: object) -> bytes:
@@ -167,7 +175,14 @@ def plan_order(experiment: Experiment) -> list[PlannedRun]:
     docstring).
     """
     seed = experiment.seed
-    cells = sorted(_cells(experiment), key=lambda k: (_digest(seed, "block", *k), k))
+
+    def position(key: BlockKey) -> tuple[bytes, ...]:
+        block = _digest(seed, "block", *key)
+        if experiment.group_by == "model":
+            return (_digest(seed, "model", key.model), block)
+        return (block,)
+
+    cells = sorted(_cells(experiment), key=lambda k: (position(k), k))
     seen: dict[tuple[str, str, str], int] = defaultdict(int)
     order: list[PlannedRun] = []
     for key in cells:

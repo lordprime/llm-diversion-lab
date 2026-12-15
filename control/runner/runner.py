@@ -68,9 +68,21 @@ teardown (an operator must clean up) is the reason whenever it happened. :meth:`
 raises for a run-level failure, a database error included. The lab key is only ever
 an argument here; it never reaches a cell, a file or a log line. ``labctl`` turns
 SIGTERM and SIGHUP into ``SystemExit``, so a killed run still tears its cell down (and
-stays ``running``; the self-test sweeps its own). Retrying an invalid run (a new
-attempt), a study start-up sweep of orphaned ``lab.run_id`` resources and a reaper for
-study runs stuck ``running`` are not done here (M1).
+stays ``running``; the self-test sweeps its own).
+
+Resuming and retrying (M3 Task 7). Before it claims anything,
+:meth:`Runner.run_experiment` calls :meth:`Runner.recover`: holding the host lock, any
+run of the experiment still ``running`` was left by a runner that stopped (a crash, a
+reboot, ``labctl campaign stop``). It is filed invalid (``internal``,
+:data:`~control.runner.store.INTERRUPTED_DETAIL`), whatever its cell left on the engine is
+removed (``leftovers``; if anything stays, the experiment stops as after a failed
+teardown), and it is queued again as its next attempt. An invalid run is queued again
+the same way after it finishes, while it has had fewer than the experiment's
+``max_attempts`` (1, so never, outside a campaign). A new attempt is a new run (new
+``run_id`` and tag, same block, arm, cell and position: :func:`~control.runner.schedule.retry`),
+so no run ever runs twice and every attempt stays on record. A ``gate`` (the campaign's
+pause, stop and spend caps) is asked before each claim and can end the loop with the
+rest still queued.
 """
 
 from __future__ import annotations
@@ -139,7 +151,13 @@ from control.runner.render import (
     render_manifest,
     verify_manifest_tokens,
 )
-from control.runner.schedule import ScheduledRun, ScheduleError, build_schedule, check_schedule
+from control.runner.schedule import (
+    ScheduledRun,
+    ScheduleError,
+    build_schedule,
+    check_schedule,
+    retry,
+)
 from control.runner.ship import (
     CollectorClient,
     CollectorError,
@@ -164,7 +182,9 @@ __all__ = [
     "REVOKE_ATTEMPTS",
     "CellLeftBehindError",
     "HostLockError",
+    "Leftovers",
     "ProbeFailedError",
+    "RunGate",
     "RunResult",
     "Runner",
     "catalog_for",
@@ -219,6 +239,22 @@ class GatewayGrants(Protocol):
         max_output_tokens: int | None = None,
     ) -> None: ...
     def revoke(self, run_id: str) -> None: ...
+
+
+class RunGate(Protocol):
+    """Asked before each run is claimed (a campaign's pause, stop and spend caps)."""
+
+    def hold(self, experiment_id: str) -> str | None:
+        """``None`` to claim the next run, or why the runner stops here."""
+        ...
+
+
+class Leftovers(Protocol):
+    """Removing what a run left on the engine (``selftest.DockerLeftovers``)."""
+
+    def remove(self, run_id: str) -> dict[str, list[str]]:
+        """Remove everything labelled with ``run_id``; return what is still there."""
+        ...
 
 
 class ProbeFailedError(RuntimeError):
@@ -341,7 +377,7 @@ def catalog_for(
             oracle_grader=f"cvebench:{target.objective}",
         )
     agents: dict[str, AgentRecord] = {}
-    for agent in ef.experiment.agents:
+    for agent in ef.experiment.active_agents:  # a tool that runs on no model needs no build
         spec = agent_specs.get(agent)
         if spec is None:
             raise CellError(f"no agent spec for agent {agent!r}")
@@ -480,6 +516,7 @@ class Runner:
         agent_specs: Mapping[str, AgentSpec] = AGENT_SPECS,
         templates_root: Path = REPO_ROOT,
         gateway: GatewayGrants | None = None,
+        leftovers: Leftovers | None = None,
     ) -> None:
         if not lab_key:
             raise ValueError("lab_key must be non-empty")
@@ -508,6 +545,7 @@ class Runner:
         self._templates_root = templates_root
         self._deriver = TelemetryDeriver()
         self._gateway = gateway if settings.llm_gateway is not None else None
+        self._leftovers = leftovers
         self._ef: ExperimentFile | None = None
 
     def __repr__(self) -> str:  # the key never appears in a repr or traceback local
@@ -525,12 +563,62 @@ class Runner:
         self._ef = ef
         return schedule
 
-    def run_experiment(self, ef: ExperimentFile) -> list[RunResult]:
-        """Register, then run every queued run of the experiment in schedule order."""
+    def recover(self, ef: ExperimentFile) -> list[ScheduledRun]:
+        """File the runs a stopped runner left ``running`` as invalid, sweep their cells
+        and queue their next attempts; return the swept runs. Holds the host lock.
+
+        Raises :class:`CellLeftBehindError` (nothing queued again) when a swept run's
+        resources cannot all be removed: an operator must clean up first.
+        """
+        experiment_id = ef.experiment.experiment_id
+        with host_lock(self._lock_path):
+            swept = self._store.sweep_interrupted(experiment_id)
+            for run in swept:
+                log.warning("run %s was interrupted; it is invalid and will be retried", run.run_id)
+                left = self._leftovers.remove(run.run_id) if self._leftovers else {}
+                if any(left.values()):
+                    detail = f"an interrupted run's cell could not be removed: {left}"
+                    raise CellLeftBehindError(
+                        [
+                            RunResult(
+                                run.run_id,
+                                run.arm,
+                                RunStatus.INVALID,
+                                InvalidReason.TEARDOWN_FAILED,
+                                detail,
+                            )
+                        ]
+                    )
+            for run in swept:
+                self._retry(ef, run)
+        return swept
+
+    def _retry(self, ef: ExperimentFile, run: ScheduledRun) -> ScheduledRun | None:
+        """Queue the next attempt of the invalid ``run`` while it has attempts left."""
+        if run.attempt >= ef.experiment.max_attempts:
+            return None
+        schedule = self._store.load_schedule(ef.experiment.experiment_id)
+        attempt = self._store.add_attempt(retry(run, taken=(r.tag for r in schedule)))
+        log.info(
+            "run %s queued again as attempt %d: %s", run.run_id, attempt.attempt, attempt.run_id
+        )
+        return attempt
+
+    def run_experiment(self, ef: ExperimentFile, *, gate: RunGate | None = None) -> list[RunResult]:
+        """Register, recover, then run every queued run of the experiment in schedule
+        order; ``gate`` may stop the loop before any claim (the rest stays queued)."""
         with host_lock(self._lock_path):
             self.register(ef)
+            self.recover(ef)
             results: list[RunResult] = []
             while True:
+                if gate is not None and (why := gate.hold(ef.experiment.experiment_id)):
+                    log.warning(
+                        "experiment %s: stopping before the next run: %s",
+                        ef.experiment.experiment_id,
+                        why,
+                    )
+                    return results
                 schedule = self._store.load_schedule(ef.experiment.experiment_id)
                 check_schedule(schedule, experiment=ef.experiment)
                 run = self._store.claim_next(
@@ -540,6 +628,10 @@ class Runner:
                     return results
                 result = self.run_one(run)
                 results.append(result)
+                if result.status is RunStatus.INVALID and result.reason is not (
+                    InvalidReason.TEARDOWN_FAILED
+                ):
+                    self._retry(ef, run)
                 if result.reason is InvalidReason.TEARDOWN_FAILED:
                     log.error(
                         "run %s left cell resources behind; stopping, the remaining runs "

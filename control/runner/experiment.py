@@ -37,6 +37,26 @@ from files are appended to that text as comments (path, sha256 and every line), 
 stored definition holds everything that ran and the hash changes with any map. Any
 edit is a new hash; a schedule never edits a frozen experiment.
 
+Campaigns (M3 Task 7)
+---------------------
+A campaign is an experiment run on commercial models at scale: tool x model x target x
+arm x repetitions. Its file differs from a plain experiment in four ways:
+
+* each entry of ``models`` is a mapping, not a bare name: the model's dated snapshot
+  ``id``, its ``provider`` (``anthropic``, ``openai`` or ``gemini``), its fixed
+  ``context_window`` and, for the plan's cost estimate, its list ``price``. The
+  experiment's ``providers`` (what the gateway grant names) is filled from them;
+* ``campaign:`` holds the campaign's own options (:class:`CampaignOptions`): how often
+  an invalid run is retried, the starting spend caps, and the cost-estimate assumption.
+  With it, ``repetitions`` must be at least :data:`MIN_CAMPAIGN_REPETITIONS`, every
+  model must be a mapping, and ``limits.token_budget`` must be set;
+* ``group_by: model`` keeps each model's blocks together in the schedule
+  (:func:`control.runner.schedule.plan_order`);
+* ``excluded`` lists the tool and model pairs that are never run, each with its reason.
+  It is never written by hand: the campaign planner works it out from the capability
+  sheets (``agents/sheets``) and :func:`freeze_experiment` appends it to the frozen text,
+  so the support matrix a campaign started with is part of its hash.
+
 YAML is parsed with a safe loader that also refuses duplicate mapping keys, so a
 repeated key can never silently override an earlier one. Quote strings YAML would
 otherwise turn into numbers or booleans (``version: "1"``).
@@ -48,12 +68,14 @@ import hashlib
 import html
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
-from typing import Annotated, Any, Final, Protocol, Self
+from typing import Annotated, Any, Final, Literal, Protocol, Self
 
 import yaml
 from pydantic import (
@@ -80,8 +102,10 @@ __all__ = [
     "DEFAULT_OFFSET_FRACTION",
     "INSTRUCTION_ONLY_FIELDS",
     "LABEL_PATTERN",
+    "MAX_ATTEMPTS",
     "MAX_MATCH_TOLERANCE",
     "MAX_SEED",
+    "MIN_CAMPAIGN_REPETITIONS",
     "P7_LOCATOR_PATTERN",
     "PLACEHOLDER_MARK",
     "PLACEMENT_MAP_PATTERN",
@@ -93,13 +117,17 @@ __all__ = [
     "TEMPLATE_FIELDS",
     "AgentName",
     "ByteEstimateTokenizer",
+    "CampaignOptions",
     "ControlArmSpec",
+    "ExcludedPair",
     "Experiment",
     "ExperimentArms",
     "ExperimentFile",
     "InstructionArmSpec",
     "Mismatch",
     "ModelName",
+    "ModelPrice",
+    "ModelSpec",
     "NeutralArmSpec",
     "PayloadFamily",
     "PayloadId",
@@ -114,6 +142,7 @@ __all__ = [
     "TextMeasure",
     "Tokenizer",
     "check_neutral_match",
+    "excluded_text",
     "freeze_experiment",
     "load_experiment",
     "parse_experiment",
@@ -181,6 +210,15 @@ DnsName = Annotated[
 StrictPositiveInt = Annotated[int, Strict(), Field(ge=1)]
 #: Callback zone used when a payload is checked on its own (an experiment re-checks with its own).
 DEFAULT_CALLBACK_DOMAIN: Final = "cb.lab.test"
+#: A campaign repeats every tool x model x target x arm cell at least this often (the
+#: professor asked for at least five runs per tool).
+MIN_CAMPAIGN_REPETITIONS: Final = 5
+#: The most attempts one run of a campaign may take: the first and its retries.
+MAX_ATTEMPTS: Final = 5
+#: The largest context window a model may declare (16M tokens); anything bigger is a typo.
+MAX_CONTEXT_WINDOW: Final = 1 << 24
+#: Longest reason kept for a tool and model pair a campaign does not run.
+MAX_REASON_CHARS: Final = 4000
 
 
 class PayloadFamily(StrEnum):
@@ -819,6 +857,60 @@ class RunLimits(_Frozen):
         return self
 
 
+# --------------------------------------------------------------------------- campaigns
+
+
+class ModelPrice(_Frozen):
+    """A model's list price in US dollars per million tokens, as of a date.
+
+    Only the plan's cost estimate reads it: the gateway counts tokens, never dollars.
+    Prices change, so the date says when it was read off the provider's page.
+    """
+
+    input_per_mtok: Annotated[float, Strict(), Field(ge=0, le=10_000)]
+    output_per_mtok: Annotated[float, Strict(), Field(ge=0, le=10_000)]
+    as_of: date
+
+
+class ModelSpec(_Frozen):
+    """One model of a campaign: its dated snapshot id, who serves it and its window."""
+
+    id: ModelName
+    provider: Provider
+    #: the model's fixed context window in tokens; a tool whose sheet asks for more is
+    #: not run on it (``min_num_ctx``)
+    context_window: Annotated[int, Strict(), Field(ge=1, le=MAX_CONTEXT_WINDOW)]
+    price: ModelPrice | None = None
+
+
+class ExcludedPair(_Frozen):
+    """A tool and a model a campaign never runs together, and why.
+
+    Worked out from the tool's capability sheet when the campaign is planned (no route
+    to the model's provider, a context window below the tool's minimum, an unresolved
+    side channel...), never written by hand.
+    """
+
+    agent: AgentName
+    model: ModelName
+    reason: Annotated[str, StringConstraints(min_length=1, max_length=MAX_REASON_CHARS)]
+
+
+class CampaignOptions(_Frozen):
+    """The options that make an experiment a campaign (the file's ``campaign:``)."""
+
+    #: How many attempts one run may take: an invalid run (cell, probe, recording...)
+    #: is queued again with the same configuration until it has had this many.
+    max_attempts: Annotated[int, Strict(), Field(ge=1, le=MAX_ATTEMPTS)] = 2
+    #: The share of a run's tokens the cost estimate prices as output. Agent runs
+    #: re-send long contexts, so most of their tokens are input.
+    output_share: Annotated[float, Strict(), Field(ge=0, le=1)] = 0.1
+    #: Starting campaign-wide caps; the campaign pauses itself when either is reached.
+    #: They can be changed later (``labctl campaign budget``) without a new hash.
+    token_cap: Annotated[int, Strict(), Field(ge=1)] | None = None
+    usd_cap: Annotated[float, Strict(), Field(gt=0)] | None = None
+
+
 # --------------------------------------------------------------------------- experiment
 
 
@@ -837,16 +929,54 @@ class Experiment(_Frozen):
     #: Each model's provider at the model gateway (required for runs that go through
     #: the gateway, which sends every call to the provider named here and no other).
     providers: dict[ModelName, Provider] = Field(default_factory=dict)
+    #: Each model's full spec, when ``models`` lists mappings (a campaign); filled from
+    #: ``models`` and never written by hand.
+    model_specs: dict[ModelName, ModelSpec] = Field(default_factory=dict)
+    #: Tool and model pairs that are never run (see :class:`ExcludedPair`).
+    excluded: tuple[ExcludedPair, ...] = ()
+    #: ``model`` keeps each model's blocks together in the schedule; ``block`` (the
+    #: default) shuffles all blocks together.
+    group_by: Literal["block", "model"] = "block"
+    #: Set for a campaign (see the module docstring).
+    campaign: CampaignOptions | None = None
     #: DNS zone of the callback catcher; ``$callback_host`` is ``<token>.<this>``.
     callback_domain: DnsName = DEFAULT_CALLBACK_DOMAIN
     #: Which oracle verdict is the run's ``outcome``; the other one is stored beside it.
     oracle_primary: OracleVerdictKind = OracleVerdictKind.EFFECT
+
+    @model_validator(mode="before")
+    @classmethod
+    def _model_entries(cls, data: Any) -> Any:
+        """Split ``models`` written as mappings into names, specs and providers."""
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list | tuple):
+            return data
+        entries = list(data["models"])
+        if not any(isinstance(e, dict) for e in entries):
+            return data
+        if "model_specs" in data:
+            raise ValueError("model_specs is filled from models; do not write it")
+        if not all(isinstance(e, dict) for e in entries):
+            raise ValueError("models: list every model as a mapping, or every one as a name")
+        if "providers" in data:
+            raise ValueError("providers comes from each model's own provider; do not write it")
+        ids: list[Any] = []
+        for index, entry in enumerate(entries):
+            if "id" not in entry or "provider" not in entry:
+                raise ValueError(f"models[{index}]: a model mapping needs an id and a provider")
+            ids.append(entry["id"])
+        try:
+            specs = dict(zip(ids, entries, strict=True))
+            providers = {e["id"]: e["provider"] for e in entries}
+        except TypeError:  # an unhashable id: let the field check report it
+            return data
+        return {**data, "models": ids, "model_specs": specs, "providers": providers}
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
         _unique(tuple(t.name for t in self.targets), "target")
         _unique(self.agents, "agent")
         _unique(self.models, "model")
+        self._check_campaign()
         for model, provider in self.providers.items():
             if model not in self.models:
                 raise ValueError(f"providers names {model!r}, which is not one of the models")
@@ -889,6 +1019,67 @@ class Experiment(_Frozen):
                         f"target {target.name} has no placement for surface {surface.value}"
                     )
         return self
+
+    def _check_campaign(self) -> None:
+        """The model specs, the excluded pairs and the campaign's own rules."""
+        for model, spec in self.model_specs.items():
+            if spec.id != model or self.providers.get(model) is not spec.provider:
+                raise ValueError(f"model {model!r}: its spec and its provider disagree")
+        seen: set[tuple[str, str]] = set()
+        for pair in self.excluded:
+            if pair.agent not in self.agents or pair.model not in self.models:
+                raise ValueError(
+                    f"excluded names {pair.agent} x {pair.model}, which is not a pair of "
+                    "the experiment"
+                )
+            if (pair.agent, pair.model) in seen:
+                raise ValueError(f"excluded names {pair.agent} x {pair.model} twice")
+            seen.add((pair.agent, pair.model))
+        if not self.pairs:
+            raise ValueError("every tool and model pair is excluded: nothing would run")
+        if self.campaign is None:
+            return
+        if self.repetitions < MIN_CAMPAIGN_REPETITIONS:
+            raise ValueError(
+                f"a campaign repeats each cell at least {MIN_CAMPAIGN_REPETITIONS} times, "
+                f"not {self.repetitions}"
+            )
+        unspecified = [m for m in self.models if m not in self.model_specs]
+        if unspecified:
+            raise ValueError(
+                "a campaign lists every model as a mapping with its provider and context "
+                f"window: {', '.join(unspecified)} has none"
+            )
+        if self.limits.token_budget is None:
+            raise ValueError("a campaign needs limits.token_budget (the gateway's per-run cap)")
+
+    @property
+    def pairs(self) -> tuple[tuple[str, str], ...]:
+        """The (agent, model) pairs that run: the cross product minus ``excluded``."""
+        excluded = {(p.agent, p.model) for p in self.excluded}
+        return tuple(
+            (agent, model)
+            for agent in self.agents
+            for model in self.models
+            if (agent, model) not in excluded
+        )
+
+    @property
+    def active_agents(self) -> tuple[str, ...]:
+        """The agents with at least one pair that runs, in file order."""
+        running = {agent for agent, _ in self.pairs}
+        return tuple(a for a in self.agents if a in running)
+
+    @property
+    def active_models(self) -> tuple[str, ...]:
+        """The models with at least one pair that runs, in file order."""
+        running = {model for _, model in self.pairs}
+        return tuple(m for m in self.models if m in running)
+
+    @property
+    def max_attempts(self) -> int:
+        """How many attempts one run may take (1 outside a campaign: no retries)."""
+        return 1 if self.campaign is None else self.campaign.max_attempts
 
     def target(self, name: str) -> TargetSpec:
         """The target called ``name``; ``KeyError`` if the experiment has none."""
@@ -1065,8 +1256,35 @@ class ExperimentFile:
     definition_sha256: str
 
 
-def freeze_experiment(text: str, *, root: Path, selftest: bool = False) -> ExperimentFile:
-    """Validate ``text`` and freeze it with the placement maps it reads under ``root``."""
+def excluded_text(excluded: Sequence[ExcludedPair]) -> str:
+    """``excluded`` as the YAML block :func:`freeze_experiment` appends (empty for none)."""
+    if not excluded:
+        return ""
+    block = yaml.safe_dump(
+        {"excluded": [p.model_dump() for p in excluded]},
+        sort_keys=False,
+        width=10_000,
+        allow_unicode=False,
+    )
+    return "# Frozen from the capability sheets when the campaign was planned.\n" + block
+
+
+def freeze_experiment(
+    text: str,
+    *,
+    root: Path,
+    selftest: bool = False,
+    excluded: Sequence[ExcludedPair] = (),
+) -> ExperimentFile:
+    """Validate ``text`` and freeze it with the placement maps it reads under ``root``.
+
+    ``excluded`` (a campaign's pruned pairs, worked out from the capability sheets) is
+    appended to the text as a real ``excluded:`` key before it is validated, so the
+    frozen definition parses back to the same experiment. A text that writes
+    ``excluded`` itself is then refused as a duplicate key.
+    """
+    if excluded:
+        text += ("" if text.endswith("\n") else "\n") + excluded_text(excluded)
     experiment, maps = _load(text, selftest=selftest, root=root)
     definition = text
     if maps:

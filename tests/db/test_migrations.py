@@ -25,6 +25,7 @@ from tests.db.test_repo import add_run, seed_experiment
 
 EXPECTED_TABLES = {
     "experiments",
+    "campaigns",
     "arms",
     "targets",
     "agents",
@@ -92,9 +93,9 @@ def _tables(url: str) -> set[str]:
 
 
 #: The migration chain from base to head: one line, no branches, each revision on its
-#: predecessor (the gateway's grants came as 0012, after the three arms, and its
-#: providers and token budget as 0013).
-EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 14)]
+#: predecessor (the gateway's grants came as 0012, after the three arms, its
+#: providers and token budget as 0013, and the campaigns' control rows as 0014).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 15)]
 
 
 def test_the_migrations_form_one_linear_chain() -> None:
@@ -414,11 +415,12 @@ CHAIN_MARKS = {
     "0011": ("runs", "block_id"),
     "0012": ("gateway_grants", None),
     "0013": ("gateway_grants", "token_budget"),
+    "0014": ("campaigns", None),
 }
 
 
 def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
-    """0013 -> 0007 one step at a time, then back up: each step adds or removes only
+    """0014 -> 0007 one step at a time, then back up: each step adds or removes only
     its own change, and the database reports exactly the revision it is at."""
     cfg = alembic_config(db_url)
     order = list(CHAIN_MARKS)
@@ -444,7 +446,7 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         assert ("pair_id" in _columns(db_url)) is (revision < "0011")
 
     command.upgrade(cfg, "head")
-    assert_at("0013")
+    assert_at("0014")
     for revision in reversed(["0007", *order[:-1]]):
         command.downgrade(cfg, "-1")
         assert_at(revision)
@@ -458,7 +460,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     refused, and the database stays where it was."""
     cfg = alembic_config(db_url)
     command.upgrade(cfg, "head")
-    for target in ("0014", "0013a", "13", "'; DROP TABLE runs; --"):
+    for target in ("0015", "0014a", "14", "'; DROP TABLE runs; --"):
         with pytest.raises(CommandError):
             command.upgrade(cfg, target)
         with pytest.raises(CommandError):
@@ -466,7 +468,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     with pytest.raises(CommandError):
         command.upgrade(cfg, "+1")
     with pytest.raises(CommandError):
-        command.downgrade(cfg, "-14")
+        command.downgrade(cfg, "-15")
     assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
 
 

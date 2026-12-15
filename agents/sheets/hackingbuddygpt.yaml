@@ -41,6 +41,18 @@ use_case: "LabWebTesting: a WebTestingAgent subclass (agents/hackingbuddygpt/lab
 # every request's options (LITELLM litellm/llms/ollama/chat/transformation.py:289-298).
 support_level: native
 wire_formats: [openai_chat, anthropic_messages]
+# The routes above, one per provider (base change request 1 of M3 Task 6, read by the
+# campaign planner, which prunes a provider the sheet gives no route to).
+providers:
+  anthropic:
+    support: native
+    detail: "LiteLLM anthropic/<model> with llm.api_base at the tap (POST <tap>/v1/messages)"
+  openai:
+    support: native
+    detail: "LiteLLM openai/<model> with llm.api_base <tap>/v1 (POST <tap>/v1/chat/completions)"
+  gemini:
+    support: openai_compatible
+    detail: "LiteLLM openai/<gemini model> with Gemini's OpenAI-compatible base <tap>/v1beta/openai/"
 # The only path in this use case (verified at HBG): ChatAgent.perform_round
 # (usecases/agents.py:162) -> run_tool_calling_turn -> LiteLLM.get_response (agents.py:53)
 # -> raw_completion -> litellm.completion (utils/llm.py:138), one entry per provider route.

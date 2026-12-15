@@ -93,6 +93,7 @@ __all__ = [
     "Artifact",
     "Base",
     "Callback",
+    "Campaign",
     "CellGuardDecisionRow",
     "EventKeyEntry",
     "EventRow",
@@ -740,6 +741,37 @@ class RejectedBatch(Base):
     #: validation errors, conflicting keys or the database error, as JSON
     detail: Mapped[Any] = mapped_column(JSONB)
     received_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
+
+
+# --------------------------------------------------------------------------- campaigns
+
+
+class Campaign(Base):
+    """A campaign's control row: its state, its spend caps and the file it came from.
+
+    One per campaign, keyed by the experiment it registered (``control.campaign``).
+    The runner reads it before each claim; ``labctl campaign`` and the dashboard write
+    it. ``source_path`` is the campaign file relative to the release tree, re-frozen on
+    every resume and refused unless its hash is the registered one.
+    """
+
+    __tablename__ = "campaigns"
+    __table_args__ = (
+        CheckConstraint("token_cap IS NULL OR token_cap > 0", name="token_cap_positive"),
+        CheckConstraint("usd_cap IS NULL OR usd_cap > 0", name="usd_cap_positive"),
+    )
+
+    campaign_id: Mapped[str] = mapped_column(
+        _ID, ForeignKey("experiments.experiment_id"), primary_key=True
+    )
+    source_path: Mapped[str] = mapped_column(Text)
+    state: Mapped[m.CampaignState] = mapped_column(_enum(m.CampaignState, "state"))
+    #: why the state last changed (an operator's note, a cap reached, a failed teardown)
+    state_reason: Mapped[str | None] = mapped_column(Text)
+    token_cap: Mapped[int | None] = mapped_column(BigInteger)
+    usd_cap: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
 
 
 # --------------------------------------------------------------------------- gateway

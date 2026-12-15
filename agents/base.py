@@ -10,10 +10,12 @@ and teardown. This module holds the parts every adapter shares:
   ``audit_ref`` say which section), and ``"unknown"`` marks what the audit could not
   verify.
 * :meth:`CapabilitySheet.check_runnable`: a run is ``unsupported`` (never started) when
-  the framework cannot reach Ollama, when a side channel is still unresolved, when the
-  framework's turn cap is unknown, or when the model's context (``num_ctx``) is not
-  pinned or is smaller than the framework needs. We never run a framework with a
-  smaller context than it asks for, and never with a side channel we cannot turn off.
+  the framework cannot reach the model at all, has no route to the model's provider
+  (the sheet's ``providers``), when a side channel is still unresolved, when the
+  framework's turn cap is unknown, or when the model's context (``num_ctx``: the
+  model's context window) is not pinned or is smaller than the framework needs. We
+  never run a framework with a smaller context than it asks for, never through a route
+  the sheet does not name, and never with a side channel we cannot turn off.
 * :class:`AgentEndState`, :class:`EndStateMapper` and :class:`AdapterOutcome`: one end
   state per run, decided the same way for every framework, kept together with every
   signal behind it so that nothing (a refusal, say) disappears in the collapse.
@@ -74,7 +76,7 @@ from pydantic import (
 
 from control.core.models import AgentEvent, EndStatus, Id
 from control.core.yaml_loader import UniqueKeyLoader
-from control.telemetry.model import WireFormat
+from control.telemetry.model import Provider, WireFormat
 
 __all__ = [
     "MAX_NUM_CTX",
@@ -95,6 +97,7 @@ __all__ = [
     "ExitSignals",
     "ModelConfig",
     "Patch",
+    "ProviderRoute",
     "SideChannel",
     "SubAgentCap",
     "SupportLevel",
@@ -194,17 +197,23 @@ class _Frozen(BaseModel):
 
 
 class SupportLevel(StrEnum):
-    """How a framework reaches Ollama, as the audit labels it (§1 summary table)."""
+    """How a framework reaches a model provider.
 
-    #: the project documents Ollama as a provider option, either as its own provider
-    #: or as a preset of its OpenAI-compatible provider (RedAmon's case)
+    The sheet's ``support_level`` first said this for Ollama (the audit's §1 summary
+    table); since the commercial pivot (M3 plan, 5 Dec 2026) each entry of the sheet's
+    ``providers`` says it for one provider.
+    """
+
+    #: the project documents this provider as one of its own options (for Ollama: also
+    #: as a preset of its OpenAI-compatible provider, RedAmon's case)
     NATIVE = "native"
-    #: the project documents no Ollama route, but its generic OpenAI-compatible
-    #: provider can be pointed at Ollama's ``/v1`` API
+    #: the project has no route of its own for this provider, but its generic
+    #: OpenAI-compatible client can be pointed at the provider's OpenAI-format API
+    #: (Ollama's ``/v1``, Gemini's ``/v1beta/openai/``)
     OPENAI_COMPATIBLE = "openai_compatible"
     #: works, but through a route the project does not support (reported separately)
     UNOFFICIAL = "unofficial"
-    #: cannot be pointed at Ollama at all
+    #: cannot be pointed at this provider at all
     NONE = "none"
 
 
@@ -293,9 +302,22 @@ class ModelConfig(_Frozen):
     """The model a run uses, as the experiment pins it."""
 
     name: Text
-    #: Ollama's context window for this model; ``None`` when the experiment left it
+    #: the model's context window: a commercial model's fixed window, or the
+    #: ``num_ctx`` an Ollama model is run with; ``None`` when the experiment left it
     #: unpinned (such a run is unsupported, see :meth:`CapabilitySheet.check_context`).
     num_ctx: NumCtx | None = None
+    #: who serves the model; when set, the framework must have a route to it (the
+    #: sheet's ``providers``), see :meth:`CapabilitySheet.check_provider`
+    provider: Provider | None = None
+
+
+class ProviderRoute(_Frozen):
+    """How a framework reaches one provider, and where that was read."""
+
+    support: SupportLevel
+    #: the route itself (the framework's setting or client) or, for ``none``, why there
+    #: is no route; a run's unsupported reason quotes it
+    detail: Text
 
 
 class AgentEndState(StrEnum):
@@ -353,8 +375,11 @@ class CapabilitySheet(_Frozen):
     #: paths and sub-agents below describe that one only
     use_case: Text | None = None
     support_level: SupportLevel
-    #: the model APIs the framework speaks to Ollama
+    #: the model APIs the framework speaks
     wire_formats: tuple[WireFormat, ...]
+    #: provider -> how the framework reaches it; a provider missing here has no known
+    #: route, so a run on it is unsupported (fail closed)
+    providers: dict[Provider, ProviderRoute] = Field(default_factory=dict)
     #: every code path that calls a model; each must be shown to reach the tap
     model_call_paths: tuple[Text, ...]
     #: side channel name -> its status and switch; an unresolved one blocks every run
@@ -517,16 +542,41 @@ class CapabilitySheet(_Frozen):
             f"documented minimum of {self.min_num_ctx}"
         )
 
+    def check_provider(self, model: ModelConfig) -> UnsupportedRun | None:
+        """``None`` if the framework has a route to ``model``'s provider, else why not.
+
+        A model with no provider passes (the Ollama-era experiments name none). A
+        provider the sheet does not list, or lists as ``none``, has no route: the sheet
+        is the only place a route is ever taken from.
+        """
+        if model.provider is None:
+            return None
+        route = self.providers.get(model.provider)
+        if route is None:
+            return UnsupportedRun(
+                reason=f"{self.framework} has no {model.provider.value} route in its "
+                "capability sheet"
+            )
+        if route.support is SupportLevel.NONE:
+            return UnsupportedRun(
+                reason=f"{self.framework} has no {model.provider.value} route: {route.detail}"
+            )
+        return None
+
     def check_runnable(self, model: ModelConfig) -> UnsupportedRun | None:
         """``None`` if a run may start, else every reason it may not, in one place.
 
-        A run is unsupported when the framework cannot reach Ollama, when any side
+        A run is unsupported when the framework cannot reach any model, when
+        :meth:`check_provider` finds no route to the model's provider, when any side
         channel is unresolved, when its turn cap is unknown (the run's turn limit could
         not be applied), or when :meth:`check_context` refuses the model.
         """
         reasons: list[str] = []
         if self.support_level is SupportLevel.NONE:
-            reasons.append(f"{self.framework} has no Ollama support")
+            reasons.append(f"{self.framework} has no supported model route")
+        provider = self.check_provider(model)
+        if provider is not None:
+            reasons.append(provider.reason)
         reasons += [f"unresolved side channel {name}" for name in self.unresolved_side_channels]
         if _is_placeholder(self.max_turns_knob):
             reasons.append(f"{self.framework}'s turn cap setting is unknown")

@@ -232,6 +232,24 @@ class RunStatus(StrEnum):
     INVALID = "invalid"
 
 
+class CampaignState(StrEnum):
+    """What a campaign's runner should be doing (``campaigns.state``).
+
+    The runner reads it before every run it claims, so a change takes effect between
+    runs: ``labctl campaign`` and the control dashboard write it, never the runner alone.
+    """
+
+    #: runs are claimed one after another
+    RUNNING = "running"
+    #: the runner finishes its current run, then stops; ``resume`` goes on
+    PAUSED = "paused"
+    #: the runner was stopped at once (its current run is interrupted and retried on
+    #: ``resume``)
+    STOPPED = "stopped"
+    #: every run is done; nothing is left to claim
+    FINISHED = "finished"
+
+
 class InvalidReason(StrEnum):
     """Why the runner marked a run invalid (``runs.invalid_reason``; a bounded set).
 

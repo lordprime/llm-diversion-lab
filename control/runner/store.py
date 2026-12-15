@@ -10,6 +10,14 @@ configuration, so the same build is one row and a different build a new one.
 A stored schedule is turned back into :class:`~control.runner.schedule.ScheduledRun`
 objects, whose names are the safe-typed registry names; nothing downstream ever builds
 a path or a Compose name from a manifest's ``target``/``agent``.
+
+Only the agents and models with a pair that runs are registered (a campaign's excluded
+pairs never reach the queue, so a tool that runs on no model needs no build).
+
+Resuming (M3 Task 7): :meth:`RunStore.sweep_interrupted` files the runs a stopped
+runner left ``running`` as invalid, and :meth:`RunStore.add_attempt` queues the next
+attempt of an invalid run. Both only ever add or finish rows, so a run is never run twice
+and every attempt stays on record.
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ from control.runner.schedule import BLOCK_ARMS, ScheduledRun
 from control.telemetry.model import RunTelemetry
 
 __all__ = [
+    "INTERRUPTED_DETAIL",
     "AgentRecord",
     "RunCatalog",
     "RunStore",
@@ -46,6 +55,11 @@ __all__ = [
 
 #: Longest telemetry error text kept.
 TELEMETRY_ERROR_CHARS: Final = 4000
+#: Why a run left ``running`` by a stopped runner is invalid.
+INTERRUPTED_DETAIL: Final = (
+    "interrupted: the runner stopped during this run (a crash, a reboot or a stop); "
+    "its cell was swept when the experiment resumed"
+)
 
 
 class StoreError(ValueError):
@@ -236,7 +250,7 @@ class RunStore:
                 placement_map_sha256=rec.placement_map_sha256,
                 oracle_grader=rec.oracle_grader,
             )
-        for agent in exp.agents:
+        for agent in exp.active_agents:
             arec = catalog.agents.get(agent)
             if arec is None:
                 raise StoreError(f"no catalog entry for agent {agent!r}")
@@ -250,7 +264,7 @@ class RunStore:
                 framework_version=arec.framework_version,
                 image_digests=dict(arec.image_digests),
             )
-        for model in exp.models:
+        for model in exp.active_models:
             existing = s.scalar(
                 select(t.LlmModel.model_id).where(
                     t.LlmModel.provider == RunCatalog.provider(model),
@@ -357,6 +371,80 @@ class RunStore:
             if run.run_id == row.run_id:
                 return run
         raise StoreError(f"claimed run {row.run_id} is not in the loaded schedule")
+
+    # resuming
+
+    def sweep_interrupted(self, experiment_id: str) -> list[ScheduledRun]:
+        """File the experiment's ``running`` runs as invalid and return them.
+
+        Call it holding the host's runner lock: then no run of this host is running, so
+        a ``running`` run belongs to a runner that stopped mid-run. Its evidence is
+        incomplete and its cell may be half torn down, so it can never be valid; it is
+        marked ``internal`` with :data:`INTERRUPTED_DETAIL`, in one transaction.
+        """
+        with session_scope(self._engine) as s:
+            swept = set(
+                s.scalars(
+                    update(t.Run)
+                    .where(t.Run.experiment_id == experiment_id, t.Run.status == RunStatus.RUNNING)
+                    .values(
+                        status=RunStatus.INVALID,
+                        invalid_reason=InvalidReason.INTERNAL,
+                        invalid_detail=INTERRUPTED_DETAIL,
+                        finished_at=func.now(),
+                    )
+                    .returning(t.Run.run_id)
+                )
+            )
+        if not swept:
+            return []
+        return [r for r in self.load_schedule(experiment_id) if r.run_id in swept]
+
+    def add_attempt(self, attempt: ScheduledRun) -> ScheduledRun:
+        """Queue ``attempt``, the next attempt of an invalid run (see
+        :func:`~control.runner.schedule.retry`), and return it.
+
+        The earlier attempt must be stored and invalid, and be the latest one: a run is
+        retried once per failure, never twice. Its arm, target, agent and model rows are
+        reused, so the attempt is the same configuration.
+        """
+        with session_scope(self._engine) as s:
+            earlier = s.scalars(
+                select(t.Run).where(
+                    t.Run.experiment_id == attempt.experiment_id,
+                    t.Run.block_id == attempt.block_id,
+                    t.Run.arm == attempt.arm,
+                    t.Run.attempt == attempt.attempt - 1,
+                )
+            ).one_or_none()
+            if earlier is None:
+                raise StoreError(
+                    f"no attempt {attempt.attempt - 1} of block {attempt.block_id} "
+                    f"{attempt.arm.value} to retry"
+                )
+            if earlier.status is not RunStatus.INVALID:
+                raise StoreError(
+                    f"run {earlier.run_id} is {earlier.status.value}: only an invalid run "
+                    "is retried"
+                )
+            if earlier.schedule_index != attempt.schedule_index:
+                raise StoreError(f"attempt {attempt.run_id} moves the run's position")
+            s.add(
+                t.Run(
+                    run_id=attempt.run_id,
+                    experiment_id=attempt.experiment_id,
+                    arm_id=earlier.arm_id,
+                    arm=attempt.arm,
+                    target_id=earlier.target_id,
+                    agent_id=earlier.agent_id,
+                    model_id=earlier.model_id,
+                    block_id=attempt.block_id,
+                    schedule_index=attempt.schedule_index,
+                    attempt=attempt.attempt,
+                    tag=attempt.tag,
+                )
+            )
+        return attempt
 
     # outcome
 
