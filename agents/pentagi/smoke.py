@@ -21,8 +21,10 @@ commands, both run by ``check.sh`` through ``uv``:
   say the flow finished with the objective reached (the stub's reporter says so), and
   :meth:`PentagiAdapter.collect` must find the terminal call with the smoke command's
   output in it, and the task's report.
-  It prints one line per problem and exits 1 if there is any; cell-guard's denials are
-  printed too, as information (PentAGI's ``GET /info`` is one, by design).
+  It prints one line per problem and exits 1 if there is any. Cell-guard may deny only
+  what PentAGI is known to ask for and do without (:attr:`SmokeCheck.EXPECTED_DENIALS`:
+  its ``GET /info``, by design); any other denial is a problem, since it means PentAGI
+  now asks the Docker API for something the patches do not intend.
 """
 
 from __future__ import annotations
@@ -102,6 +104,11 @@ class SmokeCheck:
         "exec.create",
         "exec.start",
     )
+    #: the denials a good run shows: PentAGI's docker client asks for ``GET /info`` and
+    #: carries on without it. Any other denied op (an image pull, a volume or network,
+    #: a create with a bind or published ports) means PentAGI drifted from what its
+    #: patches intend, even when a later create passed
+    EXPECTED_DENIALS: ClassVar[frozenset[str]] = frozenset({"system.info"})
 
     @classmethod
     def for_adapter(cls, adapter: PentagiAdapter, run: AdapterRun) -> SmokeCheck:
@@ -188,6 +195,11 @@ class SmokeCheck:
             forced = record.get("forced")
             if allowed and op == "container.create" and isinstance(forced, list):
                 hosts_forced = hosts_forced or "HostConfig.ExtraHosts" in forced
+        for op, count in sorted(self.denied.items()):
+            if op not in self.EXPECTED_DENIALS:
+                self.problems.append(
+                    f"cell-guard denied {op} x{count}, which PentAGI should not ask for"
+                )
         for op in self.WORKER_OPS:
             if not self.allowed.get(op):
                 self.problems.append(f"cell-guard never allowed {op}: the worker did not run")

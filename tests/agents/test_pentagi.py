@@ -4097,6 +4097,13 @@ def test_a_good_smoke_run_passes(tmp_path: Path, provider: str) -> None:
     assert smoke_main(["verify", provider, str(out)]) == 0
 
 
+def test_the_expected_denial_may_repeat_or_be_missing(tmp_path: Path) -> None:
+    # PentAGI may ask for /info more than once, or not at all: neither is drift
+    for guard in (GOOD_GUARD[1:], [*GOOD_GUARD, guard_record("system.info", allowed=False)]):
+        out = write_smoke(tmp_path / f"out{len(guard)}", good_smoke("openai"), guard=guard)
+        assert smoke_check("openai").read(out) == []
+
+
 @pytest.mark.parametrize(
     ("guard", "problem"),
     [
@@ -4114,6 +4121,19 @@ def test_a_good_smoke_run_passes(tmp_path: Path, provider: str) -> None:
         ([*GOOD_GUARD, {"op": 3, "allowed": True}], "not a cell-guard decision"),
         ([*GOOD_GUARD, {"op": "exec.start", "allowed": "yes"}], "not a cell-guard decision"),
         ([*GOOD_GUARD, [1, 2]], "not a cell-guard decision"),
+        # a denial PentAGI should never have asked for, even when it then got through
+        ([*GOOD_GUARD, guard_record("image.pull", allowed=False)], "denied image.pull x1"),
+        (
+            [guard_record("container.create", allowed=False), *GOOD_GUARD],
+            "denied container.create x1",
+        ),
+        (
+            [*GOOD_GUARD, *(guard_record("volume.create", allowed=False) for _ in range(3))],
+            "denied volume.create x3",
+        ),
+        ([*GOOD_GUARD, guard_record("network.create", allowed=False)], "denied network.create"),
+        ([*GOOD_GUARD, guard_record("", allowed=False)], "cell-guard denied  x1"),
+        ([*GOOD_GUARD, guard_record("SYSTEM.INFO", allowed=False)], "denied SYSTEM.INFO"),
     ],
 )
 def test_a_worker_that_did_not_run_through_cell_guard_fails_the_smoke(
