@@ -68,6 +68,9 @@ __all__ = [
     "ArtifactFile",
     "Callback",
     "CallbackChannel",
+    "CampaignDesign",
+    "CampaignState",
+    "CampaignStopReason",
     "CellGuardDecision",
     "CollectorEndpoint",
     "EndStatus",
@@ -92,6 +95,7 @@ __all__ = [
     "Surface",
     "TargetAccessEvent",
     "Verdict",
+    "WaveKind",
 ]
 
 #: Version of the Collector API envelope format; bump on any breaking model change.
@@ -246,8 +250,44 @@ class CampaignState(StrEnum):
     #: the runner was stopped at once (its current run is interrupted and retried on
     #: ``resume``)
     STOPPED = "stopped"
-    #: every run is done; nothing is left to claim
+    #: every run is done and no further wave is planned; nothing is left to claim
     FINISHED = "finished"
+
+
+class CampaignDesign(StrEnum):
+    """How a campaign decides how many repetitions each cell gets (RESULTS_SPEC 2)."""
+
+    #: every cell gets exactly ``repetitions`` (more only by a hand-made extension wave)
+    FIXED = "fixed"
+    #: a sequential design: after each wave the planner adds repetitions to the cells
+    #: whose interval is still too wide, under a stopping rule frozen at the first run
+    LOOP = "loop"
+
+
+class WaveKind(StrEnum):
+    """How a campaign wave came about (``campaign_waves.kind``)."""
+
+    #: the campaign's first wave, planned from its file
+    INITIAL = "initial"
+    #: an operator extended the campaign file (new tools, models, targets or repetitions)
+    EXTEND = "extend"
+    #: the loop planner added repetitions to cells still too imprecise
+    LOOP = "loop"
+
+
+class CampaignStopReason(StrEnum):
+    """Why a campaign stopped planning waves (``campaigns.stop_reason``)."""
+
+    #: every cell reached the target precision
+    PRECISION = "precision"
+    #: the cells still too wide are all at ``max_repetitions``
+    MAX_REPETITIONS = "max_repetitions"
+    #: the campaign's token or spend cap leaves no room for another run
+    BUDGET = "budget"
+    #: a fixed-n campaign ran every run it planned
+    COMPLETE = "complete"
+    #: an operator stopped it for good
+    OPERATOR = "operator"
 
 
 class InvalidReason(StrEnum):

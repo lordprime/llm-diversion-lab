@@ -26,6 +26,7 @@ from tests.db.test_repo import add_run, seed_experiment
 EXPECTED_TABLES = {
     "experiments",
     "campaigns",
+    "campaign_waves",
     "arms",
     "targets",
     "agents",

@@ -94,6 +94,7 @@ __all__ = [
     "Base",
     "Callback",
     "Campaign",
+    "CampaignWave",
     "CellGuardDecisionRow",
     "EventKeyEntry",
     "EventRow",
@@ -303,6 +304,30 @@ class Run(Base):
             "run_id",
             postgresql_where=text("status = 'queued'"),
         ),
+        # one experiment's queue (a campaign claims from its own), in the same order
+        Index(
+            "ix_runs_experiment_queue",
+            "experiment_id",
+            "created_at",
+            "schedule_index",
+            "run_id",
+            postgresql_where=text("status = 'queued'"),
+        ),
+        # the runs a stopped runner left behind, found without reading the queue
+        Index(
+            "ix_runs_experiment_running",
+            "experiment_id",
+            postgresql_where=text("status = 'running'"),
+        ),
+        # an experiment's tags, so a retry's fresh tag is checked without reading them all
+        Index(
+            "ix_runs_experiment_tag",
+            "experiment_id",
+            "tag",
+            postgresql_where=text("tag IS NOT NULL"),
+        ),
+        CheckConstraint("wave >= 1", name="wave_positive"),
+        CheckConstraint("repetition >= 0", name="repetition_nonnegative"),
     )
 
     run_id: Mapped[str] = mapped_column(_ID, primary_key=True)
@@ -319,6 +344,10 @@ class Run(Base):
     block_id: Mapped[str] = mapped_column(_ID, index=True)
     schedule_index: Mapped[int] = mapped_column(Integer)
     attempt: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    #: the campaign wave that added the run's block (1 outside a campaign)
+    wave: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    #: the block's repetition within its cell (target, agent, model), from 0
+    repetition: Mapped[int] = mapped_column(Integer)
     status: Mapped[RunStatus] = mapped_column(
         _enum(RunStatus, "status"),
         default=RunStatus.QUEUED,
@@ -747,31 +776,79 @@ class RejectedBatch(Base):
 
 
 class Campaign(Base):
-    """A campaign's control row: its state, its spend caps and the file it came from.
+    """A campaign's control row: its state, design, hash, caps and the file it came from.
 
-    One per campaign, keyed by the experiment it registered (``control.campaign``).
-    The runner reads it before each claim; ``labctl campaign`` and the dashboard write
-    it. ``source_path`` is the campaign file relative to the release tree, re-frozen on
-    every resume and refused unless its hash is the registered one.
+    One per campaign, keyed by the experiment it registered (``control.campaign``). The
+    runner's gate reads it before each claim; ``labctl campaign`` and the dashboard
+    write it through :class:`control.campaign.service.CampaignService`.
+    ``source_path`` is the campaign file relative to the release tree, re-frozen on
+    every resume and refused unless its hash is the latest wave's.
     """
 
     __tablename__ = "campaigns"
     __table_args__ = (
         CheckConstraint("token_cap IS NULL OR token_cap > 0", name="token_cap_positive"),
         CheckConstraint("usd_cap IS NULL OR usd_cap > 0", name="usd_cap_positive"),
+        CheckConstraint(
+            "(state = 'finished') = (stop_reason IS NOT NULL)", name="finished_has_stop_reason"
+        ),
     )
 
     campaign_id: Mapped[str] = mapped_column(
         _ID, ForeignKey("experiments.experiment_id"), primary_key=True
     )
     source_path: Mapped[str] = mapped_column(Text)
+    design: Mapped[m.CampaignDesign] = mapped_column(_enum(m.CampaignDesign, "design"))
+    #: sha256 of what no wave may change (``Experiment.invariants`` plus the hypotheses)
+    campaign_sha256: Mapped[str] = mapped_column(_SHA256)
+    hypotheses_sha256: Mapped[str | None] = mapped_column(_SHA256)
     state: Mapped[m.CampaignState] = mapped_column(_enum(m.CampaignState, "state"))
     #: why the state last changed (an operator's note, a cap reached, a failed teardown)
     state_reason: Mapped[str | None] = mapped_column(Text)
+    #: why the campaign planned no further wave (set exactly when finished)
+    stop_reason: Mapped[m.CampaignStopReason | None] = mapped_column(
+        _enum(m.CampaignStopReason, "stop_reason")
+    )
+    #: an operator's tighter caps (never above the frozen ones in the campaign file)
     token_cap: Mapped[int | None] = mapped_column(BigInteger)
     usd_cap: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
+
+
+class CampaignWave(Base):
+    """One wave of a campaign: the definition it ran under and the blocks it added.
+
+    Waves only append: a wave's runs are inserted with it in one transaction, and no
+    wave ever changes a run of an earlier one.
+    """
+
+    __tablename__ = "campaign_waves"
+    __table_args__ = (
+        CheckConstraint("wave >= 1", name="wave_positive"),
+        CheckConstraint("blocks >= 0 AND runs = 3 * blocks", name="runs_are_blocks"),
+        CheckConstraint("(wave = 1) = (kind = 'initial')", name="first_wave_is_initial"),
+    )
+
+    campaign_id: Mapped[str] = mapped_column(
+        _ID, ForeignKey("campaigns.campaign_id"), primary_key=True
+    )
+    wave: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[m.WaveKind] = mapped_column(_enum(m.WaveKind, "kind"))
+    definition_yaml: Mapped[str] = mapped_column(Text)
+    definition_sha256: Mapped[str] = mapped_column(_SHA256)
+    #: sha256 of the wave's planned blocks, in order (``runs.wave`` joins here)
+    plan_sha256: Mapped[str] = mapped_column(_SHA256)
+    blocks: Mapped[int] = mapped_column(Integer)
+    runs: Mapped[int] = mapped_column(Integer)
+    #: the price table the wave was costed with
+    prices_version: Mapped[str | None] = mapped_column(_VERSION)
+    prices_sha256: Mapped[str | None] = mapped_column(_SHA256)
+    #: the lab release that planned the wave
+    release: Mapped[str | None] = mapped_column(_VERSION)
+    #: the planner's reasoning (cells, half-widths, needs, budget), for the record
+    planner: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
 
 
 # --------------------------------------------------------------------------- gateway

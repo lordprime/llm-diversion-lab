@@ -5,7 +5,8 @@
 experiment and its three-arm block schedule (:class:`~control.runner.store.RunStore`; a
 resumed queue must have the same definition hash and the same image builds), checks
 the whole stored schedule with :func:`~control.runner.schedule.check_schedule`
-(``experiment=``, all attempts) and then claims and runs queued runs one at a time. If
+(``experiment=``, all attempts) and then claims and runs queued runs one at a time (a
+claim reads only the run it takes, so its cost does not grow with the queue). If
 a run's teardown fails it stops (:class:`CellLeftBehindError`), leaving the rest
 queued: a leaked cell may still hold a Docker socket, an agent or a gateway route.
 :meth:`Runner.run_one` walks a run through:
@@ -156,7 +157,6 @@ from control.runner.schedule import (
     ScheduleError,
     build_schedule,
     check_schedule,
-    retry,
 )
 from control.runner.ship import (
     CollectorClient,
@@ -597,8 +597,7 @@ class Runner:
         """Queue the next attempt of the invalid ``run`` while it has attempts left."""
         if run.attempt >= ef.experiment.max_attempts:
             return None
-        schedule = self._store.load_schedule(ef.experiment.experiment_id)
-        attempt = self._store.add_attempt(retry(run, taken=(r.tag for r in schedule)))
+        attempt = self._store.add_attempt(run)
         log.info(
             "run %s queued again as attempt %d: %s", run.run_id, attempt.attempt, attempt.run_id
         )
@@ -619,11 +618,9 @@ class Runner:
                         why,
                     )
                     return results
-                schedule = self._store.load_schedule(ef.experiment.experiment_id)
-                check_schedule(schedule, experiment=ef.experiment)
-                run = self._store.claim_next(
-                    ef.experiment.experiment_id, schedule, dev=self._settings.dev
-                )
+                # the whole schedule was checked when it was registered and is checked
+                # again before each run is labelled; a claim reads only the run it takes
+                run = self._store.claim_next(ef.experiment.experiment_id, dev=self._settings.dev)
                 if run is None:
                     return results
                 result = self.run_one(run)

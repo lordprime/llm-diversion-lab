@@ -45,6 +45,16 @@ The seed's meaning changed with the three-arm design (M2): before it, the same s
 gave a two-arm order from the digests ``"pair"`` and ``"first"``. An M2 seed is not
 comparable to an M1a one; ``tests/runner/test_blocks.py`` pins one seed's order.
 
+Waves
+-----
+A campaign grows in waves (RESULTS_SPEC 2). A later wave only adds blocks: more
+repetitions of cells the campaign has, or the first blocks of a new tool, model or
+target. :func:`build_schedule` takes ``have`` (how many blocks each cell already has),
+and plans only the blocks beyond it, at positions after the stored ones
+(``start_index``) and with tags none of the stored runs hold. The arm-order rounds of a
+stratum carry on from its earlier blocks, so the balance above holds over all waves
+together, not only within each one. Earlier runs are never touched.
+
 Attempts
 --------
 An invalid run is re-queued with the identical configuration (DEVELOPMENT_PLAN 5.4).
@@ -63,7 +73,7 @@ import hashlib
 import itertools
 import json
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, NamedTuple, Self
 
@@ -88,6 +98,7 @@ __all__ = [
     "PlannedRun",
     "ScheduleError",
     "ScheduledRun",
+    "Stratum",
     "build_schedule",
     "check_schedule",
     "plan_order",
@@ -103,6 +114,14 @@ BLOCK_ARMS: tuple[Arm, ...] = (Arm.CONTROL, Arm.NEUTRAL, Arm.INSTRUCTION)
 ARM_ORDERS: tuple[tuple[Arm, ...], ...] = tuple(itertools.permutations(BLOCK_ARMS))
 
 
+class Stratum(NamedTuple):
+    """A cell of the block design: one target, tool and model (all three arms)."""
+
+    target: str
+    agent: str
+    model: str
+
+
 class BlockKey(NamedTuple):
     """The cell and repetition one block belongs to."""
 
@@ -110,6 +129,10 @@ class BlockKey(NamedTuple):
     agent: str
     model: str
     rep: int
+
+    @property
+    def stratum(self) -> Stratum:
+        return Stratum(self.target, self.agent, self.model)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +164,8 @@ class ScheduledRun(BaseModel):
     schedule_index: NonNegativeInt
     attempt: PositiveInt = 1
     tag: Tag | None
+    #: the campaign wave that added the run's block (1 outside a campaign)
+    wave: PositiveInt = 1
 
     @model_validator(mode="after")
     def _tag_matches_arm(self) -> Self:
@@ -155,10 +180,12 @@ class ScheduledRun(BaseModel):
         return BlockKey(self.target, self.agent, self.model, self.rep)
 
 
-def _cells(experiment: Experiment) -> Iterator[BlockKey]:
+def _cells(experiment: Experiment, have: Mapping[Stratum, int] | None = None) -> Iterator[BlockKey]:
+    """Every block of ``experiment``, or only those beyond the ``have`` a cell holds."""
     for target in experiment.targets:
         for agent, model in experiment.pairs:
-            for rep in range(experiment.repetitions):
+            first = 0 if have is None else have.get(Stratum(target.name, agent, model), 0)
+            for rep in range(first, experiment.repetitions_of(target.name, agent, model)):
                 yield BlockKey(target.name, agent, model, rep)
 
 
@@ -167,42 +194,66 @@ def _digest(seed: int, purpose: str, *parts: object) -> bytes:
     return hashlib.sha256(json.dumps(doc, separators=(",", ":")).encode("utf-8")).digest()
 
 
-def plan_order(experiment: Experiment) -> list[PlannedRun]:
+def plan_order(
+    experiment: Experiment, *, have: Mapping[Stratum, int] | None = None
+) -> list[PlannedRun]:
     """The run order of ``experiment``: three adjacent entries per block, seeded.
 
     Pure and deterministic: the same seed and cells always give the same order. Within
     each stratum, every six blocks use the six arm orders once each (see the module
-    docstring).
+    docstring). With ``have`` (a later wave), only the blocks beyond it are planned and
+    each stratum's arm-order rounds carry on from its ``have`` earlier blocks.
     """
     seed = experiment.seed
+    by_model = experiment.group_by == "model"
+    model_digest: dict[str, bytes] = {}
 
     def position(key: BlockKey) -> tuple[bytes, ...]:
         block = _digest(seed, "block", *key)
-        if experiment.group_by == "model":
-            return (_digest(seed, "model", key.model), block)
+        if by_model:
+            if key.model not in model_digest:
+                model_digest[key.model] = _digest(seed, "model", key.model)
+            return (model_digest[key.model], block)
         return (block,)
 
-    cells = sorted(_cells(experiment), key=lambda k: (position(k), k))
-    seen: dict[tuple[str, str, str], int] = defaultdict(int)
+    cells = sorted(_cells(experiment, have), key=lambda k: (position(k), k))
+    seen: dict[Stratum, int] = defaultdict(int, have or {})
+    rounds: dict[tuple[Stratum, int], list[tuple[Arm, ...]]] = {}
     order: list[PlannedRun] = []
     for key in cells:
-        stratum = (key.target, key.agent, key.model)
+        stratum = key.stratum
         round_, slot = divmod(seen[stratum], len(ARM_ORDERS))
         seen[stratum] += 1
-        shuffled = sorted(
-            ARM_ORDERS,
-            key=lambda arms: _digest(seed, "order", *stratum, round_, [a.value for a in arms]),
-        )
+        shuffled = rounds.get((stratum, round_))
+        if shuffled is None:
+            shuffled = rounds[(stratum, round_)] = sorted(
+                ARM_ORDERS,
+                key=lambda arms: _digest(seed, "order", *stratum, round_, [a.value for a in arms]),
+            )
         order.extend(PlannedRun(key, arm) for arm in shuffled[slot])
     return order
 
 
-def build_schedule(experiment: Experiment) -> list[ScheduledRun]:
-    """Expand ``experiment`` into its runs, in :func:`plan_order`, with fresh ids and tags."""
+def build_schedule(
+    experiment: Experiment,
+    *,
+    have: Mapping[Stratum, int] | None = None,
+    start_index: int = 0,
+    wave: int = 1,
+    taken: Iterable[str] = (),
+) -> list[ScheduledRun]:
+    """Expand ``experiment`` into its runs, in :func:`plan_order`, with fresh ids and tags.
+
+    For a later wave: ``have`` is how many blocks each cell already holds, the first new
+    run goes at ``start_index`` (the stored schedule's length in positions), every run
+    is marked ``wave`` and no tag in ``taken`` (every stored tag) is drawn again.
+    """
+    if start_index < 0:
+        raise ValueError("start_index must not be negative")
     runs: list[ScheduledRun] = []
     block_ids: dict[BlockKey, str] = {}
-    tags: set[str] = set()
-    for index, planned in enumerate(plan_order(experiment)):
+    tags: set[str] = set(taken)
+    for index, planned in enumerate(plan_order(experiment, have=have), start=start_index):
         block_id = block_ids.get(planned.key)
         if block_id is None:
             block_id = block_ids[planned.key] = new_id("block")
@@ -222,6 +273,7 @@ def build_schedule(experiment: Experiment) -> list[ScheduledRun]:
                 rep=planned.key.rep,
                 schedule_index=index,
                 tag=tag,
+                wave=wave,
             )
         )
     return runs
@@ -301,7 +353,10 @@ def check_schedule(runs: Sequence[ScheduledRun], *, experiment: Experiment | Non
       attempt of each arm is exactly one run;
     * blocks are contiguous: in ``schedule_index`` order block *k* holds exactly the
       positions ``3k``, ``3k + 1`` and ``3k + 2``, so positions run ``0..3*blocks - 1``
-      without gaps.
+      without gaps;
+    * every run of a block, retries included, carries the block's wave, and waves follow
+      one another: every block of a wave sits after every block of the waves before it
+      (a wave only ever appends).
     """
     if experiment is not None:
         _check_cells(runs, experiment)
@@ -329,9 +384,12 @@ def check_schedule(runs: Sequence[ScheduledRun], *, experiment: Experiment | Non
         blocks[run.block_id].append(run)
     size = len(BLOCK_ARMS)
     lows: list[int] = []
+    spans: dict[int, list[int]] = {}
     for block_id, members in blocks.items():
         if len({m.key for m in members}) != 1:
             raise ScheduleError(f"block {block_id} mixes cells")
+        if len({m.wave for m in members}) != 1:
+            raise ScheduleError(f"block {block_id} mixes waves")
         positions: list[int] = []
         for arm in BLOCK_ARMS:
             attempts = sorted(m.attempt for m in members if m.arm is arm)
@@ -351,7 +409,13 @@ def check_schedule(runs: Sequence[ScheduledRun], *, experiment: Experiment | Non
                 f"block {block_id} is not contiguous (positions {sorted(positions)})"
             )
         lows.append(low)
+        spans.setdefault(members[0].wave, []).append(low)
     if sorted(lows) != list(range(0, size * len(lows), size)):
         raise ScheduleError(
             "blocks are not contiguous: positions are not 0..3*blocks-1 three by three"
         )
+    previous_end = -1
+    for wave in sorted(spans):
+        if min(spans[wave]) < previous_end:
+            raise ScheduleError(f"wave {wave} has a block before the end of an earlier wave")
+        previous_end = max(spans[wave])

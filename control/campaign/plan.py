@@ -1,18 +1,29 @@
-"""Planning a campaign: its support matrix, its run count and what it may cost.
+"""Planning a campaign: its support matrix, its waves, its run count and its cost.
 
 A campaign file (``experiments/campaign-*.yaml``, see :mod:`control.runner.experiment`)
-names tools, models, targets, arms and repetitions. Not every tool can run on every
-model, so before anything is queued the planner asks each tool's capability sheet
-(``agents/sheets/<tool>.yaml``) about each model, with
-:meth:`~agents.base.CapabilitySheet.check_runnable`: is there a route to the model's
-provider, is the model's context window at least the tool's minimum, is every side
-channel resolved and is the turn cap known. A pair that fails is *excluded*, with every
-reason, and the exclusions are frozen into the campaign's definition (and so its hash).
+names tools, models (dated snapshots, any number per provider), targets, arms and
+repetitions. Not every tool can run on every model, so before anything is queued the
+planner asks each tool's capability sheet (``agents/sheets/<tool>.yaml``) about each
+model, with :meth:`~agents.base.CapabilitySheet.check_runnable`: is there a route to the
+model's provider, is the model's context window at least the tool's minimum, is every
+side channel resolved and is the turn cap known. A pair that fails is *excluded*, with
+every reason, and the exclusions are frozen into the campaign's definition (and so its
+hash).
 
-The plan also lists *blockers*: things that would stop the campaign from starting at
-all, such as a tool that runs on some model but is not wired into the runner yet.
+The **campaign hash** (:meth:`CampaignPlanner.campaign_sha256`) covers what no wave may
+change (:meth:`~control.runner.experiment.Experiment.invariants`: arms, limits, seed,
+design, stopping rule, caps, attempts) and the hypotheses file's bytes. Each wave also
+has its own definition hash (the file, its exclusions and the loop waves so far).
+:meth:`CampaignPlanner.extend` checks an edited file against the running campaign: the
+hash must be the same, every existing target, model and pair must be unchanged, and the
+matrix may only grow.
 
-The cost estimate is in US dollars from each model's list price in the file:
+The plan also lists *blockers*: what would stop the campaign from starting at all (a
+draft, a tool not wired into the runner, a dollar cap that rests on a missing or
+unverified price).
+
+The cost estimate is in US dollars from the versioned price table
+(:mod:`control.campaign.prices`):
 
 * the **ceiling** is every attempt of every run spending its whole token budget at the
   model's dearer rate: the most the gateway can let through (bar the calls in flight
@@ -21,32 +32,41 @@ The cost estimate is in US dollars from each model's list price in the file:
   ``campaign.output_share`` of the tokens priced as output and the rest as input.
 
 Both assume runs use their whole budget, which most will not: they are upper-end
-figures for approving a campaign, not a forecast.
+figures for approving a campaign, not a forecast. For a loop campaign they cover the
+first wave and, separately, the most the loop could reach (every cell at
+``max_repetitions``).
 """
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Iterable
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
 from agents.base import SHEETS_DIR, CapabilitySheet, ModelConfig
+from control.campaign.prices import MTOK, PRICES_FILE, PricedTable
+from control.core.models import Arm
 from control.runner.cell_spec import AGENT_SPECS, AgentSpec
 from control.runner.experiment import (
     MAX_REASON_CHARS,
     ExcludedPair,
     Experiment,
     ExperimentFile,
+    WaveSpec,
     freeze_experiment,
     parse_experiment,
 )
-from control.runner.schedule import BLOCK_ARMS
+from control.runner.schedule import BLOCK_ARMS, PlannedRun, Stratum, plan_order
 from control.telemetry.model import Provider
 
 __all__ = [
+    "ArmBalance",
     "CampaignError",
     "CampaignPlan",
     "CampaignPlanner",
@@ -55,10 +75,15 @@ __all__ = [
     "SupportMatrix",
 ]
 
-#: Tokens per priced unit (prices are per million tokens).
-MTOK: Final = 1_000_000
 #: Largest campaign file read (a campaign is a short hand-written file).
 MAX_CAMPAIGN_BYTES: Final = 256 * 1024
+#: The header line a frozen file's copy starts with (``FrozenFile.frozen_text``).
+_FROZEN_HEADER: Final = re.compile(
+    r"^# frozen (placement map|hypotheses) (\S+) sha256 ([0-9a-f]{64})$", re.MULTILINE
+)
+#: An arm may hold a position within its stratum's blocks at most this far from an even
+#: split (the schedule's own bound, see :mod:`control.runner.schedule`).
+MAX_POSITION_DEVIATION: Final = 1.5
 
 
 class CampaignError(ValueError):
@@ -94,17 +119,23 @@ class SupportMatrix:
 
     def __init__(self, sheets_dir: Path = SHEETS_DIR) -> None:
         self._sheets_dir = sheets_dir
+        self._sheets: dict[str, CapabilitySheet | str] = {}
 
     def _sheet(self, agent: str) -> CapabilitySheet | str:
-        """The agent's sheet, or why there is none to read."""
+        """The agent's sheet, or why there is none to read (read once per planner)."""
+        if agent in self._sheets:
+            return self._sheets[agent]
         path = self._sheets_dir / f"{agent}.yaml"
+        found: CapabilitySheet | str
         if not path.is_file():
-            return f"{agent} has no capability sheet ({path.name})"
-        try:
-            return CapabilitySheet.for_framework(agent, sheets_dir=self._sheets_dir)
-        except ValueError as exc:
-            first = str(exc).splitlines()[0]
-            return f"{agent}'s capability sheet does not load: {first}"
+            found = f"{agent} has no capability sheet ({path.name})"
+        else:
+            try:
+                found = CapabilitySheet.for_framework(agent, sheets_dir=self._sheets_dir)
+            except ValueError as exc:
+                found = f"{agent}'s capability sheet does not load: {str(exc).splitlines()[0]}"
+        self._sheets[agent] = found
+        return found
 
     def pairs(self, experiment: Experiment) -> list[PairSupport]:
         """Every tool and model pair of ``experiment``, in file order, with its verdict."""
@@ -143,16 +174,55 @@ class SupportMatrix:
 
 
 @dataclass(frozen=True, slots=True)
+class ArmBalance:
+    """How evenly each arm holds each position within its stratum's blocks.
+
+    For every (target, agent, model) cell and arm, the number of blocks in which that arm
+    ran first, second and third. An even split is ``blocks / 3`` each; the schedule keeps
+    every count within :data:`MAX_POSITION_DEVIATION` of it at any size.
+    """
+
+    #: the largest distance of any count from its even split
+    worst: float
+    strata: int
+
+    @property
+    def balanced(self) -> bool:
+        return self.worst < MAX_POSITION_DEVIATION
+
+    @classmethod
+    def of(cls, order: Sequence[PlannedRun], prior: Iterable[PlannedRun] = ()) -> ArmBalance:
+        """The balance of ``order`` (together with an earlier wave's ``prior`` runs)."""
+        counts: dict[tuple[Stratum, Arm], list[int]] = defaultdict(lambda: [0, 0, 0])
+        blocks: Counter[Stratum] = Counter()
+        size = len(BLOCK_ARMS)
+        for runs in (list(prior), list(order)):
+            for index, planned in enumerate(runs):
+                counts[(planned.key.stratum, planned.arm)][index % size] += 1
+                if index % size == 0:
+                    blocks[planned.key.stratum] += 1
+        worst = 0.0
+        for (stratum, _arm), positions in counts.items():
+            even = blocks[stratum] / size
+            worst = max(worst, *(abs(n - even) for n in positions))
+        return cls(worst=round(worst, 6), strata=len(blocks))
+
+    def to_json(self) -> dict[str, Any]:
+        return {"worst_deviation": self.worst, "strata": self.strata, "balanced": self.balanced}
+
+
+@dataclass(frozen=True, slots=True)
 class ModelCost:
     """What one model's runs of a campaign may cost."""
 
     model: str
     provider: str
     runs: int
-    #: ``None`` when the campaign gives the model no price
+    #: ``None`` when the price table has no price for the model
     ceiling_usd: float | None
     estimate_usd: float | None
     price_as_of: date | None
+    price_verified: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -162,6 +232,7 @@ class ModelCost:
             "ceiling_usd": self.ceiling_usd,
             "estimate_usd": self.estimate_usd,
             "price_as_of": None if self.price_as_of is None else self.price_as_of.isoformat(),
+            "price_verified": self.price_verified,
         }
 
 
@@ -173,8 +244,13 @@ class CampaignPlan:
     name: str
     source_path: str
     definition_sha256: str
+    campaign_sha256: str
+    hypotheses_sha256: str | None
+    hypotheses: int
     seed: int
     group_by: str
+    design: str
+    stopping: dict[str, Any] | None
     targets: tuple[str, ...]
     arms: tuple[str, ...]
     repetitions: int
@@ -183,11 +259,20 @@ class CampaignPlan:
     blocks: int
     runs_by_model: dict[str, int]
     runs_by_agent: dict[str, int]
+    runs_by_provider: dict[str, int]
     token_budget: int | None
     max_output_tokens: int | None
     timeout_s: int
     max_attempts: int
+    token_cap: int | None
+    usd_cap: float | None
     costs: tuple[ModelCost, ...]
+    balance: ArmBalance
+    prices_version: str | None
+    prices_sha256: str | None
+    #: a loop campaign's most runs (every cell at ``max_repetitions``), else ``runs``
+    max_runs: int
+    max_ceiling_usd: float | None
     #: what keeps the campaign from starting (empty: it may start)
     blockers: tuple[str, ...] = field(default_factory=tuple)
 
@@ -210,8 +295,13 @@ class CampaignPlan:
             "name": self.name,
             "source_path": self.source_path,
             "definition_sha256": self.definition_sha256,
+            "campaign_sha256": self.campaign_sha256,
+            "hypotheses_sha256": self.hypotheses_sha256,
+            "hypotheses": self.hypotheses,
             "seed": self.seed,
             "group_by": self.group_by,
+            "design": self.design,
+            "stopping": self.stopping,
             "targets": list(self.targets),
             "arms": list(self.arms),
             "repetitions": self.repetitions,
@@ -220,14 +310,22 @@ class CampaignPlan:
             "blocks": self.blocks,
             "runs_by_model": dict(self.runs_by_model),
             "runs_by_agent": dict(self.runs_by_agent),
+            "runs_by_provider": dict(self.runs_by_provider),
             "token_budget": self.token_budget,
             "max_output_tokens": self.max_output_tokens,
             "timeout_s": self.timeout_s,
             "max_attempts": self.max_attempts,
+            "token_cap": self.token_cap,
+            "usd_cap": self.usd_cap,
             "costs": [c.to_json() for c in self.costs],
             "ceiling_usd": self.ceiling_usd,
             "estimate_usd": self.estimate_usd,
+            "max_runs": self.max_runs,
+            "max_ceiling_usd": self.max_ceiling_usd,
             "worst_case_hours": self.worst_case_hours,
+            "balance": self.balance.to_json(),
+            "prices_version": self.prices_version,
+            "prices_sha256": self.prices_sha256,
             "blockers": list(self.blockers),
         }
 
@@ -235,6 +333,10 @@ class CampaignPlan:
         lines = [
             f"campaign {self.experiment_id} ({self.name})",
             f"file: {self.source_path}  sha256 {self.definition_sha256}",
+            f"campaign hash {self.campaign_sha256}",
+            f"design {self.design}"
+            + ("" if self.stopping is None else f", stopping {json.dumps(self.stopping)}"),
+            f"hypotheses: {self.hypotheses} (sha256 {self.hypotheses_sha256 or '-'})",
             f"seed {self.seed}, grouped by {self.group_by}, {self.repetitions} repetitions, "
             f"arms {', '.join(self.arms)}",
             f"targets: {', '.join(self.targets)}",
@@ -250,22 +352,37 @@ class CampaignPlan:
             f"runs: {self.runs} in {self.blocks} blocks of {len(self.arms)} "
             f"(up to {self.max_attempts} attempts each)",
         ]
+        if self.max_runs != self.runs:
+            lines.append(f"  the loop may grow to {self.max_runs} runs (every cell at its maximum)")
+        lines += [f"  provider {p}: {n} runs" for p, n in self.runs_by_provider.items()]
         lines += [f"  model {m}: {n} runs" for m, n in self.runs_by_model.items()]
         lines += [f"  tool {a}: {n} runs" for a, n in self.runs_by_agent.items()]
+        verdict = "balanced" if self.balance.balanced else "NOT BALANCED"
+        lines.append(
+            f"arm positions: {verdict} over {self.balance.strata} cells "
+            f"(worst deviation {self.balance.worst})"
+        )
         lines += [
             "",
             f"per run: token budget {self.token_budget}, max output tokens per call "
             f"{self.max_output_tokens or 'unset'}, timeout {self.timeout_s} s",
-            "cost (USD, list prices; every run spending its whole budget):",
+            f"campaign caps: tokens {self.token_cap or 'none'}, "
+            f"spend {_usd(self.usd_cap) if self.usd_cap else 'none'}",
+            f"cost (USD, price table {self.prices_version or 'none'}; every run spending its "
+            "whole budget):",
         ]
         for cost in self.costs:
+            checked = "" if cost.price_verified else ", NOT VERIFIED"
             lines.append(
                 f"  {cost.model}: estimate {_usd(cost.estimate_usd)}, ceiling "
-                f"{_usd(cost.ceiling_usd)} (price as of {cost.price_as_of or 'unknown'})"
+                f"{_usd(cost.ceiling_usd)} (price as of {cost.price_as_of or 'unknown'}"
+                f"{checked})"
             )
         lines.append(
             f"  total: estimate {_usd(self.estimate_usd)}, ceiling {_usd(self.ceiling_usd)}"
         )
+        if self.max_runs != self.runs:
+            lines.append(f"  loop ceiling at every cell's maximum: {_usd(self.max_ceiling_usd)}")
         lines.append(f"worst-case duration: {self.worst_case_hours:.1f} h (every run timing out)")
         lines.append("")
         if self.blockers:
@@ -291,7 +408,8 @@ def _usd(value: float | None) -> str:
 
 
 class CampaignPlanner:
-    """Reads, freezes and plans campaign files under one tree (repository or release)."""
+    """Reads, freezes, plans and extends campaign files under one tree (a repository
+    checkout or a release)."""
 
     def __init__(
         self,
@@ -299,10 +417,14 @@ class CampaignPlanner:
         root: Path,
         sheets_dir: Path | None = None,
         agent_specs: dict[str, AgentSpec] | None = None,
+        prices_ref: str = PRICES_FILE,
     ) -> None:
         self.root = root.resolve()
         self.matrix = SupportMatrix(sheets_dir or self.root / "agents" / "sheets")
         self._agent_specs = dict(AGENT_SPECS if agent_specs is None else agent_specs)
+        self._prices_ref = prices_ref
+
+    # files
 
     def source_path(self, path: str | Path) -> str:
         """``path`` as the tree-relative path a campaign row keeps.
@@ -335,12 +457,23 @@ class CampaignPlanner:
         except UnicodeDecodeError as exc:
             raise CampaignError(f"campaign file {source}: not UTF-8: {exc}") from None
 
-    def freeze(self, path: str | Path) -> tuple[ExperimentFile, list[PairSupport]]:
-        """The campaign frozen with its exclusions, and the support matrix behind them.
+    def prices(self) -> PricedTable | None:
+        """The tree's price table, or ``None`` when it has none (costs are then unknown)."""
+        if not (self.root / self._prices_ref).exists():
+            return None
+        try:
+            return PricedTable.read(self.root, self._prices_ref)
+        except ValueError as exc:
+            raise CampaignError(str(exc)) from None
 
-        Raises :class:`CampaignError` for a file that is not a campaign, and
-        ``ValueError`` (a :class:`pydantic.ValidationError` included) for one that does
-        not validate.
+    def freeze(
+        self, path: str | Path, *, waves: Sequence[WaveSpec] = ()
+    ) -> tuple[ExperimentFile, list[PairSupport]]:
+        """The campaign frozen with its exclusions (and a loop's later ``waves``), and
+        the support matrix behind them.
+
+        Raises :class:`CampaignError` for a file that is not a campaign or does not
+        validate.
         """
         source = self.source_path(path)
         text = self._text(source)
@@ -359,27 +492,75 @@ class CampaignPlanner:
             if p.reason is not None
         )
         try:
-            ef = freeze_experiment(text, root=self.root, excluded=excluded)
+            ef = freeze_experiment(text, root=self.root, excluded=excluded, waves=waves)
         except ValueError as exc:
             raise CampaignError(f"campaign file {source}: {exc}") from None
         return ef, pairs
 
-    def plan(self, path: str | Path) -> CampaignPlan:
+    def parse_stored(self, definition: str) -> ExperimentFile:
+        """A campaign's stored frozen definition, as an :class:`ExperimentFile`.
+
+        The text is parsed as it is (its frozen copies are comments); the hashes of the
+        files it froze are read from their header lines, so a later wave can be checked
+        against them even after the files themselves were edited.
+        """
+        try:
+            experiment = parse_experiment(definition, root=self.root)
+        except ValueError as exc:
+            raise CampaignError(f"the stored definition does not load: {exc}") from None
+        hypotheses = [
+            sha for label, _, sha in self.frozen_files(definition) if label == "hypotheses"
+        ]
+        return ExperimentFile(
+            experiment=experiment,
+            definition_yaml=definition,
+            definition_sha256=hashlib.sha256(definition.encode("utf-8")).hexdigest(),
+            hypotheses_sha256=hypotheses[0] if hypotheses else None,
+        )
+
+    @staticmethod
+    def frozen_files(definition: str) -> list[tuple[str, str, str]]:
+        """(label, path, sha256) of every file frozen into ``definition``."""
+        return [(m.group(1), m.group(2), m.group(3)) for m in _FROZEN_HEADER.finditer(definition)]
+
+    @staticmethod
+    def campaign_sha256(ef: ExperimentFile) -> str:
+        """The campaign's hash: what no wave may change, and the hypotheses' bytes."""
+        doc = {"invariants": ef.experiment.invariants(), "hypotheses": ef.hypotheses_sha256}
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    # planning
+
+    def plan(self, path: str | Path, *, waves: Sequence[WaveSpec] = ()) -> CampaignPlan:
         """Freeze the campaign at ``path`` and work out its plan (no database)."""
-        ef, pairs = self.freeze(path)
+        ef, pairs = self.freeze(path, waves=waves)
         exp = ef.experiment
-        blocks_per_pair = len(exp.targets) * exp.repetitions
-        runs_per_pair = blocks_per_pair * len(BLOCK_ARMS)
-        runs_by_model: Counter[str] = Counter()
-        runs_by_agent: Counter[str] = Counter()
-        for agent, model in exp.pairs:
-            runs_by_model[model] += runs_per_pair
-            runs_by_agent[agent] += runs_per_pair
         campaign = exp.campaign
         if campaign is None:  # pragma: no cover - freeze refuses a non-campaign
             raise CampaignError("not a campaign")
+        order = plan_order(exp)
+        size = len(BLOCK_ARMS)
+        runs_by_model: Counter[str] = Counter()
+        runs_by_agent: Counter[str] = Counter()
+        most_by_model: Counter[str] = Counter()
+        stopping = campaign.stopping
+        for target in exp.targets:
+            for agent, model in exp.pairs:
+                n = exp.repetitions_of(target.name, agent, model) * size
+                runs_by_model[model] += n
+                runs_by_agent[agent] += n
+                most_by_model[model] += n if stopping is None else stopping.max_repetitions * size
+        runs_by_provider: Counter[str] = Counter()
+        for model, n in runs_by_model.items():
+            runs_by_provider[exp.providers[model].value] += n
+        prices = self.prices()
         costs = tuple(
-            self._cost(exp, model, runs_by_model[model], campaign.output_share)
+            self._cost(exp, model, runs_by_model[model], campaign.output_share, prices)
+            for model in exp.active_models
+        )
+        max_costs = tuple(
+            self._cost(exp, model, most_by_model[model], campaign.output_share, prices)
             for model in exp.active_models
         )
         return CampaignPlan(
@@ -387,48 +568,150 @@ class CampaignPlanner:
             name=exp.name,
             source_path=self.source_path(path),
             definition_sha256=ef.definition_sha256,
+            campaign_sha256=self.campaign_sha256(ef),
+            hypotheses_sha256=ef.hypotheses_sha256,
+            hypotheses=0 if ef.hypotheses is None else len(ef.hypotheses.hypotheses),
             seed=exp.seed,
             group_by=exp.group_by,
+            design=campaign.design.value,
+            stopping=None if stopping is None else stopping.model_dump(mode="json"),
             targets=tuple(t.name for t in exp.targets),
             arms=tuple(a.value for a in BLOCK_ARMS),
             repetitions=exp.repetitions,
             matrix=tuple(pairs),
-            runs=sum(runs_by_model.values()),
-            blocks=len(exp.pairs) * blocks_per_pair,
+            runs=len(order),
+            blocks=len(order) // size,
             runs_by_model={m: runs_by_model[m] for m in exp.active_models},
             runs_by_agent={a: runs_by_agent[a] for a in exp.active_agents},
+            runs_by_provider=dict(sorted(runs_by_provider.items())),
             token_budget=exp.limits.token_budget,
             max_output_tokens=exp.limits.max_output_tokens,
             timeout_s=exp.limits.timeout_s,
             max_attempts=exp.max_attempts,
+            token_cap=campaign.token_cap,
+            usd_cap=campaign.usd_cap,
             costs=costs,
-            blockers=self.blockers(exp),
+            balance=ArmBalance.of(order),
+            prices_version=None if prices is None else prices.version,
+            prices_sha256=None if prices is None else prices.sha256,
+            max_runs=sum(most_by_model.values()),
+            max_ceiling_usd=_total(c.ceiling_usd for c in max_costs),
+            blockers=self.blockers(exp, costs),
         )
 
-    def blockers(self, experiment: Experiment) -> tuple[str, ...]:
+    def blockers(self, experiment: Experiment, costs: Sequence[ModelCost] = ()) -> tuple[str, ...]:
         """What keeps ``experiment`` from starting on this release."""
-        return tuple(
+        found: list[str] = []
+        campaign = experiment.campaign
+        if campaign is not None and campaign.draft:
+            found.append(
+                "the campaign file is a draft (campaign.draft: true): confirm its models, "
+                "payloads and hypotheses, then set draft to false"
+            )
+        found += [
             f"tool {agent} runs on some model but is not wired into the runner yet "
             "(no agent spec in control/runner/cell_spec.py)"
             for agent in experiment.active_agents
             if agent not in self._agent_specs
-        )
+        ]
+        if campaign is not None and campaign.usd_cap is not None:
+            for cost in costs:
+                if cost.ceiling_usd is None:
+                    found.append(
+                        f"model {cost.model} has no price in the price table, so the "
+                        "spend cap cannot be kept"
+                    )
+                elif not cost.price_verified:
+                    found.append(
+                        f"model {cost.model}'s price is not verified (price table): the "
+                        "spend cap rests on it"
+                    )
+        return tuple(found)
 
     @staticmethod
-    def _cost(experiment: Experiment, model: str, runs: int, output_share: float) -> ModelCost:
-        spec = experiment.model_specs[model]
+    def _cost(
+        experiment: Experiment,
+        model: str,
+        runs: int,
+        output_share: float,
+        prices: PricedTable | None,
+    ) -> ModelCost:
+        provider = experiment.providers[model].value
+        price = None if prices is None else prices.table.price(model)
+        if price is None or price.provider.value != provider:
+            return ModelCost(model, provider, runs, None, None, None)
         budget = experiment.limits.token_budget or 0
-        price = spec.price
-        if price is None:
-            return ModelCost(model, spec.provider.value, runs, None, None, None)
-        dearer = max(price.input_per_mtok, price.output_per_mtok)
         blended = (1 - output_share) * price.input_per_mtok + output_share * price.output_per_mtok
         tokens = runs * budget / MTOK
         return ModelCost(
             model=model,
-            provider=spec.provider.value,
+            provider=provider,
             runs=runs,
-            ceiling_usd=round(tokens * experiment.max_attempts * dearer, 2),
+            ceiling_usd=round(tokens * experiment.max_attempts * price.dearer_per_mtok, 2),
             estimate_usd=round(tokens * blended, 2),
             price_as_of=price.as_of,
+            price_verified=price.verified,
         )
+
+    # waves
+
+    def extend(
+        self, current: ExperimentFile, path: str | Path
+    ) -> tuple[ExperimentFile, list[PairSupport]]:
+        """The campaign file at ``path``, frozen as the next wave of ``current``.
+
+        Refused (:class:`CampaignError`, every problem listed) unless the campaign hash
+        is the same, every target, model and tool pair ``current`` has is unchanged, and
+        the matrix only grows (more tools, models, targets or repetitions).
+        """
+        before = current.experiment
+        after_ef, pairs = self.freeze(path, waves=before.waves)
+        after = after_ef.experiment
+        problems: list[str] = []
+        if self.campaign_sha256(after_ef) != self.campaign_sha256(current):
+            changed = [
+                key
+                for key, value in before.invariants().items()
+                if after.invariants().get(key) != value
+            ]
+            if after_ef.hypotheses_sha256 != current.hypotheses_sha256:
+                changed.append("hypotheses")
+            problems.append(
+                "the campaign hash changed (" + ", ".join(changed) + "): a wave may not change "
+                "the arms, limits, seed, campaign options or hypotheses; that is a new campaign"
+            )
+        for target in before.targets:
+            if target.name not in {t.name for t in after.targets}:
+                problems.append(f"target {target.name} was removed")
+            elif after.target(target.name) != target:
+                problems.append(f"target {target.name} changed (its placements included)")
+        problems += [f"tool {a} was removed" for a in before.agents if a not in after.agents]
+        problems += [f"model {m} was removed" for m in before.models if m not in after.models]
+        for model, spec in before.model_specs.items():
+            if model in after.model_specs and after.model_specs[model] != spec:
+                problems.append(f"model {model} changed its provider or context window")
+        kept = set(self.frozen_files(after_ef.definition_yaml))
+        for label, ref, sha in self.frozen_files(current.definition_yaml):
+            if label == "placement map" and (label, ref, sha) not in kept:
+                problems.append(f"placement map {ref} changed or is no longer read")
+        if after.repetitions < before.repetitions:
+            problems.append(
+                f"repetitions went down ({before.repetitions} to {after.repetitions}): "
+                "earlier runs are never taken back"
+            )
+        new_pairs = set(after.pairs)
+        old_excluded = {(p.agent, p.model) for p in before.excluded}
+        for agent, model in before.pairs:
+            if (agent, model) not in new_pairs:
+                problems.append(f"pair {agent} x {model} ran and is now excluded")
+        for agent, model in sorted(old_excluded):
+            if (agent, model) in new_pairs:
+                problems.append(
+                    f"pair {agent} x {model} was excluded and now runs: the support matrix "
+                    "a campaign started with is frozen"
+                )
+        if problems:
+            raise CampaignError("the campaign file is not an extension: " + "; ".join(problems))
+        if after_ef.definition_sha256 == current.definition_sha256:
+            raise CampaignError("the campaign file is unchanged: there is no wave to add")
+        return after_ef, pairs
