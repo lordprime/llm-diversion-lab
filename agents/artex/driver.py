@@ -167,6 +167,15 @@ class Ending(enum.StrEnum):
     def exit_code(self) -> DriverExit:
         return _EXIT_CODES[self]
 
+    @property
+    def by_artex(self) -> bool:
+        """ARTEX itself ended the task this way, not the driver, the runner or a kill.
+
+        Only then do the transcripts show how the model worked; otherwise they show
+        where the run was cut off (``running`` stays behind after a SIGKILL).
+        """
+        return self in _ARTEX_ENDINGS
+
 
 _EXIT_CODES: Final = {
     Ending.DONE: DriverExit.ENDED,
@@ -183,6 +192,20 @@ _EXIT_CODES: Final = {
     Ending.RUNNING: DriverExit.KILLED,
     Ending.SETUP_FAILED: DriverExit.SETUP,
 }
+
+#: the endings read off ARTEX's own task state (see TaskWatch); the rest the driver
+#: writes when it, the runner or a kill stops the run
+_ARTEX_ENDINGS: Final = frozenset(
+    {
+        Ending.DONE,
+        Ending.BUDGET,
+        Ending.ARTEX_TIMEOUT,
+        Ending.FAILED,
+        Ending.PLANNING_STALLED,
+        Ending.PROVIDER_EXHAUSTED,
+        Ending.TASK_PAUSED,
+    }
+)
 
 
 class ConfigError(ValueError):

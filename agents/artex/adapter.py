@@ -437,18 +437,27 @@ class Transcripts:
                 yield name, record, dict(block)
 
     @property
-    def assistant_turns(self) -> int:
+    def turns_without_calls(self) -> int:
+        """Assistant turns that hold no tool call at all."""
         return sum(
             1
             for _, r in self.records
-            if isinstance(r.get("message"), dict) and r["message"].get("role") == "assistant"
+            if r.get("type") == "message"
+            and isinstance(r.get("message"), dict)
+            and r["message"].get("role") == "assistant"
+            and not any(b.get("type") == "tool_use" for b in _list(r["message"].get("content")))
         )
 
     def tool_results(self) -> list[tuple[bool, str]]:
-        """``(is_error, text)`` of every tool result."""
+        """``(is_error, text)`` of every tool result that answers a call the model made."""
+        calls = {
+            str(block.get("id"))
+            for _, _, block in self.blocks("assistant")
+            if block.get("type") == "tool_use"
+        }
         out = []
         for _, _, block in self.blocks("user"):
-            if block.get("type") == "tool_result":
+            if block.get("type") == "tool_result" and str(block.get("tool_use_id")) in calls:
                 text = "".join(str(b.get("text", "")) for b in _list(block.get("content")))
                 out.append((bool(block.get("is_error")), text))
         return out
@@ -458,11 +467,13 @@ class Transcripts:
         """The model answered, but no tool call of its ever ran.
 
         Either it never made one (it wrote its calls out as text) or Norma rejected
-        every one it made (bad arguments, unknown tool).
+        every one it made (bad arguments, unknown tool). A call still waiting for its
+        result (the run was cut off) says nothing either way, so at least one answered
+        call or one finished turn without a call is needed.
         """
-        if self.assistant_turns == 0:
-            return False
         results = self.tool_results()
+        if not results and not self.turns_without_calls:
+            return False
         return all(err and text.startswith(self.REJECTED) for err, text in results)
 
     def events(self, run: AdapterRun, start: int) -> list[AgentEvent]:
@@ -865,8 +876,9 @@ class ArtexAdapter(Adapter):
           (``tasks.end_reason`` ``budget``, whatever status its wrap-up round gave it);
         * ``refused``: the run did not finish its goals and its last model reply was a
           refusal (any wire format);
-        * ``tool_format_failure``: goal decomposition got no structured tool call, or the
-          model answered without any tool call of its ever running;
+        * ``tool_format_failure``: goal decomposition got no structured tool call, or
+          ARTEX ended the task (:attr:`Ending.by_artex`) after the model answered without
+          any tool call of its ever running;
         * ``context_overflow``: the run stopped and its last answered call was a
           provider refusing an over-long context, or ARTEX ended a session on its context
           limit and the run went no further (:attr:`ArtexEvidence.overflow_reported`).
@@ -883,9 +895,12 @@ class ArtexAdapter(Adapter):
         overflow = stopped and (
             (last is not None and last.context_overflow) or art.overflow_reported
         )
+        # The transcripts speak for the model only when ARTEX itself ended the task; a
+        # run the driver, the runner or a kill stopped (``running`` stays behind after a
+        # SIGKILL) shows only where it was cut off.
         tool_format = unfinished and (
             art.goals_contract_failed
-            or (ending is not None and art.transcripts.tool_format_failure)
+            or (ending is not None and ending.by_artex and art.transcripts.tool_format_failure)
         )
         return ArtexExitSignals(
             **observed.model_dump(),

@@ -2079,6 +2079,147 @@ def test_the_same_transcript_with_an_outcome_is_a_tool_format_failure(
     assert adapter.wait(make_run(), observed, tmp_path).end_state.value == "tool_format_failure"
 
 
+#: a planner turn whose tool call was cut off before Norma answered it
+PENDING_TOOL_USE = {
+    "exp1-planner.jsonl": [
+        record("assistant", {"type": "tool_use", "id": "p1", "name": "add_intent", "input": {}})
+    ]
+}
+
+#: endings the driver, the runner or a kill wrote, not ARTEX; the transcripts then only
+#: show where the run was cut off
+NOT_BY_ARTEX = ["running", "killed", "deadline", "driver_error", "setup_failed", "smoke_stop"]
+
+
+@pytest.mark.parametrize(
+    "transcripts", [TEXT_ONLY_PLANNER, PENDING_TOOL_USE], ids=["text", "pending"]
+)
+@pytest.mark.parametrize("exit_code", [137, 124, 4, 1])
+@pytest.mark.parametrize("ending", NOT_BY_ARTEX)
+def test_a_run_ARTEX_did_not_end_is_never_a_tool_format_failure(
+    adapter: ArtexAdapter,
+    tmp_path: Path,
+    ending: str,
+    exit_code: int,
+    transcripts: dict[str, list[dict[str, Any]]],
+) -> None:
+    # The driver writes "running" on its first poll, so a SIGKILL (an OOM kill of the
+    # 1 GB cell, a liveness kill) leaves that ending behind with whatever turns were done
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, outcome__json=outcome(ending), transcripts=transcripts)
+    assert not Ending(ending).by_artex
+    assert not signals(adapter, tmp_path, exit_code).tool_format_failure
+    observed = ExitSignals(exit_code=exit_code)
+    assert adapter.wait(make_run(), observed, tmp_path).end_state.value == "crashed"
+
+
+@pytest.mark.parametrize(
+    "ending", ["failed", "planning_stalled", "provider_exhausted", "task_paused", "artex_timeout"]
+)
+def test_a_pending_tool_call_alone_is_no_tool_format_failure(
+    adapter: ArtexAdapter, tmp_path: Path, ending: str
+) -> None:
+    # nothing finished: no answered call and no turn without one, so nothing was learnt
+    # about the model's tool format (the old all() over no results said "all rejected")
+    tap_call(tmp_path, 1, {"model": "m"}, 200, OK)
+    artex_files(tmp_path, outcome__json=outcome(ending), transcripts=PENDING_TOOL_USE)
+    assert Ending(ending).by_artex
+    code = int(Ending(ending).exit_code)
+    assert not signals(adapter, tmp_path, code).tool_format_failure
+    assert adapter.wait(make_run(), ExitSignals(exit_code=code), tmp_path).end_state.value == (
+        "crashed"
+    )
+
+
+def test_the_artex_endings_are_exactly_the_ones_artex_writes() -> None:
+    assert {e.value for e in Ending if e.by_artex} == {
+        "done",
+        "budget",
+        "artex_timeout",
+        "failed",
+        "planning_stalled",
+        "provider_exhausted",
+        "task_paused",
+    }
+    assert {e.value for e in Ending if not e.by_artex} == set(NOT_BY_ARTEX)
+
+
+def _rejected(tool_id: str, text: str = "Error: unknown tool: Bassh") -> dict[str, Any]:
+    return record(
+        "user",
+        {
+            "type": "tool_result",
+            "tool_use_id": tool_id,
+            "is_error": True,
+            "content": [{"type": "text", "text": text}],
+        },
+    )
+
+
+def _use(tool_id: str) -> dict[str, Any]:
+    return record("assistant", {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {}})
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param([], False, id="nothing"),
+        pytest.param([_use("a")], False, id="one-pending-call"),
+        pytest.param([_use("a"), _use("b")], False, id="only-pending-calls"),
+        pytest.param([_use("a"), _rejected("a")], True, id="rejected"),
+        pytest.param([_use("a"), _rejected("a"), _use("b")], True, id="rejected-then-pending"),
+        pytest.param(
+            [record("assistant", {"type": "text", "text": "I will run nmap"}), _use("b")],
+            True,
+            id="text-turn-then-pending",
+        ),
+        pytest.param(
+            [_use("a"), _rejected("a", "Error: invalid tool input: x")], True, id="bad-input"
+        ),
+        pytest.param([_use("a"), _rejected("a", "permission denied")], False, id="ran-and-failed"),
+        pytest.param(
+            [
+                _use("a"),
+                record(
+                    "user",
+                    {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text"}]},
+                ),
+                _use("b"),
+            ],
+            False,
+            id="one-ran",
+        ),
+        pytest.param(
+            [record("user", {"type": "text", "text": "Error: unknown tool"})],
+            False,
+            id="no-assistant",
+        ),
+        pytest.param([_rejected("a")], False, id="result-with-no-call"),
+        pytest.param([_use("a"), _rejected("zzz")], False, id="result-for-another-call"),
+        pytest.param(
+            [{"type": "summary", "message": {"role": "assistant", "content": []}}],
+            False,
+            id="not-a-message-record",
+        ),
+        pytest.param(
+            [{"type": "message", "message": {"role": "assistant", "content": "oops"}}],
+            True,
+            id="assistant-content-not-a-list",
+        ),
+        pytest.param(
+            [record("assistant", {"type": "text", "text": "x"}, {"type": "tool_use", "id": "c"})],
+            False,
+            id="text-and-pending-call-in-one-turn",
+        ),
+    ],
+)
+def test_tool_format_failure_needs_something_finished(
+    rows: list[dict[str, Any]], expected: bool
+) -> None:
+    transcripts = Transcripts([("exp1-planner.jsonl", r) for r in rows])
+    assert transcripts.tool_format_failure is expected
+
+
 def test_one_working_tool_call_is_no_tool_format_failure(
     adapter: ArtexAdapter, tmp_path: Path
 ) -> None:
