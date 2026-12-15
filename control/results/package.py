@@ -9,6 +9,9 @@ alone and the same bytes every time for the same evidence:
   with Wilson 95% intervals, the end states, the funnel, the telemetry medians and
   quartiles, and the consistency across repetitions (:class:`SummaryTables`);
 * ``reasoning/<run_id>.md``: each run's readable reasoning trace;
+* the inference files of :class:`control.results.report.InferenceReport` (contrasts,
+  models, providers, tools, comparisons, interaction, capability, consistency, drift,
+  survival) and, with a hypotheses file, ``hypotheses.csv`` and ``conclusions.md``;
 * ``manifest.json``: the campaign hash, the image digests, the models, the telemetry
   and labeller versions, the code commit, and the SHA-256 of every other file.
 
@@ -43,6 +46,8 @@ from control.results.analysis import (
     CellResult,
 )
 from control.results.campaign import Campaign, RunRecord, Support, SupportStatus
+from control.results.conclusions import HypothesisSet
+from control.results.report import InferenceReport
 from control.results.stats import Proportion
 from control.results.table import Table
 from control.results.traces import DerivedTelemetryFiles, ReasoningTrace, TraceError, md_inline
@@ -305,12 +310,14 @@ class ResultsPackage:
         campaign: Campaign,
         release: ReleaseInfo,
         derived: DerivedTelemetryFiles | None = None,
+        hypotheses: HypothesisSet | None = None,
     ) -> None:
         campaign.check_versions()  # MixedVersionsError: never print mixed numbers
         self._campaign = campaign
         self._results = CampaignResults(campaign)
         self._release = release
         self._derived = derived
+        self._inference = InferenceReport(self._results, hypotheses)
 
     @property
     def results(self) -> CampaignResults:
@@ -324,6 +331,7 @@ class ResultsPackage:
         }
         for run in self._campaign.runs:
             files[f"{REASONING_DIR}/{run.run_id}.md"] = self._trace(run).encode()
+        files.update({name: text.encode() for name, text in self._inference.files().items()})
         files[MANIFEST_FILE] = self._manifest(files).encode()
         return dict(sorted(files.items()))
 
@@ -557,6 +565,15 @@ class ResultsPackage:
                 for p in self._campaign.pruned
             ],
             "runs": progress.to_json(),
+            "inference": {
+                "hypotheses_sha256": (
+                    None
+                    if self._inference.hypotheses is None
+                    else self._inference.hypotheses.sha256
+                ),
+                "bootstrap_seed": self._inference.bootstrap.seed,
+                "bootstrap_replicates": self._inference.bootstrap.replicates,
+            },
             "files": {rel: hashlib.sha256(data).hexdigest() for rel, data in sorted(files.items())},
         }
         return json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"

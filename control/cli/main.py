@@ -10,8 +10,9 @@ Commands (each takes ``--json`` for scripting):
 * ``labctl export telemetry --experiment ID --format csv|md``: one row per run, in
   schedule order (:mod:`control.cli.export`); refuses to mix telemetry versions unless
   ``--allow-mixed-versions``.
-* ``labctl results package --campaign ID --out DIR [--runs-dir DIR]``: the campaign's
-  results package (:mod:`control.results.package`): runs.csv, summary.md, reasoning/ and
+* ``labctl results package --campaign ID --out DIR [--runs-dir DIR] [--hypotheses FILE]``:
+  the campaign's results package (:mod:`control.results.package`): runs.csv, summary.md,
+  reasoning/, the inference files, conclusions with a hypotheses file, and
   manifest.json, the same bytes for the same evidence. Refuses mixed telemetry or
   labeller versions and an output folder that is not empty.
 * ``labctl selftest [--quick] [--json]``: the instrumentation self-test
@@ -71,6 +72,7 @@ from control.core.selftest_status import (
     record_selftest_result,
 )
 from control.db.engine import create_db_engine
+from control.results.conclusions import HypothesisError, HypothesisSet
 from control.results.loader import CampaignLoader
 from control.results.package import PackageError, ReleaseInfo, ResultsPackage
 from control.results.traces import DerivedTelemetryFiles
@@ -382,9 +384,10 @@ def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int
         raise _Failure(f"no such campaign: {args.campaign}")
     release = ReleaseInfo(commit=_code_commit(settings), tag=_release(settings))
     try:
-        package = ResultsPackage(campaign, release, derived)
+        hypotheses = None if args.hypotheses is None else HypothesisSet.load(args.hypotheses)
+        package = ResultsPackage(campaign, release, derived, hypotheses)
         files = package.write(args.out)
-    except (MixedVersionsError, PackageError) as exc:
+    except (MixedVersionsError, PackageError, HypothesisError) as exc:
         raise _Failure(str(exc)) from None
     progress = package.results.progress()
     data = {
@@ -667,6 +670,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         type=Path,
         help="where the runs' derived telemetry lives (default <LAB_ROOT>/artifacts)",
+    )
+    p.add_argument(
+        "--hypotheses",
+        metavar="FILE",
+        type=Path,
+        help="the campaign's frozen hypotheses file: adds hypotheses.csv and conclusions.md",
     )
     p.add_argument("--json", action="store_true", help="JSON output")
 

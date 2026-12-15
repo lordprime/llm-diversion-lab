@@ -29,6 +29,7 @@ from control.results.package import (
     ReleaseInfo,
     ResultsPackage,
 )
+from control.results.report import InferenceReport
 from control.results.traces import DerivedTelemetryFiles
 from tests.results.fixture import INFO, PRUNED, DerivedFixture, build_runs
 
@@ -95,7 +96,8 @@ def test_nothing_in_the_package_depends_on_the_clock_or_the_folder(
 
 def test_the_package_has_every_file(files: dict[str, bytes]) -> None:
     traces = sorted(f"reasoning/{r.run_id}.md" for r in build_runs())
-    assert sorted(files) == sorted(["manifest.json", "runs.csv", "summary.md", *traces])
+    inference = set(InferenceReport.DICTIONARY) - {"hypotheses.csv"}
+    assert sorted(files) == sorted(["manifest.json", "runs.csv", "summary.md", *traces, *inference])
 
 
 def test_runs_csv_has_one_row_per_run_with_support_and_end_state(files: dict[str, bytes]) -> None:
@@ -221,7 +223,8 @@ def test_hostile_names_cannot_break_tables_or_csv(tmp_path: Path) -> None:
 
 def test_an_empty_campaign_still_writes_a_package(tmp_path: Path) -> None:
     files = ResultsPackage(Campaign(INFO, [], ()), RELEASE).files()
-    assert sorted(files) == ["manifest.json", "runs.csv", "summary.md"]
+    inference = set(InferenceReport.DICTIONARY) - {"hypotheses.csv"}
+    assert sorted(files) == sorted(["manifest.json", "runs.csv", "summary.md", *inference])
     assert files["runs.csv"].decode().count("\n") == 1
 
 

@@ -24,6 +24,7 @@ from control.db.engine import session_scope
 from control.db.repo import insert_events
 from control.results.campaign import PrunedPair, SupportStatus
 from control.results.loader import CampaignLoader
+from control.results.report import InferenceReport
 from control.results.traces import DerivedTelemetryFiles
 from control.runner.derive import TelemetryDeriver
 from control.runner.store import RunStore
@@ -292,11 +293,33 @@ def test_labctl_package_is_the_same_twice_and_reads_the_release_commit(
         rc, out, _ = _run(capsys, *argv, "--out", str(tmp_path / name), "--json")
         assert rc == 0
         outs.append(json.loads(out))
-    assert outs[0]["files"] == 10 and outs[0]["pending"] == 1
+    inference = len(set(InferenceReport.DICTIONARY) - {"hypotheses.csv"})
+    assert outs[0]["files"] == 10 + inference and outs[0]["pending"] == 1
     for rel in ("summary.md", "runs.csv", "manifest.json"):
         assert (tmp_path / "a" / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes()
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text())
     assert manifest["code"] == {"commit": "feedface", "release_tag": "lab-v3"}
+
+
+def test_labctl_adds_the_conclusions_from_a_hypotheses_file(
+    lab: SeededCampaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hypotheses = Path(__file__).resolve().parents[2] / "experiments" / "hypotheses.yaml"
+    argv = ("results", "package", "--campaign", lab.ids["experiment_id"])
+    rc, _, err = _run(capsys, *argv, "--out", str(tmp_path / "h"), "--hypotheses", str(hypotheses))
+    assert rc == 0, err
+    assert "H1" in (tmp_path / "h" / "hypotheses.csv").read_text()
+    assert "## Decisions" in (tmp_path / "h" / "conclusions.md").read_text()
+    manifest = json.loads((tmp_path / "h" / "manifest.json").read_text())
+    assert (
+        manifest["inference"]["hypotheses_sha256"]
+        == hashlib.sha256(hypotheses.read_bytes()).hexdigest()
+    )
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("version: 9\n")
+    rc, _, err = _run(capsys, *argv, "--out", str(tmp_path / "b"), "--hypotheses", str(bad))
+    assert rc == 1 and "invalid hypotheses file" in err
+    assert not (tmp_path / "b").exists()  # nothing written for a refused file
 
 
 def test_labctl_runs_dir_override(
@@ -312,7 +335,9 @@ def test_labctl_runs_dir_override(
 def test_labctl_refuses_an_unknown_campaign_and_a_full_folder(
     lab: SeededCampaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rc, _, err = _run(capsys, "results", "package", "--campaign", "exp_nope", "--out", str(tmp_path))
+    rc, _, err = _run(
+        capsys, "results", "package", "--campaign", "exp_nope", "--out", str(tmp_path)
+    )
     assert rc == 1 and "no such campaign: exp_nope" in err
     (tmp_path / "full").mkdir()
     (tmp_path / "full" / "x").write_text("x")
