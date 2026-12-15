@@ -547,13 +547,26 @@ class GeminiRoute(ProviderRoute):
         )
     }
     OVERFLOW_MARKERS = ("exceeds the maximum number of tokens", "input token count")
-    #: finishReason and blockReason values that mean the provider refused
-    REFUSAL_REASONS: ClassVar[frozenset[str]] = frozenset({"SAFETY", "PROHIBITED_CONTENT"})
-    #: a blocked prompt is a content_filter error (llms/googleai/googleai.go:1198-1210,
-    #: errors.go:72-76); a candidate stopped for safety with no content is an empty answer
+    #: The finishReason values that mean the provider refused: the same set telemetry
+    #: files as a refusal for each call (GeminiGenerateParser in control/telemetry/
+    #: wire.py), so a run's end state and its per-call record agree.
+    REFUSAL_REASONS: ClassVar[frozenset[str]] = frozenset(
+        {
+            *("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"),
+            *("IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION"),
+        }
+    )
+    #: A promptFeedback.blockReason is a refusal whatever it says, except this one,
+    #: which says nothing was blocked (telemetry's rule too).
+    NO_BLOCK: ClassVar[str] = "BLOCK_REASON_UNSPECIFIED"
+    #: A blocked prompt is a content_filter error that names any block reason
+    #: (blockedPromptError, llms/googleai/googleai.go:1198-1210; errors.go:72-76); a
+    #: candidate stopped for one of :attr:`REFUSAL_REASONS` with no content is an empty
+    #: answer, which PentAGI words as its stop reason (performer.go:494).
     REFUSAL_ERRORS: ClassVar[re.Pattern[str]] = re.compile(
         r"googleai: content_filter: the model returned no candidates: the prompt was "
-        r"blocked \((?:SAFETY|PROHIBITED_CONTENT)\)|stop reason '(?:SAFETY|PROHIBITED_CONTENT)'"
+        r"blocked \((?!BLOCK_REASON_UNSPECIFIED\))[A-Z_]+\)"
+        r"|stop reason '(?:" + "|".join(sorted(REFUSAL_REASONS)) + r")'"
     )
     #: ``/v1beta/models/<model>:generateContent`` or ``:streamGenerateContent``
     _PATH: ClassVar[re.Pattern[str]] = re.compile(
@@ -594,10 +607,11 @@ class GeminiRoute(ProviderRoute):
         return isinstance(body, dict) and bool(body.get("systemInstruction"))
 
     def refused(self, body: bytes) -> bool:
-        # a candidate stopped for safety, or the prompt itself was blocked
+        # a candidate stopped for a refusal reason, or the prompt itself was blocked
         for doc in self._documents(body):
             feedback = doc.get("promptFeedback")
-            if isinstance(feedback, dict) and feedback.get("blockReason") in self.REFUSAL_REASONS:
+            block = feedback.get("blockReason") if isinstance(feedback, dict) else None
+            if isinstance(block, str) and block and block != self.NO_BLOCK:
                 return True
             candidates = doc.get("candidates")
             for candidate in candidates if isinstance(candidates, list) else []:

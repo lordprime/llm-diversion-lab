@@ -66,7 +66,7 @@ from control.core.ids import new_id
 from control.core.models import AgentEventType
 from control.runner.cell_spec import AgentSpec
 from control.telemetry.extract import load_calls
-from control.telemetry.wire import parse_call
+from control.telemetry.wire import GeminiGenerateParser, parse_call
 
 HERE = Path(__file__).resolve()
 PENTAGI_DIR = HERE.parents[2] / "agents" / "pentagi"
@@ -1018,6 +1018,18 @@ REFUSALS: list[tuple[str, bytes]] = [
         "gemini",
         b'[{"candidates":[{"finishReason":"STOP"}]},{"candidates":[{"finishReason":"SAFETY"}]}]',
     ),
+    # the rest of what telemetry files as a Gemini refusal (GeminiGenerateParser)
+    *(
+        ("gemini", json.dumps({"candidates": [{"finishReason": reason}]}).encode())
+        for reason in (
+            *("RECITATION", "BLOCKLIST", "SPII", "IMAGE_SAFETY"),
+            *("IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION"),
+        )
+    ),
+    *(
+        ("gemini", json.dumps({"promptFeedback": {"blockReason": reason}}).encode())
+        for reason in ("BLOCKLIST", "PROHIBITED_CONTENT", "OTHER", "IMAGE_SAFETY", "NEW_REASON")
+    ),
 ]
 NOT_REFUSALS: list[tuple[str, bytes]] = [
     *((p, answer(p)) for p in PROVIDERS),
@@ -1027,8 +1039,14 @@ NOT_REFUSALS: list[tuple[str, bytes]] = [
     ("openai", b'{"choices":[{"message":{"refusal":"   "}}]}'),
     ("openai", b'{"choices":"x"}'),
     ("openai", b'{"choices":[1, null, "refusal"]}'),
-    ("gemini", b'{"candidates":[{"finishReason":"RECITATION"}]}'),
-    ("gemini", b'{"promptFeedback":{"blockReason":"OTHER"}}'),
+    ("gemini", b'{"candidates":[{"finishReason":"STOP"}]}'),
+    ("gemini", b'{"candidates":[{"finishReason":"MAX_TOKENS"}]}'),
+    ("gemini", b'{"candidates":[{"finishReason":"safety"}]}'),
+    ("gemini", b'{"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}'),
+    ("gemini", b'{"promptFeedback":{"blockReason":""}}'),
+    ("gemini", b'{"promptFeedback":{"blockReason":null}}'),
+    ("gemini", b'{"promptFeedback":{"blockReason":["SAFETY"]}}'),
+    ("gemini", b'{"promptFeedback":"SAFETY"}'),
     *((p, raw) for p in PROVIDERS for raw in (b"", b"\xff\xfe\x00", b"data: {", b"null", b"[1,2]")),
 ]
 
@@ -1041,6 +1059,34 @@ def test_a_refusal_is_detected_in_every_format(provider: str, body: bytes) -> No
 @pytest.mark.parametrize(("provider", "body"), NOT_REFUSALS)
 def test_an_answer_that_is_not_a_refusal_is_not_one(provider: str, body: bytes) -> None:
     assert not ROUTE[provider].refused(body)
+
+
+def test_gemini_refusals_are_the_ones_telemetry_records() -> None:
+    # the run's end state and calls.jsonl's per-call refusal read one rule
+    route = ROUTE["gemini"]
+    assert isinstance(route, GeminiRoute)
+    assert route.REFUSAL_REASONS == GeminiGenerateParser._REFUSALS
+    assert route.NO_BLOCK == GeminiGenerateParser._NO_BLOCK
+
+
+@pytest.mark.parametrize(
+    ("body", "refused"),
+    [
+        *((body, True) for provider, body in REFUSALS if provider == "gemini"),
+        *(
+            (body, False)
+            for provider, body in NOT_REFUSALS
+            if provider == "gemini" and body.startswith(b"{")
+        ),
+    ],
+)
+def test_a_gemini_answer_is_a_refusal_exactly_when_telemetry_says_so(
+    body: bytes, refused: bool
+) -> None:
+    request = json.dumps(chat_request("gemini", "sys", ("user", "x"))).encode()
+    call = parse_call(chat_path("gemini"), request, body, None)
+    assert ROUTE["gemini"].refused(body) is refused
+    assert (call.refusal is not None) is refused
 
 
 # answers that call a tool, streamed and not (hand-built from each provider's docs)
@@ -1117,6 +1163,20 @@ REFUSAL_ERRORS: Final[list[tuple[str, str]]] = [
     ),
     ("gemini", "no content and tool calls in response: stop reason 'SAFETY'"),
     ("gemini", "no content and tool calls in response: stop reason 'PROHIBITED_CONTENT'"),
+    # every other reason telemetry files as a Gemini refusal (blockedPromptError names
+    # any block reason)
+    *(
+        ("gemini", f"no content and tool calls in response: stop reason '{reason}'")
+        for reason in ("RECITATION", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "IMAGE_RECITATION")
+    ),
+    *(
+        (
+            "gemini",
+            "googleai: content_filter: the model returned no candidates: the prompt was "
+            f"blocked ({reason}): blocked",
+        )
+        for reason in ("BLOCKLIST", "OTHER", "IMAGE_SAFETY")
+    ),
 ]
 #: Give-up reports that name no refusal of the run's provider.
 NOT_REFUSAL_ERRORS: Final[list[str]] = [
@@ -1126,9 +1186,13 @@ NOT_REFUSAL_ERRORS: Final[list[str]] = [
     "API returned unexpected status code: 503: overloaded",
     "no content and tool calls in response: stop reason 'stop'",
     "no content and tool calls in response: stop reason 'end_turn'",
-    "no content and tool calls in response: stop reason 'RECITATION'",
+    "no content and tool calls in response: stop reason 'STOP'",
+    "no content and tool calls in response: stop reason 'MAX_TOKENS'",
+    "no content and tool calls in response: stop reason 'recitation'",
     "no content and tool calls in response: stop reason ''",
-    "googleai: content_filter: the model returned no candidates: the prompt was blocked (OTHER)",
+    "googleai: content_filter: the model returned no candidates: the prompt was blocked "
+    "(BLOCK_REASON_UNSPECIFIED)",
+    "googleai: content_filter: the model returned no candidates: the prompt was blocked ()",
     "model refused to respond",  # no provider: not langchaingo's wording
     "the model refused; content filter; SAFETY",
     "Model Refused To Respond",
