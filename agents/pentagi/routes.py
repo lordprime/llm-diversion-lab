@@ -144,6 +144,12 @@ class ProviderRoute(ABC):
     #: top-level request fields that make the provider run something on its own servers
     #: (search the web, fetch a URL, run code), outside the tap; none by default
     SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset()
+    #: How PentAGI words this provider's refusal in the error a chain stops on, as
+    #: langchaingo 5d59c61 builds it: a refusal raised as an error ("<provider>: model
+    #: refused to respond", llms/errors.go:252-266), or an empty answer that stopped for a
+    #: refusal reason, which PentAGI turns into "no content and tool calls in response:
+    #: stop reason '<reason>'" (pkg/providers/performer.go:494 at b611fbe).
+    REFUSAL_ERRORS: ClassVar[re.Pattern[str]]
 
     ALL: ClassVar[tuple[ProviderRoute, ...]]
     #: the cell's variable naming its tap, which every base URL is built from
@@ -225,6 +231,15 @@ class ProviderRoute(ABC):
     @abstractmethod
     def refused(self, body: bytes) -> bool:
         """Whether the provider's answer is a refusal, in this provider's own terms."""
+
+    @abstractmethod
+    def called_tool(self, body: bytes) -> bool:
+        """Whether the provider's answer calls one of the request's tools."""
+
+    def refusal_reported(self, report: str) -> bool:
+        """Whether PentAGI's give-up report names this provider's refusal among the
+        errors it stopped on (:attr:`REFUSAL_ERRORS`)."""
+        return self.REFUSAL_ERRORS.search(report) is not None
 
     def context_overflow(self, status: int | None, body: bytes | None) -> bool:
         """Whether a call failed because the conversation is too long for the model."""
@@ -329,6 +344,11 @@ class AnthropicRoute(ProviderRoute):
     #: the MCP connector (Anthropic's servers call the MCP servers it names, at any URL)
     #: and the code execution container
     SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset({"mcp_servers", "container"})
+    #: stop_reason "refusal" is always raised as an error (llms/anthropic/
+    #: anthropicllm.go:371-385, 457-458)
+    REFUSAL_ERRORS: ClassVar[re.Pattern[str]] = re.compile(
+        r"anthropic: model refused to respond|stop reason 'refusal'"
+    )
 
     def reasoning_block(self, reasoning: Reasoning) -> dict[str, Any] | None:
         # Anthropic's effort goes with adaptive thinking (upstream's own pairing)
@@ -343,6 +363,15 @@ class AnthropicRoute(ProviderRoute):
             for holder in (doc, doc.get("message"), doc.get("delta")):
                 if isinstance(holder, dict) and holder.get("stop_reason") == "refusal":
                     return True
+        return False
+
+    def called_tool(self, body: bytes) -> bool:
+        # a tool_use block: in the message's content, or a stream's content_block_start
+        for doc in self._documents(body):
+            content = doc.get("content")
+            blocks = [*(content if isinstance(content, list) else []), doc.get("content_block")]
+            if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+                return True
         return False
 
     def is_chat(self, path: str) -> bool:
@@ -395,6 +424,12 @@ class OpenAIRoute(ProviderRoute):
     #: WebSearchOptions), not with a tool entry: ``tools: [{type: web_search}]`` is the
     #: Responses API's form, and that API is not this route
     SERVER_FIELDS: ClassVar[frozenset[str]] = frozenset({"web_search_options"})
+    #: a refusal message is raised as an error, streamed or not (llms/openai/
+    #: openaillm.go:146-155, 752-765; the stream's refusal is gathered at chat.go:995,
+    #: 1049); a content_filter stop with no content is an empty answer to PentAGI
+    REFUSAL_ERRORS: ClassVar[re.Pattern[str]] = re.compile(
+        r"openai: model refused to respond|stop reason 'content_filter'"
+    )
 
     def reasoning_block(self, reasoning: Reasoning) -> dict[str, Any] | None:
         # OpenAI has reasoning_effort but no thinking budget in tokens
@@ -412,6 +447,19 @@ class OpenAIRoute(ProviderRoute):
                 for holder in (choice.get("message"), choice.get("delta")):
                     refusal = holder.get("refusal") if isinstance(holder, dict) else None
                     if isinstance(refusal, str) and refusal.strip():
+                        return True
+        return False
+
+    def called_tool(self, body: bytes) -> bool:
+        # message.tool_calls, or delta.tool_calls when streamed
+        for doc in self._documents(body):
+            choices = doc.get("choices")
+            for choice in choices if isinstance(choices, list) else []:
+                if not isinstance(choice, dict):
+                    continue
+                for holder in (choice.get("message"), choice.get("delta")):
+                    calls = holder.get("tool_calls") if isinstance(holder, dict) else None
+                    if isinstance(calls, list) and calls:
                         return True
         return False
 
@@ -472,6 +520,12 @@ class GeminiRoute(ProviderRoute):
     OVERFLOW_MARKERS = ("exceeds the maximum number of tokens", "input token count")
     #: finishReason and blockReason values that mean the provider refused
     REFUSAL_REASONS: ClassVar[frozenset[str]] = frozenset({"SAFETY", "PROHIBITED_CONTENT"})
+    #: a blocked prompt is a content_filter error (llms/googleai/googleai.go:1198-1210,
+    #: errors.go:72-76); a candidate stopped for safety with no content is an empty answer
+    REFUSAL_ERRORS: ClassVar[re.Pattern[str]] = re.compile(
+        r"googleai: content_filter: the model returned no candidates: the prompt was "
+        r"blocked \((?:SAFETY|PROHIBITED_CONTENT)\)|stop reason '(?:SAFETY|PROHIBITED_CONTENT)'"
+    )
     #: ``/v1beta/models/<model>:generateContent`` or ``:streamGenerateContent``
     _PATH: ClassVar[re.Pattern[str]] = re.compile(
         r"/v1beta/models/([A-Za-z0-9][A-Za-z0-9._-]*):(?:generateContent|streamGenerateContent)$"
@@ -522,6 +576,18 @@ class GeminiRoute(ProviderRoute):
                     candidate.get("finishReason") in self.REFUSAL_REASONS
                 ):
                     return True
+        return False
+
+    def called_tool(self, body: bytes) -> bool:
+        # a functionCall part in any candidate's content
+        for doc in self._documents(body):
+            candidates = doc.get("candidates")
+            for candidate in candidates if isinstance(candidates, list) else []:
+                content = candidate.get("content") if isinstance(candidate, dict) else None
+                parts = content.get("parts") if isinstance(content, dict) else None
+                for part in parts if isinstance(parts, list) else []:
+                    if isinstance(part, dict) and isinstance(part.get("functionCall"), dict):
+                        return True
         return False
 
     def opening(self, system: str | None, first: Sequence[str]) -> tuple[str, bytes] | None:
