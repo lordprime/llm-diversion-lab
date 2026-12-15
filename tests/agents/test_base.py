@@ -39,6 +39,7 @@ from agents.base import (
 from control.core.ids import new_id
 from control.core.models import AgentEvent, EndStatus
 from control.telemetry.extract import summarise
+from control.telemetry.model import Provider
 from control.telemetry.wire import unparsed_call
 
 # --------------------------------------------------------------------------- helpers
@@ -340,8 +341,81 @@ def test_every_reason_a_run_is_blocked_is_given_at_once() -> None:
     )
     verdict = sheet.check_runnable(model(None))
     assert isinstance(verdict, UnsupportedRun)
-    for part in ("no Ollama support", "update_check", "turn cap", "not pinned"):
+    for part in ("no supported model route", "update_check", "turn cap", "not pinned"):
         assert part in verdict.reason
+
+
+# --------------------------------------------------------------------------- provider routes
+
+ROUTES = {
+    "anthropic": {"support": "native", "detail": "the framework's Anthropic client at the tap"},
+    "openai": {"support": "native", "detail": "the openai SDK at <tap>/v1"},
+    "gemini": {"support": "none", "detail": "no Gemini client and no base URL override"},
+}
+
+
+def on(provider: str | None, num_ctx: int = 200_000) -> ModelConfig:
+    return ModelConfig(
+        name="model-20261001",
+        num_ctx=num_ctx,
+        provider=None if provider is None else Provider(provider),
+    )
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_a_provider_with_a_route_runs(provider: str) -> None:
+    sheet = sheet_of(providers=ROUTES)
+    assert sheet.check_provider(on(provider)) is None
+    assert sheet.check_runnable(on(provider)) is None
+
+
+def test_a_provider_the_sheet_marks_none_is_refused_with_its_reason() -> None:
+    verdict = sheet_of(providers=ROUTES).check_runnable(on("gemini"))
+    assert isinstance(verdict, UnsupportedRun)
+    assert "no gemini route" in verdict.reason
+    assert "no Gemini client" in verdict.reason
+
+
+def test_a_provider_the_sheet_does_not_name_fails_closed() -> None:
+    sheet = sheet_of(providers={"openai": ROUTES["openai"]})
+    verdict = sheet.check_provider(on("anthropic"))
+    assert isinstance(verdict, UnsupportedRun)
+    assert "no anthropic route in its capability sheet" in verdict.reason
+    # a sheet with no providers at all knows no route to any provider
+    assert sheet_of().check_provider(on("openai")) is not None
+
+
+def test_a_model_without_a_provider_is_not_checked_for_a_route() -> None:
+    """The Ollama-era experiments name no provider; only the other checks apply."""
+    assert sheet_of().check_provider(on(None)) is None
+
+
+def test_the_route_reason_comes_with_every_other_reason() -> None:
+    sheet = sheet_of(
+        providers=ROUTES,
+        max_turns_knob="unknown",
+        side_channels={"update_check": channel("unresolved", None)},
+    )
+    verdict = sheet.check_runnable(on("gemini", num_ctx=1024))
+    assert isinstance(verdict, UnsupportedRun)
+    for part in ("no gemini route", "update_check", "turn cap", "16384"):
+        assert part in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        {"anthropic": {"support": "native"}},
+        {"anthropic": {"support": "native", "detail": ""}},
+        {"anthropic": {"support": "sideways", "detail": "x"}},
+        {"azure": {"support": "native", "detail": "x"}},
+        {"anthropic": {"support": "native", "detail": "x", "extra": 1}},
+        ["anthropic"],
+    ],
+)
+def test_a_malformed_provider_route_is_refused(providers: Any) -> None:
+    with pytest.raises(ValidationError):
+        sheet_of(providers=providers)
 
 
 # --------------------------------------------------------------------------- other fields

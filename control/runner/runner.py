@@ -79,7 +79,9 @@ reboot, ``labctl campaign stop``). It is filed invalid (``internal``,
 removed (``leftovers``; if anything stays, the experiment stops as after a failed
 teardown), and it is queued again as its next attempt. An invalid run is queued again
 the same way after it finishes, while it has had fewer than the experiment's
-``max_attempts`` (1, so never, outside a campaign). A new attempt is a new run (new
+``max_attempts`` (1, so never, outside a campaign); a resume also queues the retry a
+stopped runner did not get to, and the retry of a run whose teardown failed once an
+operator has cleaned up. A new attempt is a new run (new
 ``run_id`` and tag, same block, arm, cell and position: :func:`~control.runner.schedule.retry`),
 so no run ever runs twice and every attempt stays on record. A ``gate`` (the campaign's
 pause, stop and spend caps) is asked before each claim and can end the loop with the
@@ -558,14 +560,17 @@ class Runner:
         catalog = catalog_for(
             ef, self._settings, templates_root=self._templates_root, agent_specs=self._agent_specs
         )
-        schedule = self._store.register(ef, build_schedule(ef.experiment), catalog)
+        schedule = self._store.register(ef, lambda: build_schedule(ef.experiment), catalog)
         check_schedule(schedule, experiment=ef.experiment)
         self._ef = ef
         return schedule
 
     def recover(self, ef: ExperimentFile) -> list[ScheduledRun]:
         """File the runs a stopped runner left ``running`` as invalid, sweep their cells
-        and queue their next attempts; return the swept runs. Holds the host lock.
+        and queue the next attempt of every invalid run that still has attempts left and
+        none queued (:meth:`RunStore.unretried`: the swept runs, and any run a stopped
+        runner filed invalid but did not get to retry); return the swept runs. Holds the
+        host lock.
 
         Raises :class:`CellLeftBehindError` (nothing queued again) when a swept run's
         resources cannot all be removed: an operator must clean up first.
@@ -589,7 +594,7 @@ class Runner:
                             )
                         ]
                     )
-            for run in swept:
+            for run in self._store.unretried(experiment_id, ef.experiment.max_attempts):
                 self._retry(ef, run)
         return swept
 

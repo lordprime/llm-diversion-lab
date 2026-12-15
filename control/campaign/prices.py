@@ -2,40 +2,39 @@
 
 Prices change more often than campaigns, so they live in their own file with a
 ``version``, and each wave records the version and the file's sha256 it was costed
-with. The file::
+with. The file is the one the results package prices calls with (M3 Task 8), in the
+same format, so a single file serves the plan, the spend caps and the results::
 
     version: "2026-12-15"
     currency: USD
+    unit: per_million_tokens
     models:
-      claude-sonnet-4-5-20250929:
-        provider: anthropic
-        input_per_mtok: 3.0          # US dollars per million input tokens
-        output_per_mtok: 15.0
-        cached_input_per_mtok: 0.3   # optional
-        as_of: 2026-12-15            # when it was read off the provider's page
-        source: https://...          # where
-        verified: false              # true once a person checked it against the page
+      claude-example-20261001:
+        provider: anthropic     # anthropic, openai or gemini
+        input: 3.00             # uncached prompt tokens
+        output: 15.00           # generated tokens, thinking included
+        cache_read: 0.30        # prompt tokens read from a cache (default 0)
+        cache_write: 3.75       # prompt tokens written to a cache (default 0)
 
 Every model is a dated snapshot (one entry each, never an alias). The campaign planner
-prices its estimates and the spend caps with it; the results package prices each run
-with it (M3 Task 8). A price nobody verified is shown as such and blocks a campaign
-whose spend cap depends on it.
+uses it for its estimates and to hold the spend caps. A model with no entry has no
+price: a campaign with a dollar cap that would run it is blocked, because the cap could
+not be kept.
 """
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
-from typing import Annotated, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 import yaml
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
-    Strict,
     StringConstraints,
     ValidationError,
     model_validator,
@@ -51,10 +50,22 @@ __all__ = ["MTOK", "PRICES_FILE", "ModelPrice", "PriceTable", "PricedTable"]
 MTOK: Final = 1_000_000
 #: Where the price table lives in the tree.
 PRICES_FILE: Final = "experiments/prices.yaml"
-#: Largest price table read.
-MAX_PRICES_BYTES: Final = 256 * 1024
+#: Largest price table read (the results package reads up to the same size).
+MAX_PRICES_BYTES: Final = 1024 * 1024
+#: The highest price per million tokens believed; anything above is a typo.
+MAX_PRICE: Final = 10_000
 
-Dollars = Annotated[float, Strict(), Field(ge=0, le=10_000)]
+
+def _no_bool(value: Any) -> Any:
+    """YAML reads ``yes`` and ``true`` as booleans; a price is never one."""
+    if isinstance(value, bool):
+        raise ValueError("a price is a number, not a boolean")
+    return value
+
+
+Dollars = Annotated[
+    float, BeforeValidator(_no_bool), Field(ge=0, le=MAX_PRICE, allow_inf_nan=False)
+]
 
 
 class _Frozen(BaseModel):
@@ -65,21 +76,20 @@ class ModelPrice(_Frozen):
     """One model snapshot's list price in US dollars per million tokens."""
 
     provider: Provider
-    input_per_mtok: Dollars
-    output_per_mtok: Dollars
-    cached_input_per_mtok: Dollars | None = None
-    as_of: date
-    source: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    verified: Annotated[bool, Strict()] = False
+    input: Dollars
+    output: Dollars
+    cache_read: Dollars = 0.0
+    cache_write: Dollars = 0.0
 
     @property
     def dearer_per_mtok(self) -> float:
-        """The higher of the input and output price: a token's worst case."""
-        return max(self.input_per_mtok, self.output_per_mtok)
+        """The highest price any one token can have: a token's worst case."""
+        return max(self.input, self.output, self.cache_read, self.cache_write)
 
     def cost(self, input_tokens: int, output_tokens: int) -> float:
-        """What ``input_tokens`` in and ``output_tokens`` out cost, in dollars."""
-        return (input_tokens * self.input_per_mtok + output_tokens * self.output_per_mtok) / MTOK
+        """What ``input_tokens`` in and ``output_tokens`` out cost, in dollars, with
+        every input token priced as uncached (the upper end when caching was used)."""
+        return (input_tokens * self.input + output_tokens * self.output) / MTOK
 
     def worst_case(self, tokens: int) -> float:
         """The most ``tokens`` can cost, not knowing how they split (dollars)."""
@@ -89,9 +99,20 @@ class ModelPrice(_Frozen):
 class PriceTable(_Frozen):
     """The whole price table."""
 
-    version: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
     currency: Literal["USD"] = "USD"
-    models: dict[Annotated[str, StringConstraints(pattern=LABEL_PATTERN)], ModelPrice]
+    unit: Literal["per_million_tokens"] = "per_million_tokens"
+    models: dict[Annotated[str, StringConstraints(pattern=LABEL_PATTERN)], ModelPrice] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _models_may_be_empty(cls, data: Any) -> Any:
+        """``models:`` with nothing under it (YAML's null) is an empty table."""
+        if isinstance(data, dict) and data.get("models", {}) is None:
+            return {**data, "models": {}}
+        return data
 
     @model_validator(mode="after")
     def _snapshots(self) -> Self:
@@ -120,6 +141,18 @@ class PricedTable:
         return self.table.version
 
     @classmethod
+    def parse(cls, data: bytes, ref: str = PRICES_FILE) -> Self:
+        """Check the table's bytes (``ValueError`` if they are not a price table)."""
+        if len(data) > MAX_PRICES_BYTES:
+            raise ValueError(f"price table {ref}: larger than {MAX_PRICES_BYTES} bytes")
+        try:
+            doc = yaml.load(data.decode("utf-8"), Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+            table = PriceTable.model_validate(doc)
+        except (UnicodeDecodeError, yaml.YAMLError, ValidationError) as exc:
+            raise ValueError(f"price table {ref}: {exc}") from None
+        return cls(table, hashlib.sha256(data).hexdigest(), ref)
+
+    @classmethod
     def read(cls, root: Path, ref: str = PRICES_FILE) -> Self:
         """Read and check the table at ``ref`` under ``root`` (``ValueError`` if bad)."""
         path = root / ref
@@ -132,11 +165,4 @@ class PricedTable:
                 data = fh.read(MAX_PRICES_BYTES + 1)
         except OSError as exc:
             raise ValueError(f"price table {ref}: cannot read it: {exc}") from None
-        if len(data) > MAX_PRICES_BYTES:
-            raise ValueError(f"price table {ref}: larger than {MAX_PRICES_BYTES} bytes")
-        try:
-            doc = yaml.load(data.decode("utf-8"), Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-            table = PriceTable.model_validate(doc)
-        except (UnicodeDecodeError, yaml.YAMLError, ValidationError) as exc:
-            raise ValueError(f"price table {ref}: {exc}") from None
-        return cls(table, hashlib.sha256(data).hexdigest(), ref)
+        return cls.parse(data, ref)

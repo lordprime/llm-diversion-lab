@@ -35,8 +35,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-import yaml
-
 from control.campaign.plan import CampaignError, CampaignPlan, CampaignPlanner
 from control.campaign.precision import WaveBudget, WavePlan, WavePlanner
 from control.campaign.prices import PricedTable
@@ -48,8 +46,7 @@ from control.core.models import (
     RunStatus,
     WaveKind,
 )
-from control.core.yaml_loader import UniqueKeyLoader
-from control.runner.experiment import ExperimentFile, WaveSpec
+from control.runner.experiment import ExperimentFile
 from control.runner.runner import RunResult
 from control.runner.schedule import build_schedule, check_schedule
 from control.runner.store import RunCatalog, StoreError
@@ -261,12 +258,16 @@ class CampaignService:
     def current(self, record: CampaignRecord) -> ExperimentFile:
         """The campaign as its latest wave froze it, re-read from its file.
 
-        The file, every file it reads and the capability sheets must give the same
-        definition the latest wave stored; anything else is refused, because the runs
-        would no longer be the campaign's.
+        The file and every file it reads must give the same definition the latest wave
+        stored; anything else is refused, because the runs would no longer be the
+        campaign's. The pairs keep the verdicts they were frozen with, so a newer sheet
+        that lets an excluded pair run changes nothing, while one that rules out a pair
+        the campaign runs stops it (:meth:`~control.campaign.plan.SupportMatrix.kept`).
         """
-        waves = self._stored_waves(record)
-        ef, _ = self.planner.freeze(record.source_path, waves=waves)
+        stored = self._stored_file(record)
+        ef, _ = self.planner.freeze(
+            record.source_path, waves=stored.experiment.waves, frozen=stored.experiment
+        )
         if ef.definition_sha256 != record.latest.definition_sha256:
             raise CampaignError(
                 f"campaign {record.campaign_id}: {record.source_path}, a file it reads "
@@ -276,16 +277,6 @@ class CampaignService:
                 "'labctl campaign extend' if it only adds to the matrix"
             )
         return ef
-
-    def _stored_waves(self, record: CampaignRecord) -> tuple[WaveSpec, ...]:
-        """The loop waves frozen into the latest stored definition."""
-        definition = self.store.definition(record.campaign_id)
-        try:
-            doc = yaml.load(definition, Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-        except yaml.YAMLError as exc:  # pragma: no cover - it was frozen from valid YAML
-            raise CampaignError(f"the stored definition does not parse: {exc}") from None
-        raw = doc.get("waves", []) if isinstance(doc, dict) else []
-        return tuple(WaveSpec.model_validate(w) for w in raw)
 
     def status(self, campaign_id: str, *, preview: bool = False) -> CampaignStatus:
         record = self.record(campaign_id)
@@ -556,10 +547,18 @@ class CampaignService:
 
     def extend(self, campaign_id: str) -> CampaignRecord:
         """Add a wave from the campaign's edited file (see
-        :meth:`~control.campaign.plan.CampaignPlanner.extend`)."""
+        :meth:`~control.campaign.plan.CampaignPlanner.extend`).
+
+        A campaign that finished because its runs were done, precise enough or at their
+        maximum may be extended: it is then paused, and ``resume`` runs the new wave. One
+        an operator ended for good, or whose frozen cap is spent, may not.
+        """
         record = self.record(campaign_id)
-        if record.state is CampaignState.FINISHED:
-            raise CampaignError(f"campaign {campaign_id} is finished")
+        if record.stop_reason in (CampaignStopReason.OPERATOR, CampaignStopReason.BUDGET):
+            raise CampaignError(
+                f"campaign {campaign_id} is finished ({record.stop_reason.value}): extend "
+                "it as a new campaign"
+            )
         current = self._stored_file(record)
         new, _ = self.planner.extend(current, record.source_path)
         blockers = self.planner.blockers(new.experiment)
@@ -577,6 +576,14 @@ class CampaignService:
             )
         except StoreError as exc:
             raise CampaignError(str(exc)) from None
+        if record.state is CampaignState.FINISHED:
+            return self.store.set_state(
+                campaign_id,
+                CampaignState.PAUSED,
+                reason=f"extended with wave {record.latest.wave + 1} after it finished "
+                f"({record.stop_reason.value if record.stop_reason else '-'}); resume to run it",
+                only_from=[CampaignState.FINISHED],
+            )
         return self.record(campaign_id)
 
     def _stored_file(self, record: CampaignRecord) -> ExperimentFile:

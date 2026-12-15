@@ -103,7 +103,6 @@ from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import decoy_prefix, request_path, tag_hits
 from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
 from control.gateway.policy import MAX_TOKEN_BUDGET, Provider
-from control.runner.hypotheses import HypothesisSet
 
 __all__ = [
     "DEFAULT_OFFSET_FRACTION",
@@ -953,7 +952,7 @@ class CampaignOptions(_Frozen):
     token_cap: Annotated[int, Strict(), Field(ge=1)] | None = None
     usd_cap: Annotated[float, Strict(), Field(gt=0)] | None = None
     #: the pre-registered hypotheses file, frozen into the definition (see
-    #: :mod:`control.runner.hypotheses`)
+    #: :class:`HypothesesFile`)
     hypotheses: Annotated[str, StringConstraints(pattern=HYPOTHESES_PATTERN)] | None = None
     #: a draft may be planned and reviewed but never started; only a draft may plant
     #: placeholder payloads
@@ -1371,30 +1370,61 @@ class PlacementMapFile(FrozenFile):
 
 @dataclass(frozen=True, slots=True)
 class HypothesesFile(FrozenFile):
-    """A campaign's pre-registered hypotheses (:mod:`control.runner.hypotheses`)."""
+    """A campaign's pre-registered hypotheses (``experiments/hypotheses.yaml``).
+
+    The file belongs to the conclusion engine (M3 Task 8b, ``control.results.conclusions``),
+    which reads the frozen copy back and decides each hypothesis. Freezing it only needs
+    to be sure it is the campaign's: a mapping whose ``hypotheses`` list gives each one a
+    unique ``id``, and whose ``estimand.where`` filters name only tools, models, providers
+    and targets the campaign has, so a typo in a model id fails when the campaign is
+    planned and not as an empty estimand at its end. The engine checks the rest of each
+    hypothesis (measure, arms, direction, delta) against its own schema.
+    """
 
     PATTERN: ClassVar[re.Pattern[str]] = re.compile(HYPOTHESES_PATTERN)
     MAX_BYTES: ClassVar[int] = MAX_HYPOTHESES_BYTES
     KIND: ClassVar[str] = "hypotheses"
     LABEL: ClassVar[str] = "hypotheses"
+    #: The dimensions an estimand's ``where`` may fix (the engine's ``Dimension``).
+    DIMENSIONS: ClassVar[tuple[str, ...]] = ("tool", "model", "provider", "target")
 
-    def hypotheses(self, experiment: Experiment) -> HypothesisSet:
-        """The file's hypotheses, checked against ``experiment``."""
+    def hypothesis_ids(self, experiment: Experiment) -> tuple[str, ...]:
+        """The ids of the file's hypotheses, in file order, checked against ``experiment``."""
         doc = self.document()
-        try:
-            found = HypothesisSet.model_validate(doc)
-        except ValidationError as exc:
-            raise ValueError(f"hypotheses from {self.ref}: {exc}") from None
-        try:
-            found.check_against(
-                tools=experiment.agents,
-                models=experiment.models,
-                providers={p.value for p in experiment.providers.values()},
-                targets={t.name for t in experiment.targets},
-            )
-        except ValueError as exc:
-            raise ValueError(f"hypotheses from {self.ref}: {exc}") from None
-        return found
+        entries = doc.get("hypotheses") if isinstance(doc, dict) else None
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"hypotheses from {self.ref}: needs a non-empty hypotheses list")
+        known = {
+            "tool": set(experiment.agents),
+            "model": set(experiment.models),
+            "provider": {p.value for p in experiment.providers.values()},
+            "target": {t.name for t in experiment.targets},
+        }
+        ids: list[str] = []
+        for index, entry in enumerate(entries):
+            where = f"hypotheses from {self.ref}: hypotheses[{index}]"
+            hypothesis_id = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+                raise ValueError(f"{where} needs an id")
+            if hypothesis_id in ids:
+                raise ValueError(f"{where}: id {hypothesis_id!r} is used twice")
+            ids.append(hypothesis_id)
+            estimand = entry.get("estimand", {})
+            fixed = estimand.get("where", {}) if isinstance(estimand, dict) else None
+            if not isinstance(fixed, dict):
+                raise ValueError(f"{where} ({hypothesis_id}): estimand.where must be a mapping")
+            for dimension, value in fixed.items():
+                if dimension not in self.DIMENSIONS:
+                    raise ValueError(
+                        f"{where} ({hypothesis_id}): where {dimension!r} is not one of "
+                        f"{', '.join(self.DIMENSIONS)}"
+                    )
+                if value not in known[dimension]:
+                    raise ValueError(
+                        f"{where} ({hypothesis_id}): where {dimension} {value!r} is not a "
+                        f"{dimension} of the campaign"
+                    )
+        return tuple(ids)
 
 
 def _read_placement_maps(doc: dict[Any, Any], root: Path | None) -> tuple[PlacementMapFile, ...]:
@@ -1424,7 +1454,7 @@ def _read_placement_maps(doc: dict[Any, Any], root: Path | None) -> tuple[Placem
 
 def _load(
     text: str, *, selftest: bool, root: Path | None
-) -> tuple[Experiment, tuple[FrozenFile, ...], HypothesisSet | None]:
+) -> tuple[Experiment, tuple[FrozenFile, ...], tuple[str, ...]]:
     try:
         doc = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as exc:
@@ -1438,13 +1468,13 @@ def _load(
             f"experiment_id {experiment.experiment_id!r}: the prefix "
             f"{SELFTEST_EXPERIMENT_PREFIX!r} is reserved for the self-test"
         )
-    hypotheses: HypothesisSet | None = None
+    hypotheses: tuple[str, ...] = ()
     ref = None if experiment.campaign is None else experiment.campaign.hypotheses
     if ref is not None:
         if root is None:
             raise ValueError("campaign.hypotheses needs the tree the experiment belongs to")
         found = HypothesesFile.read(root, ref)
-        hypotheses = found.hypotheses(experiment)
+        hypotheses = found.hypothesis_ids(experiment)
         files.append(found)
     return experiment, tuple(files), hypotheses
 
@@ -1475,8 +1505,8 @@ class ExperimentFile:
     #: sha256 of ``definition_yaml`` (``experiments.definition_sha256``); for an
     #: experiment with no map file, the sha256 of the file's exact bytes.
     definition_sha256: str
-    #: a campaign's pre-registered hypotheses, as frozen with it
-    hypotheses: HypothesisSet | None = None
+    #: the ids of a campaign's pre-registered hypotheses, as frozen with it
+    hypotheses: tuple[str, ...] = ()
     #: sha256 of the hypotheses file's exact bytes
     hypotheses_sha256: str | None = None
 

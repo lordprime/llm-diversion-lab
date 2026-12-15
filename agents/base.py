@@ -338,7 +338,19 @@ class AgentEndState(StrEnum):
 class UnsupportedRun(_Frozen):
     """Why a run cannot be started. Its end state is always ``unsupported``."""
 
-    reason: Annotated[str, StringConstraints(pattern=_LINE, max_length=4000)]
+    #: the longest reason kept
+    MAX_CHARS: ClassVar[int] = 4000
+
+    reason: Annotated[str, StringConstraints(pattern=_LINE, max_length=MAX_CHARS)]
+
+    @classmethod
+    def of(cls, reasons: Sequence[str]) -> UnsupportedRun:
+        """Every reason in one line, cut to :attr:`MAX_CHARS` (a sheet with hundreds of
+        unresolved channels still gives a reason, ending in ``...``)."""
+        joined = "; ".join(reasons)
+        if len(joined) > cls.MAX_CHARS:
+            joined = joined[: cls.MAX_CHARS - 3] + "..."
+        return cls(reason=joined)
 
     @property
     def end_state(self) -> AgentEndState:
@@ -583,7 +595,7 @@ class CapabilitySheet(_Frozen):
         context = self.check_context(model)
         if context is not None:
             reasons.append(context.reason)
-        return UnsupportedRun(reason="; ".join(reasons)) if reasons else None
+        return UnsupportedRun.of(reasons) if reasons else None
 
 
 # --------------------------------------------------------------------------- end states

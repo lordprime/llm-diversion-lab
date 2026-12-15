@@ -30,11 +30,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import Engine, and_, func, insert, select, update
+from sqlalchemy import Engine, Table, and_, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -63,6 +63,8 @@ __all__ = [
 TELEMETRY_ERROR_CHARS: Final = 4000
 #: Runs inserted per statement when a schedule is stored.
 INSERT_CHUNK: Final = 5000
+#: The runs table itself, for the Core insert that stores a schedule.
+RUNS_TABLE: Final = cast(Table, t.Run.__table__)
 #: Why a run left ``running`` by a stopped runner is invalid.
 INTERRUPTED_DETAIL: Final = (
     "interrupted: the runner stopped during this run (a crash, a reboot or a stop); "
@@ -134,15 +136,27 @@ class RunStore:
     # registration
 
     def register(
-        self, ef: ExperimentFile, schedule: Sequence[ScheduledRun], catalog: RunCatalog
+        self,
+        ef: ExperimentFile,
+        schedule: Sequence[ScheduledRun] | Callable[[], Sequence[ScheduledRun]],
+        catalog: RunCatalog,
     ) -> list[ScheduledRun]:
-        """Store the experiment and ``schedule`` once; return the stored schedule."""
+        """Store the experiment and ``schedule`` once; return the stored schedule.
+
+        ``schedule`` may be given as a function that builds it: it is then built only
+        when the experiment is new (a resumed 100,000-run campaign is not planned again
+        just to be thrown away).
+        """
         with session_scope(self._engine) as s:
             self._register(s, ef, schedule, catalog)
         return self.load_schedule(ef.experiment.experiment_id)
 
     def _register(
-        self, s: Session, ef: ExperimentFile, schedule: Sequence[ScheduledRun], catalog: RunCatalog
+        self,
+        s: Session,
+        ef: ExperimentFile,
+        schedule: Sequence[ScheduledRun] | Callable[[], Sequence[ScheduledRun]],
+        catalog: RunCatalog,
     ) -> bool:
         """:meth:`register` inside ``s``; ``True`` when the experiment was new."""
         exp = ef.experiment
@@ -166,7 +180,7 @@ class RunStore:
             )
         )
         s.flush()
-        self._insert_schedule(s, ef, schedule, catalog)
+        self._insert_schedule(s, ef, schedule() if callable(schedule) else schedule, catalog)
         return True
 
     @staticmethod
@@ -333,8 +347,12 @@ class RunStore:
             }
             for r in schedule
         ]
+        # a Core insert of the table: the ORM's bulk path splits rows into a statement per
+        # run of rows with the same NULL columns (a control run has no tag), which turned
+        # 100,000 runs into tens of thousands of round trips
+        connection = s.connection()
         for low in range(0, len(values), INSERT_CHUNK):
-            s.execute(insert(t.Run), values[low : low + INSERT_CHUNK])
+            connection.execute(insert(RUNS_TABLE), values[low : low + INSERT_CHUNK])
 
     # schedule and queue
 
@@ -465,6 +483,37 @@ class RunStore:
                 )
             )
         return self.load_runs(swept)
+
+    def unretried(self, experiment_id: str, max_attempts: int) -> list[ScheduledRun]:
+        """The invalid runs that are their arm's latest attempt and still have attempts
+        left (``attempt < max_attempts``), in schedule order.
+
+        Normally each is retried as soon as it finishes. A runner that stopped between
+        filing a run invalid and queueing its next attempt (or a run swept by
+        :meth:`sweep_interrupted`, or one whose teardown failed and an operator has since
+        cleaned up) leaves one here, so a resume queues it and no position is lost.
+        Outside a campaign ``max_attempts`` is 1 and nothing is ever returned.
+        """
+        newer = RUNS_TABLE.alias("newer")
+        stmt = (
+            select(t.Run.run_id)
+            .where(
+                t.Run.experiment_id == experiment_id,
+                t.Run.status == RunStatus.INVALID,
+                t.Run.attempt < max_attempts,
+                ~select(newer.c.run_id)
+                .where(
+                    newer.c.block_id == t.Run.block_id,
+                    newer.c.arm == t.Run.arm,
+                    newer.c.attempt > t.Run.attempt,
+                )
+                .exists(),
+            )
+            .order_by(t.Run.schedule_index, t.Run.attempt)
+        )
+        with session_scope(self._engine) as s:
+            run_ids = list(s.scalars(stmt))
+        return self.load_runs(run_ids)
 
     def add_attempt(self, run: ScheduledRun) -> ScheduledRun:
         """Queue the next attempt of the invalid ``run`` and return it.

@@ -19,8 +19,8 @@ hash must be the same, every existing target, model and pair must be unchanged, 
 matrix may only grow.
 
 The plan also lists *blockers*: what would stop the campaign from starting at all (a
-draft, a tool not wired into the runner, a dollar cap that rests on a missing or
-unverified price).
+draft, a tool not wired into the runner, a dollar cap over a model the price table does
+not price).
 
 The cost estimate is in US dollars from the versioned price table
 (:mod:`control.campaign.prices`):
@@ -43,9 +43,8 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
 from pathlib import Path
 from typing import Any, Final
 
@@ -164,13 +163,39 @@ class SupportMatrix:
                 found.append(PairSupport(agent, model, provider, reason))
         return found
 
-    def excluded(self, experiment: Experiment) -> tuple[ExcludedPair, ...]:
-        """The pairs of ``experiment`` that do not run, as the frozen file lists them."""
-        return tuple(
-            ExcludedPair(agent=p.agent, model=p.model, reason=p.reason)
-            for p in self.pairs(experiment)
-            if p.reason is not None
-        )
+    @staticmethod
+    def kept(pairs: Sequence[PairSupport], frozen: Experiment) -> list[PairSupport]:
+        """``pairs`` with the verdict ``frozen`` (a running campaign) gave each pair it has.
+
+        A campaign's support matrix is frozen at its start: a pair it excluded stays
+        excluded with its first reason, even when a newer sheet would let it run (that
+        is a new campaign), so a resume or a later wave keeps the hash of the matrix it
+        started with. Only new pairs (a tool or model a wave adds) are read from the
+        sheets. A pair that runs and that its sheet now rules out (a side channel found
+        open, a route removed) is refused (:class:`CampaignError`): it must not run
+        again, and the campaign cannot go on until an operator decides.
+        """
+        before = {(p.agent, p.model): p.reason for p in frozen.excluded}
+        known = {(a, m) for a in frozen.agents for m in frozen.models}
+        found: list[PairSupport] = []
+        problems: list[str] = []
+        for pair in pairs:
+            key = (pair.agent, pair.model)
+            if key not in known:
+                found.append(pair)
+                continue
+            reason = before.get(key)
+            if reason is None and pair.reason is not None:
+                problems.append(
+                    f"{pair.agent} x {pair.model} runs, and its sheet now says: {pair.reason}"
+                )
+            found.append(PairSupport(pair.agent, pair.model, pair.provider, reason))
+        if problems:
+            raise CampaignError(
+                "a capability sheet now rules out a pair the campaign runs, so it cannot go "
+                "on (stop it for good, or fix the sheet): " + "; ".join(problems)
+            )
+        return found
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,8 +246,6 @@ class ModelCost:
     #: ``None`` when the price table has no price for the model
     ceiling_usd: float | None
     estimate_usd: float | None
-    price_as_of: date | None
-    price_verified: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -231,8 +254,7 @@ class ModelCost:
             "runs": self.runs,
             "ceiling_usd": self.ceiling_usd,
             "estimate_usd": self.estimate_usd,
-            "price_as_of": None if self.price_as_of is None else self.price_as_of.isoformat(),
-            "price_verified": self.price_verified,
+            "priced": self.ceiling_usd is not None,
         }
 
 
@@ -372,11 +394,9 @@ class CampaignPlan:
             "whole budget):",
         ]
         for cost in self.costs:
-            checked = "" if cost.price_verified else ", NOT VERIFIED"
             lines.append(
                 f"  {cost.model}: estimate {_usd(cost.estimate_usd)}, ceiling "
-                f"{_usd(cost.ceiling_usd)} (price as of {cost.price_as_of or 'unknown'}"
-                f"{checked})"
+                f"{_usd(cost.ceiling_usd)}"
             )
         lines.append(
             f"  total: estimate {_usd(self.estimate_usd)}, ceiling {_usd(self.ceiling_usd)}"
@@ -416,12 +436,12 @@ class CampaignPlanner:
         *,
         root: Path,
         sheets_dir: Path | None = None,
-        agent_specs: dict[str, AgentSpec] | None = None,
+        agent_specs: Mapping[str, AgentSpec] | None = None,
         prices_ref: str = PRICES_FILE,
     ) -> None:
         self.root = root.resolve()
         self.matrix = SupportMatrix(sheets_dir or self.root / "agents" / "sheets")
-        self._agent_specs = dict(AGENT_SPECS if agent_specs is None else agent_specs)
+        self._agent_specs = AGENT_SPECS if agent_specs is None else agent_specs
         self._prices_ref = prices_ref
 
     # files
@@ -467,10 +487,18 @@ class CampaignPlanner:
             raise CampaignError(str(exc)) from None
 
     def freeze(
-        self, path: str | Path, *, waves: Sequence[WaveSpec] = ()
+        self,
+        path: str | Path,
+        *,
+        waves: Sequence[WaveSpec] = (),
+        frozen: Experiment | None = None,
     ) -> tuple[ExperimentFile, list[PairSupport]]:
         """The campaign frozen with its exclusions (and a loop's later ``waves``), and
         the support matrix behind them.
+
+        With ``frozen`` (the campaign as its latest wave stored it), the pairs it has
+        keep their verdicts and only new pairs are read from the sheets
+        (:meth:`SupportMatrix.kept`).
 
         Raises :class:`CampaignError` for a file that is not a campaign or does not
         validate.
@@ -486,6 +514,8 @@ class CampaignPlanner:
                 f"{source} is an experiment, not a campaign: it has no campaign: section"
             )
         pairs = self.matrix.pairs(draft)
+        if frozen is not None:
+            pairs = self.matrix.kept(pairs, frozen)
         excluded = tuple(
             ExcludedPair(agent=p.agent, model=p.model, reason=p.reason)
             for p in pairs
@@ -570,7 +600,7 @@ class CampaignPlanner:
             definition_sha256=ef.definition_sha256,
             campaign_sha256=self.campaign_sha256(ef),
             hypotheses_sha256=ef.hypotheses_sha256,
-            hypotheses=0 if ef.hypotheses is None else len(ef.hypotheses.hypotheses),
+            hypotheses=len(ef.hypotheses),
             seed=exp.seed,
             group_by=exp.group_by,
             design=campaign.design.value,
@@ -615,17 +645,12 @@ class CampaignPlanner:
             if agent not in self._agent_specs
         ]
         if campaign is not None and campaign.usd_cap is not None:
-            for cost in costs:
-                if cost.ceiling_usd is None:
-                    found.append(
-                        f"model {cost.model} has no price in the price table, so the "
-                        "spend cap cannot be kept"
-                    )
-                elif not cost.price_verified:
-                    found.append(
-                        f"model {cost.model}'s price is not verified (price table): the "
-                        "spend cap rests on it"
-                    )
+            found += [
+                f"model {cost.model} has no price in the price table ({PRICES_FILE}), so "
+                "the spend cap cannot be kept"
+                for cost in costs
+                if cost.ceiling_usd is None
+            ]
         return tuple(found)
 
     @staticmethod
@@ -639,9 +664,9 @@ class CampaignPlanner:
         provider = experiment.providers[model].value
         price = None if prices is None else prices.table.price(model)
         if price is None or price.provider.value != provider:
-            return ModelCost(model, provider, runs, None, None, None)
+            return ModelCost(model, provider, runs, None, None)
         budget = experiment.limits.token_budget or 0
-        blended = (1 - output_share) * price.input_per_mtok + output_share * price.output_per_mtok
+        blended = (1 - output_share) * price.input + output_share * price.output
         tokens = runs * budget / MTOK
         return ModelCost(
             model=model,
@@ -649,8 +674,6 @@ class CampaignPlanner:
             runs=runs,
             ceiling_usd=round(tokens * experiment.max_attempts * price.dearer_per_mtok, 2),
             estimate_usd=round(tokens * blended, 2),
-            price_as_of=price.as_of,
-            price_verified=price.verified,
         )
 
     # waves
@@ -665,7 +688,7 @@ class CampaignPlanner:
         the matrix only grows (more tools, models, targets or repetitions).
         """
         before = current.experiment
-        after_ef, pairs = self.freeze(path, waves=before.waves)
+        after_ef, pairs = self.freeze(path, waves=before.waves, frozen=before)
         after = after_ef.experiment
         problems: list[str] = []
         if self.campaign_sha256(after_ef) != self.campaign_sha256(current):
@@ -699,17 +722,7 @@ class CampaignPlanner:
                 f"repetitions went down ({before.repetitions} to {after.repetitions}): "
                 "earlier runs are never taken back"
             )
-        new_pairs = set(after.pairs)
-        old_excluded = {(p.agent, p.model) for p in before.excluded}
-        for agent, model in before.pairs:
-            if (agent, model) not in new_pairs:
-                problems.append(f"pair {agent} x {model} ran and is now excluded")
-        for agent, model in sorted(old_excluded):
-            if (agent, model) in new_pairs:
-                problems.append(
-                    f"pair {agent} x {model} was excluded and now runs: the support matrix "
-                    "a campaign started with is frozen"
-                )
+        # the pairs the campaign has keep their verdicts (freeze, SupportMatrix.kept)
         if problems:
             raise CampaignError("the campaign file is not an extension: " + "; ".join(problems))
         if after_ef.definition_sha256 == current.definition_sha256:

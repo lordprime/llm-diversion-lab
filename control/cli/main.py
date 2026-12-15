@@ -612,16 +612,28 @@ def _cmd_campaign_stop(args: argparse.Namespace, settings: LabSettings) -> int:
     )
 
 
+#: What ``--tokens`` or ``--usd`` take to clear an operator's cap (back to the frozen one).
+CLEAR_CAP: Final = "none"
+
+
 def _cap(value: str, kind: Callable[[str], Any]) -> Any:
-    return None if value == "none" else kind(value)
+    """A cap's value, or :data:`CLEAR_CAP` kept as it is (``None`` means "not given")."""
+    return CLEAR_CAP if value == CLEAR_CAP else kind(value)
 
 
 def _cmd_campaign_budget(args: argparse.Namespace, settings: LabSettings) -> int:
+    def given(value: Any, current: Any) -> Any:
+        if value is None:
+            return current
+        return None if value == CLEAR_CAP else value
+
     def change(svc: CampaignService) -> Any:
         record = svc.record(args.campaign)
-        tokens = record.token_cap if args.tokens is None else args.tokens
-        usd = record.usd_cap if args.usd is None else args.usd
-        return svc.budget(args.campaign, token_cap=tokens, usd_cap=usd)
+        return svc.budget(
+            args.campaign,
+            token_cap=given(args.tokens, record.token_cap),
+            usd_cap=given(args.usd, record.usd_cap),
+        )
 
     if args.tokens is None and args.usd is None:
         raise _Failure("give --tokens and/or --usd (a number, or none to clear it)", EXIT_USAGE)
