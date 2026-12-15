@@ -67,7 +67,7 @@
       "$ref": "#/$defs/Surface"
     },
     "tag": {
-      "pattern": "^[0-9a-f]{16}$",
+      "pattern": "^(?:[a-z]{3,8}-[a-z]{3,8}-[0-9]{2}|[0-9a-f]{16})$",
       "title": "Tag",
       "type": "string"
     },

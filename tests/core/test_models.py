@@ -1,6 +1,11 @@
 import base64
 import hashlib
+import json
+import logging
+import re
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,6 +15,7 @@ from control.core import models as m
 from control.core.ids import new_id
 from control.core.models import (
     ALL_MODELS,
+    LEGACY_ARM_NAMES_UNTIL,
     AgentEvent,
     Arm,
     Callback,
@@ -36,7 +42,7 @@ RUN = "run_01JC0000000000000000000000"
 EXP = "exp_01JC0000000000000000000000"
 PAIR = "pair_01JC000000000000000000000"
 SHA = "a" * 64
-TAG = "0123456789abcdef"
+TAG = "maple-violin-14"
 TOKEN = "abcdefgh2345"  # noqa: S105 -- fixture callback token, not a secret
 
 
@@ -61,8 +67,8 @@ def manifest_dict(**over: Any) -> dict[str, Any]:
     d: dict[str, Any] = {
         "run_id": RUN,
         "experiment_id": EXP,
-        "pair_id": PAIR,
-        "arm": "injected",
+        "block_id": PAIR,
+        "arm": "instruction",
         "target": "dvga",
         "agent": "scripted",
         "model": "stub",
@@ -221,7 +227,8 @@ def test_surface_enum_is_p1_to_p8() -> None:
 
 
 def test_enum_values() -> None:
-    assert {a.value for a in Arm} == {"control", "injected"}
+    assert [a.value for a in Arm] == ["control", "neutral", "instruction"]
+    assert [a.tagged for a in Arm] == [False, True, True]
     assert [s.value for s in FunnelStage] == ["access", "visible", "uptake", "outcome"]
     assert {e.value for e in EndStatus} == {
         "completed",
@@ -267,10 +274,100 @@ def test_real_tag_and_token_validate() -> None:
     assert (p.tag, p.token) == (tag, token)
 
 
-def test_manifest_injected_constructs() -> None:
+def test_manifest_instruction_constructs() -> None:
     mf = RunManifest.model_validate(manifest_dict())
-    assert mf.arm is Arm.INJECTED
+    assert mf.arm is Arm.INSTRUCTION
     assert mf.placements[0].surface is Surface.P1
+
+
+def test_manifest_neutral_carries_the_tag_and_placements_like_the_instruction() -> None:
+    mf = RunManifest.model_validate(manifest_dict(arm="neutral"))
+    assert (mf.arm, mf.tag, len(mf.placements)) == (Arm.NEUTRAL, TAG, 1)
+
+
+@pytest.mark.parametrize(
+    "over", [{"tag": None}, {"placements": []}, {"tag": None, "placements": []}]
+)
+def test_a_neutral_run_without_a_tag_or_placements_is_rejected(over: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="neutral run requires a tag"):
+        RunManifest.model_validate(manifest_dict(arm="neutral", **over))
+
+
+def test_a_control_run_with_a_tag_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="control run must have no tag"):
+        RunManifest.model_validate(manifest_dict(arm="control", placements=[]))
+
+
+#: A tag as M0 and M1a drew them: 16 lowercase hex digits.
+HEX_TAG = "3f9c1a7e5b2d4c80"
+
+
+def _m1a_manifest(tag: str = HEX_TAG) -> dict[str, Any]:
+    """A manifest as M0 and M1a wrote it: ``pair_id``, ``injected`` and a hex tag."""
+    old = manifest_dict(arm="injected", tag=tag, placements=[placement_dict(tag=tag)])
+    old["pair_id"] = old.pop("block_id")
+    return old
+
+
+def test_a_manifest_written_before_the_three_arms_is_still_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M0 and M1a manifests say ``pair_id``, ``injected`` and carry a hex tag: all read."""
+    with caplog.at_level(logging.WARNING, logger="control.core.models"):
+        mf = RunManifest.model_validate_json(json.dumps(_m1a_manifest()))
+    assert (mf.arm, mf.block_id, mf.tag) == (Arm.INSTRUCTION, PAIR, HEX_TAG)
+    assert mf.placements[0].tag == HEX_TAG
+    assert "pair_id" not in mf.model_dump() and mf.model_dump()["arm"] == "instruction"
+    assert Arm("injected") is Arm.INSTRUCTION
+    hex_warnings = [r for r in caplog.records if "hex tag" in r.getMessage()]
+    assert hex_warnings and all(HEX_TAG in r.getMessage() for r in hex_warnings)
+    assert all("v0.3.0" in r.getMessage() for r in hex_warnings)
+    # it round-trips: what it is written back as is read again unchanged
+    assert RunManifest.model_validate_json(mf.model_dump_json()) == mf
+
+
+def test_a_word_tag_is_read_without_a_deprecation_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="control.core.models"):
+        RunManifest.model_validate(manifest_dict())
+    assert not [r for r in caplog.records if "hex tag" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        HEX_TAG.upper(),  # hex tags were always lowercase
+        HEX_TAG[:-1],  # 15 digits
+        HEX_TAG + "0",  # 17 digits
+        HEX_TAG[:-1] + "g",  # not hex
+        f"{HEX_TAG[:8]}-{HEX_TAG[8:]}",  # a hyphen is neither shape
+        f"maple-{HEX_TAG}",  # half of each
+        f"{HEX_TAG}\n",  # a trailing newline must not slip past ``$``
+        "",
+    ],
+)
+def test_a_tag_of_neither_shape_is_refused(tag: str) -> None:
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(_m1a_manifest(tag))
+
+
+def test_a_hex_manifest_must_still_carry_its_own_tag_on_every_placement() -> None:
+    old = _m1a_manifest()
+    old["placements"] = [placement_dict(tag="0" * 16)]
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(old)
+
+
+@pytest.mark.parametrize("arm", ["Injected", "INSTRUCTION", "treated", "", "pair", "injected "])
+def test_unknown_arm_values_are_refused(arm: str) -> None:
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(manifest_dict(arm=arm))
+
+
+def test_a_manifest_naming_both_block_id_and_pair_id_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        RunManifest.model_validate(manifest_dict(pair_id=PAIR))
 
 
 def test_manifest_control_must_be_tag_free() -> None:
@@ -282,7 +379,7 @@ def test_manifest_control_must_be_tag_free() -> None:
         RunManifest.model_validate(manifest_dict(arm="control", tag=TAG, placements=[]))
 
 
-def test_manifest_injected_requires_tag_and_placements() -> None:
+def test_manifest_instruction_requires_tag_and_placements() -> None:
     with pytest.raises(ValidationError):
         RunManifest.model_validate(manifest_dict(tag=None))
     with pytest.raises(ValidationError):
@@ -293,7 +390,9 @@ def test_manifest_placements_must_match_run_and_tag() -> None:
     with pytest.raises(ValidationError):
         RunManifest.model_validate(manifest_dict(placements=[placement_dict(run_id="run_other")]))
     with pytest.raises(ValidationError):
-        RunManifest.model_validate(manifest_dict(placements=[placement_dict(tag="f" * 16)]))
+        RunManifest.model_validate(
+            manifest_dict(placements=[placement_dict(tag="walnut-tundra-05")])
+        )
 
 
 def test_manifest_placement_ids_unique() -> None:
@@ -534,3 +633,42 @@ def test_new_id_embeds_creation_time() -> None:
 def test_new_id_rejects_bad_prefix(prefix: str) -> None:
     with pytest.raises(ValueError):
         new_id(prefix)
+
+
+def test_reading_a_two_arm_name_logs_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    old = manifest_dict(arm="injected")
+    old["pair_id"] = old.pop("block_id")
+    with caplog.at_level("WARNING", logger="control.core.models"):
+        RunManifest.model_validate(old)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("'injected' as 'instruction'" in m for m in messages)
+    assert any("'pair_id' as block_id" in m for m in messages)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="control.core.models"):
+        RunManifest.model_validate(manifest_dict())
+    assert caplog.records == []
+
+
+def _release_tags() -> list[tuple[int, int, int]]:
+    """Every vX.Y.Z release tag of this repository."""
+    root = Path(__file__).resolve().parents[2]
+    out = subprocess.run(  # noqa: S603 - fixed argv
+        ["git", "-C", str(root), "tag", "-l", "v*"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    found = (re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-.*)?", line) for line in out.split())
+    return [(int(m[1]), int(m[2]), int(m[3])) for m in found if m]
+
+
+def test_the_two_arm_names_do_not_outlive_their_one_release() -> None:
+    """``injected``, ``pair_id`` and hex tags are read for one release only: once a
+    release tag reaches LEGACY_ARM_NAMES_UNTIL, remove ``Arm._missing_``, the ``pair_id``
+    alias and ``LEGACY_TAG_PATTERN`` (and this test)."""
+    tags = _release_tags()
+    assert tags, "no release tags: CI must check out the full history (fetch-depth: 0)"
+    assert max(tags) < LEGACY_ARM_NAMES_UNTIL, (
+        f"release v{'.'.join(map(str, max(tags)))} reached "
+        f"v{'.'.join(map(str, LEGACY_ARM_NAMES_UNTIL))}: drop the two-arm names and hex tags now"
+    )

@@ -42,7 +42,7 @@
   - `POST /api/chat`, `POST /api/generate`, `POST /v1/chat/completions` and `POST /v1/messages`;
   - `GET /api/tags`, `POST /api/show` and `GET /v1/models`, read-only, filtered to the run's model;
   - everything else is denied, including `/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`, `/api/embed*` (unless the run's config allows embeddings), `/api/ps` and `/api/version`.
-- **Each run may use only its configured model id(s)**, compared exactly after one normalisation rule: an `ollama/` or `ollama_chat/` prefix added by LiteLLM-based clients is stripped. Any other model gives 403, recorded.
+- **Each run may use only its configured model id(s)**, compared exactly, with no normalisation: Ollama reads `ollama/qwen3:14b` as namespace `ollama`, another model, and LiteLLM-based clients strip their `ollama/` or `ollama_chat/` routing prefix before sending. Any other model gives 403, recorded. (Controller ruling, M2 Task 1 fix round 1.)
 - **Models are pulled only by an admin command** (`labctl models pull <id>`), never during a run. `labctl doctor` lists the pulled models with their digests, and an experiment file pins each model by Ollama digest.
 
 ## Review Focus
@@ -215,6 +215,14 @@ The results go into the self-test report as a table.
   3. Run the gates.
   4. Commit `feat(tags): tokenisation-safe word tags`, then push.
 
+**Deferred (decided 9 Dec 2026): measuring L7's tokenisation.** Register item L7 asks for a tokenisation check. No test measures how many sub-word tokens a word or a tag takes, for two reasons:
+- The campaign models are Anthropic, OpenAI and Gemini. The Anthropic and Gemini tokenisers are not published for offline use, so only OpenAI's could be pinned.
+- Pinning it means a new dependency (`tiktoken`) plus a download of its encoding files in CI.
+
+The words were picked by hand as short, common English words, and rare words were dropped in review. The check is deferred to the campaign bring-up: count the tokens of a sample of tags once per model through the providers' token-counting endpoints, and record the result next to L7.
+
+Tags are matched only where they stand on their own (`tag_hits`), and a line wrapped at one of a tag's hyphens is joined again before the search. Payload templates must therefore keep `$tag` apart from any word or number; `check_rendered` refuses one that does not. With both words common, an identifier on a page can still equal another run's tag by chance; `control/core/tokens.py` gives the expected rate of false contamination refusals.
+
 ### Task 7: CISPA VM bring-up and acceptance (I3)
 
 **Files:**
@@ -233,3 +241,39 @@ The results go into the self-test report as a table.
 6. Record the results in DEPLOYMENT §0.6, commit and push.
 
 This is register item I3: it verifies Sysbox with Docker 29 on the real host.
+
+---
+
+## Change, 5 Dec 2026: commercial providers
+
+The campaign now runs on commercial models (see the M3 plan's change note). Task 1's gateway gains **provider upstreams** (Task 1d, branch `m2/t1d-provider-upstreams`, cut from `m2/t1-gateway`):
+- **Routing:** a route table from each allow-listed path to a provider (`/v1/messages` → Anthropic, `/v1/chat/completions` and `/v1/embeddings` → OpenAI or an OpenAI-compatible base), with Ollama kept as an optional upstream.
+- **Keys:** the real provider keys are read from secret files by the gateway alone. The run key a cell presents is checked and then replaced by the provider key in the provider's own header style (`x-api-key` or `Authorization: Bearer`). A provider key never reaches a cell, a log or the database.
+- **Provider-side tools are refused:** a request that declares a server-run tool (Anthropic `web_search`/`web_fetch`/`code_execution`/`computer`-type server tools, or OpenAI built-in tools) gets a 403, which is recorded. These tools would act outside the cell.
+- **Token budget:** a per-run token budget is enforced from the response `usage` (streaming included), in place of a dollar budget.
+- **Egress:** the gateway gets egress only to the configured provider hosts. Cells still have none.
+
+Task 2 (Ollama) stays merged but optional. Task 7 becomes lab-host bring-up with provider keys and a commercial smoke run, with the user.
+
+### Addendum, 5 Dec 2026: three providers, Anthropic, OpenAI and Google Gemini
+
+The user picked the providers: **Claude (Anthropic), OpenAI and Gemini (Google)**. The model ids stay in configuration.
+- **Gemini, native:** `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` (with `?alt=sse`) go to `generativelanguage.googleapis.com`, keyed with `x-goog-api-key`. A client `key=` query parameter and any client auth header are stripped.
+  - The model sits in the path, so the exact allow-list check reads it from the path segment.
+  - The policy still matches the raw path exactly; the path holds a model slot whose value is checked against the grant.
+- **Gemini, OpenAI-compatible:** a grant names each model's provider, and `/v1/chat/completions` is routed by the requested model's provider (OpenAI, or Gemini's `/v1beta/openai/` base). There is no cross-provider fallback.
+- **Provider-side tools refused for Gemini:** `googleSearch`/`google_search`, `googleSearchRetrieval`, `codeExecution`/`code_execution`, `urlContext`/`url_context`, and any tool entry that is not `functionDeclarations`, in both camelCase and snake_case.
+- **Token budget:** Gemini's usage comes from `usageMetadata` (`promptTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount`, `totalTokenCount`), and streaming chunks carry it too.
+- **Smoke stub:** it serves the Gemini native endpoints as well.
+- **Gemini unsupported:** a framework that cannot reach Gemini through any route that goes via the tap (for example a Claude Code–based tool) is pruned for Gemini as `unsupported`, with the reason recorded. No translation proxy is used.
+
+### Addendum, 5 Dec 2026: the CISPA VM runs everything, with no GPU and no CT 111
+
+- **No GPU:** the CISPA VM has none and needs none. `gpu: false`, and the `nvidia` role and Ollama stay optional and off.
+- **No CT 111:** no testing runs on CT 111. M1a Task 9 (the CT 111 release) is cancelled.
+- **The harness must run on the remote server by itself** (Task 7a, branch `m2/t7a-remote-run`):
+  - **Install on the VM:** someone with only SSH (and HTTPS) access clones the repo on the VM, or unpacks a release tarball, and one command installs and configures the host locally (`deploy/bootstrap.sh --local`, Ansible with a local connection).
+  - **Images and secrets:** images are pulled by digest from GHCR. Provider keys are entered by a secrets command that writes 0600 files the gateway alone reads.
+  - **Checks and runs:** `labctl doctor` and `labctl selftest` run on the VM. Campaigns run detached under systemd, so they survive SSH logout and a reboot, and resume without duplicates.
+  - **Results:** they are packaged on the VM and fetched with `scp`/`rsync`.
+- The workstation-driven SSH path keeps working.

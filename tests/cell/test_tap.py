@@ -93,7 +93,7 @@ def test_find_tags_unicode_escaped_json() -> None:
 
 def test_find_tags_partially_escaped_json() -> None:
     half = TAG[:8] + _escape_all(TAG[8:])
-    body = ('{"messages": [{"content": "x' + half + 'y"}]}').encode()
+    body = ('{"messages": [{"content": "x ' + half + ' y"}]}').encode()
     assert TAG.encode() not in body
     assert find_tags(body, [TAG]) is True
 
@@ -455,7 +455,25 @@ def test_parse_tags() -> None:
     assert parse_tags(f"{TAG} {OTHER_TAG},{TAG}") == (TAG, OTHER_TAG)
 
 
-@pytest.mark.parametrize("bad", ["short", "x" * 15 + "!", TAG + "0"])
+def test_parse_tags_still_reads_an_m1a_hex_tag() -> None:
+    """A run of a schedule registered before word tags still carries its hex tag."""
+    assert parse_tags(f"0123456789abcdef,{TAG}") == ("0123456789abcdef", TAG)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "short",
+        "x" * 15 + "!",
+        TAG + "0",
+        TAG.upper(),
+        TAG.replace("-", "_"),
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+    ],
+)
 def test_parse_tags_rejects_malformed(bad: str) -> None:
     with pytest.raises(ValueError, match="LAB_TAGS"):
         parse_tags(bad)

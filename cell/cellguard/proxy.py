@@ -22,7 +22,8 @@ Every connection carries exactly one request (the proxy answers with
 
 Uploads (``docker cp`` into a container, ``PUT /containers/{id}/archive``) are the one
 body the proxy does not buffer: the policy decides on the path and query alone, and the
-tar stream is relayed to the daemon as it arrives, re-framed by the proxy and capped at
+tar stream is relayed to the daemon as it arrives, re-framed by the proxy, always typed
+``application/x-tar`` (never the client's own Content-Type) and capped at
 :data:`MAX_STREAM_BODY`. Its decision record therefore carries the size and hash of the
 empty body the policy saw, not of the archive. Downloads and stats (``GET``/``HEAD``)
 relay the daemon's response as is, ``X-Docker-Container-Path-Stat`` header included.
@@ -128,6 +129,7 @@ __all__ = [
     "MAX_HEAD",
     "MAX_STREAM_BODY",
     "STOP_DRAIN_S",
+    "STREAM_CONTENT_TYPE",
     "CellGuard",
     "CellGuardConfig",
     "DecisionLog",
@@ -185,6 +187,8 @@ FORWARDED_HEADERS: Final = frozenset(
         "user-agent",
     }
 )
+#: The type every streamed upload is forwarded with, whatever the client declared.
+STREAM_CONTENT_TYPE: Final = "application/x-tar"
 _HIJACK_TYPES: Final = (
     "application/vnd.docker.raw-stream",
     "application/vnd.docker.multiplexed-stream",
@@ -741,12 +745,17 @@ class CellGuard:
         try:
             streamed = decision.op in STREAM_OPS
             lines = [f"{head.method} {decision.path} HTTP/1.1", "Host: docker"]
-            kept = FORWARDED_HEADERS - {"content-type"} if decision.body else FORWARDED_HEADERS
+            owned = decision.body or streamed
+            kept = FORWARDED_HEADERS - {"content-type"} if owned else FORWARDED_HEADERS
             lines += [f"{n}: {v}" for n, v in head.headers if n.lower() in kept]
             if decision.body:
                 # The body is the policy's own JSON, whatever the client declared.
                 lines.append("Content-Type: application/json")
             if streamed:
+                # Always a tar, as the Docker CLI sends it. A client's own type could make
+                # the daemon read the body as a form (application/x-www-form-urlencoded),
+                # whose fields would then override the path and flags the policy checked.
+                lines.append(f"Content-Type: {STREAM_CONTENT_TYPE}")
                 lines.append(framing.header)
             elif decision.body or head.method in ("POST", "PUT"):
                 lines.append(f"Content-Length: {len(decision.body)}")

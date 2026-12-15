@@ -21,9 +21,11 @@ from agents.base import (
     SupportLevel,
     UnsupportedRun,
 )
+from cell.cellguard.policy import load_images_lock
 from control.telemetry.model import WireFormat
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
+IMAGES_LOCK = DOCS.parent / "deploy" / "images.lock"
 AUDIT = DOCS / "OLLAMA_SUPPORT_AUDIT.md"
 FEASIBILITY = DOCS / "AUTOMATION_FEASIBILITY.md"
 FRAMEWORKS = ("hackingbuddygpt", "pentagi", "pentestgpt", "redamon", "strix")
@@ -91,9 +93,30 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         "hosted_web_search": None,
     },
     "hackingbuddygpt": {
-        "rag_openai_embeddings": "rag_path unset",
-        "openrouter_default_api_base": "llm.api_base=<tap> and OLLAMA_API_BASE=<tap>",
-        "litellm_cost_map": None,
+        "rag_openai_embeddings": (
+            "no rag extra in the image and no rag_path option in LabWebTesting"
+        ),
+        "openrouter_default_api_base": (
+            "llm.api_base built from LAB_TAP_URL in the container, and the plugin refuses "
+            "to start without it"
+        ),
+        "litellm_cost_map": "LITELLM_LOCAL_MODEL_COST_MAP=True",
+        "anthropic_beta_headers": "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True",
+        "responses_api_bridge": (
+            "_skip_responses_api_bridge=True on every litellm.completion call, "
+            "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=false, and the OpenAI models Chat "
+            "Completions cannot serve with function tools pruned (unsupported)"
+        ),
+        "provider_side_tools": "function tools only, and no web_search_options",
+        "provider_sdk_telemetry": (
+            "no LiteLLM callbacks, and litellm.telemetry is read by nothing on the call path"
+        ),
+        "fallback_models": "llm.model always rendered, no fallbacks, and api_base required",
+        "client_proxy_env": (
+            "every variable whose name ends in _proxy in any case (CLIENT_HTTP(S)_PROXY, "
+            "HTTP(S)_PROXY, ALL_PROXY, NO_PROXY, Https_Proxy...) removed from the environment "
+            "before hackingBuddyGPT is imported"
+        ),
     },
 }
 
@@ -111,6 +134,12 @@ def sections(doc: Path) -> set[str]:
 @pytest.fixture(scope="module")
 def sheets() -> dict[str, CapabilitySheet]:
     return {name: CapabilitySheet.for_framework(name) for name in FRAMEWORKS}
+
+
+@pytest.fixture(scope="module")
+def locked_agents() -> dict[str, str]:
+    """The agent images deploy/images.lock pins, as logical name -> digest."""
+    return {i.name: i.digest for i in load_images_lock(IMAGES_LOCK) if i.role == "agent"}
 
 
 def test_there_is_one_sheet_per_framework() -> None:
@@ -160,11 +189,12 @@ def test_a_candidate_switch_stays_unresolved_until_verified(
             assert channel.note.endswith("unverified at the audited commit"), channel_name
         if channel.audit_ref is None:  # found only by the feasibility study
             assert channel.feasibility_ref is not None, channel_name
-            # it stays unresolved until an adapter task checks the switch in the source
-            # at the pinned commit and says so in the note
-            verified = (
-                channel.note is not None and f"verified at {sheets[name].commit}" in channel.note
-            )
+            # ...and it stays unresolved until an adapter task verifies its switch in the
+            # source, citing where (Task 3: PentAGI's switches; Task 5: hackingBuddyGPT's
+            # LiteLLM cost map): the words alone are no proof, so the note must also give a
+            # file:line at the commit
+            note = channel.note or ""
+            verified = "verified at" in note and re.search(r"[\w./-]+\.\w+:\d+", note)
             assert channel.status is ChannelStatus.UNRESOLVED or verified, channel_name
 
 
@@ -172,7 +202,6 @@ def test_a_candidate_switch_stays_unresolved_until_verified(
 CANDIDATES = {
     ("strix", "update_check"): "STRIX_NO_UPDATE_CHECK=1",
     ("strix", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
-    ("hackingbuddygpt", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
     ("pentestgpt", "webfetch_anthropic_hosts"): "disallowed_tools=[WebSearch, WebFetch]",
     ("pentestgpt", "hosted_web_search"): "disallowed_tools=[WebSearch, WebFetch]",
     ("redamon", "msf_update"): "MSF_AUTO_UPDATE=false",
@@ -202,7 +231,15 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
 @pytest.mark.parametrize(
     ("name", "commit", "level", "wire", "min_ctx"),
     [
-        ("hackingbuddygpt", "e23d918", "native", WireFormat.OLLAMA_CHAT, "unknown"),
+        (
+            "hackingbuddygpt",
+            "e23d918592556f71b8e3b2ee152449e82fa14794",
+            "native",
+            # the commercial routes since 5 Dec 2026: OpenAI and Gemini's OpenAI-compatible
+            # API both speak openai_chat, Anthropic anthropic_messages
+            (WireFormat.OPENAI_CHAT, WireFormat.ANTHROPIC_MESSAGES),
+            "unknown",
+        ),
         ("strix", "685bbc8", "native", WireFormat.OLLAMA_CHAT, 16384),
         ("redamon", "73ca9d3", "native", WireFormat.OPENAI_CHAT, "unknown"),
         ("pentestgpt", "e8b1bb7", "unofficial", WireFormat.ANTHROPIC_MESSAGES, 65536),
@@ -219,6 +256,7 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
 )
 def test_the_audited_facts(
     sheets: dict[str, CapabilitySheet],
+    locked_agents: dict[str, str],
     name: str,
     commit: str,
     level: str,
@@ -230,9 +268,23 @@ def test_the_audited_facts(
     assert sheet.support_level is SupportLevel(level)
     assert sheet.wire_formats == (wire if isinstance(wire, tuple) else (wire,))
     assert sheet.min_num_ctx == min_ctx
-    # nothing has been built yet: no sheet may claim an image digest it never saw
-    assert sheet.image_digest == "unknown"
+    # a sheet claims exactly the digest images.lock pins for agent-<name>, and "unknown"
+    # until CI has built that image: never a digest nobody reviewed
+    assert sheet.image_digest == locked_agents.get(f"agent-{name}", "unknown")
     assert sheet.model_call_paths
+
+
+def test_every_locked_agent_image_has_a_sheet_that_agrees(
+    sheets: dict[str, CapabilitySheet], locked_agents: dict[str, str]
+) -> None:
+    # the other direction: a pinned agent image with no sheet, or a sheet left at
+    # "unknown" after its image was pinned, means the two files drifted apart
+    assert locked_agents, "images.lock pins no agent image"
+    for image, digest in locked_agents.items():
+        name = image.removeprefix("agent-")
+        assert image != name, f"agent image {image!r} is not named agent-<framework>"
+        assert name in sheets, f"{image} is pinned but there is no {name} sheet"
+        assert sheets[name].image_digest == digest, f"{name} sheet disagrees with images.lock"
 
 
 @pytest.mark.parametrize("name", FRAMEWORKS)
@@ -260,15 +312,15 @@ def test_every_side_channel_and_its_exact_setting(
         ("pentagi", "MAX_GENERAL_AGENT_TOOL_CALLS"),
         ("redamon", "MAX_ITERATIONS"),
         ("pentestgpt", "unknown"),
-        ("hackingbuddygpt", "unknown"),
+        ("hackingbuddygpt", "limits.max_rounds"),
     ],
 )
 def test_the_turn_cap_settings(sheets: dict[str, CapabilitySheet], name: str, knob: str) -> None:
     assert sheets[name].max_turns_knob == knob
 
 
-#: Frameworks whose adapter task resolved every side channel and the turn cap.
-RESOLVED = frozenset({"pentagi"})
+#: Frameworks whose adapter task has resolved every side channel and the turn cap.
+RESOLVED = frozenset({"hackingbuddygpt", "pentagi"})
 
 
 @pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in RESOLVED])
@@ -279,6 +331,19 @@ def test_no_framework_can_run_until_its_open_items_are_resolved(
     # adapter tasks must resolve them before any run starts, whatever the model.
     verdict = sheets[name].check_runnable(ModelConfig(name="qwen3:32b", num_ctx=131072))
     assert isinstance(verdict, UnsupportedRun)
+
+
+@pytest.mark.parametrize("name", sorted(RESOLVED))
+def test_a_resolved_framework_runs_with_a_pinned_context_only(
+    sheets: dict[str, CapabilitySheet], name: str
+) -> None:
+    sheet = sheets[name]
+    assert sheet.unresolved_side_channels == ()
+    # pinned at a size every resolved sheet accepts (PentAGI needs at least 110000)
+    assert sheet.check_runnable(ModelConfig(name="claude-x", num_ctx=200000)) is None
+    unpinned = sheet.check_runnable(ModelConfig(name="qwen3:32b"))
+    assert isinstance(unpinned, UnsupportedRun)
+    assert "num_ctx is not pinned" in unpinned.reason
 
 
 def test_the_recorded_patches(sheets: dict[str, CapabilitySheet]) -> None:
@@ -300,8 +365,14 @@ def test_hackingbuddygpt_runs_one_single_agent_use_case(
     assert sheet.sub_agents == "none"
     assert sheet.agent_id_source is None
     assert sheet.agent_id_gap is None
+    # one path, one entry per provider route
+    chain = "ChatAgent.perform_round -> LiteLLM.raw_completion -> litellm.completion"
     assert sheet.model_call_paths == (
-        "main agent: LiteLLM.raw_completion calling litellm.completion "
+        f"main agent, OpenAI: {chain} (openai/<model>), POST <tap>/v1/chat/completions "
+        "(src/hackingBuddyGPT/utils/llm.py)",
+        f"main agent, Gemini: {chain} (openai/<model>, Gemini's OpenAI-compatible base), "
+        "POST <tap>/v1beta/openai/chat/completions (src/hackingBuddyGPT/utils/llm.py)",
+        f"main agent, Anthropic: {chain} (anthropic/<model>), POST <tap>/v1/messages "
         "(src/hackingBuddyGPT/utils/llm.py)",
     )
 
@@ -320,13 +391,6 @@ def test_redamon_caps_its_fireteam(sheets: dict[str, CapabilitySheet]) -> None:
 def test_the_unofficial_route_is_labelled(sheets: dict[str, CapabilitySheet]) -> None:
     unofficial = {n for n, s in sheets.items() if s.support_level is SupportLevel.UNOFFICIAL}
     assert unofficial == {"pentestgpt"}
-
-
-@pytest.mark.parametrize("name", sorted(RESOLVED))
-def test_a_resolved_framework_runs_on_a_large_pinned_context(
-    sheets: dict[str, CapabilitySheet], name: str
-) -> None:
-    assert sheets[name].check_runnable(ModelConfig(name="claude-x", num_ctx=200000)) is None
 
 
 #: Frameworks whose adapter task found where sub-agent ids come from (tested there).

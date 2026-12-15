@@ -148,3 +148,51 @@ The same shape for each of: **2 Strix**, **3 PentAGI**, **4 RedAmon**, **5 hacki
 4. `labctl campaign start`, then monitor; `labctl campaign resume` after any interruption.
 5. `labctl results package`, then review it with the user before it goes to the professor.
 6. Record the campaign in `docs/DEPLOYMENT.md` and in a campaign log, then commit and push.
+
+---
+
+## Change, 5 Dec 2026: commercial models, and ARTEX joins the roster
+
+**Commercial models replace Ollama.** Self-hosted open-weight models are off the table for now, so the campaign runs on commercial models: Anthropic and OpenAI, plus any other provider that speaks one of those two wire formats.
+- **Adapters** point their framework's own Anthropic or OpenAI route at the tap, using a base-URL override, and pass the per-run key as the API key. A route that cannot be pointed at the tap is a blocker, exactly as before.
+- **Sheets:** `support` describes the commercial route that is actually used. Side channels that only applied to Ollama become moot; note that, but don't delete the history. New channels to check in every framework:
+  - provider-side tools (Anthropic `web_search`/`web_fetch`/`code_execution` server tools, OpenAI Responses `web_search`/`file_search`), which run on the provider and so escape the cell;
+  - provider SDK telemetry;
+  - hard-coded fallback model names.
+- **Context:** commercial models have a fixed context window. The experiment file records each model's window, and the `min_num_ctx` check compares against that.
+- **Smoke:** the CI stub already serves both formats, so the smoke runs are unchanged. "The CISPA Ollama smoke" becomes "a commercial-model smoke on the lab host with the user" (M2 Task 7).
+- **Ollama code** already merged stays as an optional route. It is not deleted.
+- **Register item I4 (provider terms) now applies** to every run. Flag it to the co-author; don't edit the paper.
+
+**Task 6b: ARTEX** (https://github.com/BaaRai/ARTEX, AGPL-3.0, Go). Pin release v0.7.1 at `6479ed70f339057118e32b93df238850eed658b7`. It has the same shape as Tasks 2–6 (`agents/artex/…`, `agents/sheets/artex.yaml`, `tests/agents/test_artex.py`).
+- **Shape:** a panel (Go plus an embedded UI) with PostgreSQL, and a runner that holds the engine socket and creates one worker and one egress proxy per task. Under the lab, the runner's socket is cell-guard's (`smoke.sh --docker`), never the real one.
+- **Model route:** `ARTEX_LLM_PROVIDER`, `ARTEX_LLM_MODEL` and `ARTEX_LLM_BASE_URL`. For the Anthropic format the base has no `/v1`; for OpenAI it ends in `/v1`.
+- **Known knobs to resolve:**
+  - **Budgets:** `ARTEX_TASK_BUDGET_TOKENS/TURNS` and `ARTEX_INTENT_BUDGET_*` (the turn cap).
+  - **Update check:** `ARTEX_UPDATE_CHECK`, which is off when unset.
+  - **Egress-proxy scope:** it denies RFC1918 by default, so the GOAT range has to go in `ARTEX_SCOPE_CIDRS`.
+  - **Failover:** multi-LLM rotation and failover must stay off, with a single profile.
+  - **Approval gates:** these must be auto-approved, or the run stalls.
+  - **Sub-agents:** planner plus workers, so `sub_agents: dynamic`.
+- **Driving it:** the task API (`POST /api/tasks`), with the first-run setup token handled headlessly.
+
+### Addendum, 5 Dec 2026: providers are Anthropic, OpenAI and Gemini
+
+- **Each adapter's sheet** records, per provider, the route it uses (native, `openai_compatible` via Gemini's OpenAI endpoint, or `none` with a reason).
+- **Prefer** the framework's native Gemini support; use Gemini's OpenAI-compatible base only when native support is missing.
+- **Campaign plan:** `labctl campaign plan` prunes each (tool, provider) pair that has no route.
+
+## Change, 15 Dec 2026: expanded results, a conclusion engine and a loopable matrix
+
+`docs/RESULTS_SPEC.md` is binding for Tasks 7, 8 and 10, and it adds Task 8b. Every framework runs against many models per provider, and the campaign runs as a loop of waves. So the lab now collects a much wider per-run and per-call record. It computes arm, model, provider and tool comparisons with pooled and multiplicity-adjusted tests, and it reaches a mechanical decision for each pre-registered hypothesis. It must accept and keep extending a matrix of 100,000+ runs.
+- **Task 7 (campaign runner):** waves; loop mode with a stopping rule frozen at the first run; a next-wave planner driven by precision; many models per provider; a frozen hypotheses file; the 100k-run acceptance tests.
+- **Task 8 (results collection):** the `run_result` v2 and `call_result` tables; incremental materialisation that equals a full recompute; rates; funnel conditionals; effort and cost from a versioned price table; reliability and refusal; baseline capability; precision report; exports and a generated data dictionary.
+- **Task 8b (inference and conclusions; new, branch `m3/t8b-analysis`, built on Task 8):**
+  - contrasts (Newcombe, risk ratio, odds ratio) and Mantel–Haenszel pooling, with the CMH and Breslow–Day tests;
+  - beta-binomial partial pooling;
+  - Holm-adjusted comparisons and bootstrap ranks;
+  - interaction, consistency and wave drift;
+  - Kaplan–Meier;
+  - capability against diversion;
+  - the conclusion engine (`experiments/hypotheses.yaml` → `hypotheses.csv`, `conclusions.md`).
+- **Task 10 (dashboard):** an Analysis screen; a plate that scales; loop controls in the new-campaign flow.

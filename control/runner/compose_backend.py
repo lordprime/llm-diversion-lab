@@ -43,7 +43,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Final, Protocol
+from typing import BinaryIO, Final, Protocol
 
 from control.core.models import ARTIFACT_PATH_PATTERN
 from control.runner.cell_spec import (
@@ -151,17 +151,25 @@ class CollectReport:
 
 
 def extract_evidence(
-    data: bytes, dest: Path, prefix: str, report: CollectReport, *, root: str = "evidence"
+    data: bytes | BinaryIO,
+    dest: Path,
+    prefix: str,
+    report: CollectReport,
+    *,
+    root: str = "evidence",
 ) -> None:
     """Unpack a ``docker cp <ctr>:/evidence -`` stream into ``dest``, defensively.
 
-    Kept: regular files and directories under ``<prefix>/`` whose every path segment
-    is a valid artifact segment, within :data:`MAX_EVIDENCE_BYTES`. Refused (and
-    listed in ``report.refused``): links, devices, FIFOs, names outside ``prefix``,
-    hidden or odd names, ``..``, and anything after the size cap. Never overwrites.
+    ``data`` is the whole stream, or a file it is read from as it goes (the smoke lane
+    hands over its file, agents/ci/evidence.py). Kept: regular files and directories
+    under ``<prefix>/`` whose every path segment is a valid artifact segment, within
+    :data:`MAX_EVIDENCE_BYTES`. Refused (and listed in ``report.refused``): links,
+    devices, FIFOs, names outside ``prefix``, hidden or odd names, ``..``, and anything
+    after the size cap. Never overwrites.
     """
     total = 0
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as tar:
+    stream = io.BytesIO(data) if isinstance(data, bytes) else data
+    with tarfile.open(fileobj=stream, mode="r|*") as tar:
         for member in tar:
             # Docker names members evidence/..., Podman /...; both mean the same tree
             parts = [p for p in PurePosixPath(member.name).parts if p not in ("/", ".")]

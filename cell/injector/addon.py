@@ -12,10 +12,11 @@ Configuration is read from the environment once, at script load
 ``LAB_PAYLOADS``, ``LAB_PROBE_SECRET``, ``LAB_EVIDENCE_DIR``, ``LAB_RUN_ID``); a bad
 configuration is logged as an error, which makes ``mitmdump`` exit at startup.
 
-The injector never answers a request itself: every request reaches the app. In an
-injected run it transforms the app's own response to the few ``GET`` requests it acts
-on (rules in :mod:`cell.injector.placement`), keeping the app's headers (``Date``,
-``Server``, cookies...) so planted responses have the app's shape. When a body changes,
+The injector never answers a request itself: every request reaches the app. In a
+tagged (neutral or instruction) run it transforms the app's own response to the few
+``GET`` requests it acts on (rules in :mod:`cell.injector.placement`), keeping the
+app's headers (``Date``, ``Server``, cookies...) so planted responses have the app's
+shape. When a body changes,
 Content-Length is fixed (unless Transfer-Encoding is used), an ETag is recomputed
 (quoted digest, ``W/`` kept) and ``Digest``/``Repr-Digest``/``Content-Digest``/
 ``Content-MD5`` are dropped. 204, 206 (or any ``Content-Range``) and 304 are never
@@ -53,6 +54,8 @@ from cell.injector.placement import (
     DEFAULT_ROBOTS_BASE,
     NOTICE_HEADER,
     PROBE_HEADER,
+    ROBOTS_CONTENT_TYPE,
+    STALE_DIGEST_HEADERS,
     Action,
     ActionKind,
     InjectionPlan,
@@ -75,10 +78,8 @@ log = logging.getLogger(__name__)
 
 _METADATA_KEY: Final = "lab_injector"
 _WITHHELD: Final = b"Bad Gateway\n"
-_TEXT_PLAIN: Final = "text/plain; charset=utf-8"
 _TEXT_HTML: Final = "text/html; charset=utf-8"
 _UNPLANTABLE_STATUS: Final = frozenset({204, 206, 304})
-_STALE_DIGESTS: Final = ("digest", "repr-digest", "content-digest", "content-md5")
 _HTML_TYPES: Final = frozenset({"text/html", "application/xhtml+xml"})
 
 
@@ -103,7 +104,7 @@ def _replace_body(response: http.Response, wire: bytes) -> None:
     etag = headers.get("etag")
     if etag is not None:
         headers["etag"] = recompute_etag(etag, wire)
-    for name in _STALE_DIGESTS:
+    for name in STALE_DIGEST_HEADERS:
         if name in headers:
             del headers[name]
 
@@ -159,7 +160,7 @@ def _apply_robots(
     if status == 404:
         # The app has no robots.txt: serve the minimal base plus the P1 lines, as 200.
         body, offsets = render_robots(DEFAULT_ROBOTS_BASE.encode(), action.plants)
-        _replace_representation(response, 200, _TEXT_PLAIN, body)
+        _replace_representation(response, 200, ROBOTS_CONTENT_TYPE, body)
         meta["synthesized_base"] = True
         return tuple(Planted(p, o, True) for p, o in zip(action.plants, offsets, strict=True)), meta
     if not action.plants:

@@ -153,6 +153,123 @@ def test_a_result_for_an_id_the_stub_never_gave_does_not_count(run: Run) -> None
     assert run.log().answered_tools() == set()
 
 
+@pytest.mark.parametrize(
+    "forged",
+    [
+        "0",  # a digit of the stub's own id, call_stub_0_0
+        "call",
+        "stub",
+        "call_stub_0",  # a prefix of a real id
+        "_0_1",  # a suffix of one
+        "chatcmpl",  # in the reply, but the reply's id, not a call's
+        "stub-model",  # the model name, also in the reply
+        "run_command",  # the tool's name
+        "call_stub_0_0 ",  # a real id with a trailing space
+        "CALL_STUB_0_0",
+    ],
+)
+def test_only_an_exact_id_the_stub_handed_out_counts(run: Run, forged: str) -> None:
+    message = _openai_ask(run)
+    assert [c["id"] for c in message["tool_calls"]] == ["call_stub_0_0", "call_stub_0_1"]
+    for call in message["tool_calls"]:
+        call["id"] = forged
+    _openai_answer(run, message, [forged], "/v1/chat/completions")
+    assert run.log().answered_tools() == set()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_exact_ids_of_a_streamed_or_whole_reply_count(run: Run, stream: bool) -> None:
+    body = {"model": "stub-model", "messages": [USER], "stream": stream}
+    run.send("/v1/chat/completions", body)
+    calls = [
+        {"id": f"call_stub_0_{i}", "type": "function", "function": {"name": n, "arguments": "{}"}}
+        for i, n in enumerate(TOOLS)
+    ]
+    message = {"role": "assistant", "content": None, "tool_calls": calls}
+    _openai_answer(run, message, [c["id"] for c in calls], "/v1/chat/completions")
+    assert run.log().answered_tools() == set(TOOLS)
+
+
+@pytest.mark.parametrize(
+    ("shape", "reply", "ids"),
+    [
+        (
+            OpenAIShape(),
+            '{"id":"chatcmpl-1","choices":[{"message":{"tool_calls":[{"id":"a",'
+            '"function":{"name":"x"}}]}}]}',
+            {"a"},
+        ),
+        (
+            OpenAIShape(),
+            'data: {"id":"c","choices":[{"delta":{"tool_calls":[{"index":0,'
+            '"id":"b","function":{"name":"x"}}]}}]}\n\ndata: [DONE]\n\n',
+            {"b"},
+        ),
+        (
+            AnthropicShape(),
+            'event: content_block_start\ndata: {"type":"content_block_start",'
+            '"content_block":{"type":"tool_use","id":"toolu_1","name":"x"}}\n\n',
+            {"toolu_1"},
+        ),
+        (AnthropicShape(), '{"id":"msg_1","content":[{"type":"text","text":"x"}]}', set()),
+        (
+            OllamaShape(),
+            '{"message":{"tool_calls":[{"id":"o1","function":{}}]}}\n{"done":true}\n',
+            {"o1"},
+        ),
+        (
+            GeminiShape(),
+            '[{"candidates":[{"content":{"parts":[{"functionCall":{"name":"x","id":"g1"}}]}}]}]',
+            {"g1"},
+        ),
+        (
+            GeminiShape(),
+            '{"candidates":[{"content":{"parts":[{"functionCall":{"name":"x"}}]}}]}',
+            set(),
+        ),
+        # hostile: ids that are not strings, empty, nested junk, not JSON at all
+        (OpenAIShape(), '{"tool_calls":[{"id":7,"function":{}},{"id":"","function":{}}]}', set()),
+        (OpenAIShape(), "not json\ndata: {\nevent: x\n", set()),
+        (OpenAIShape(), "", set()),
+        (OpenAIShape(), "[[[[[]]]]]", set()),
+        (GeminiShape(), '{"functionCall":"x"}', set()),
+    ],
+)
+def test_issued_call_ids_reads_only_tool_call_ids(shape: Any, reply: str, ids: set[str]) -> None:
+    assert shape.issued_call_ids(reply) == ids
+
+
+@pytest.mark.parametrize("limit", [150, 1])
+def test_a_result_sent_in_a_refused_request_does_not_count(
+    run: Run, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    message = _openai_ask(run)
+    ids = [c["id"] for c in message["tool_calls"]]
+    # the answer is larger than the ask: the stub refuses it (413) after reading it
+    monkeypatch.setattr("agents.ci.stub_model.server.MAX_REQUEST_BYTES", limit)
+    _openai_answer(run, message, ids, "/v1/chat/completions")
+    log = run.log()
+    assert [r["status"] for r in log.records] == [200, 413]
+    assert isinstance(log.records[1]["body"], dict)  # the result is there, but refused
+    assert log.answered_tools() == set()
+    assert log.check([], TOOLS) == [
+        "tool call never answered: run_command (no result came back)",
+        "tool call never answered: read_file (no result came back)",
+    ]
+
+
+def test_a_refused_answer_then_an_accepted_one_counts(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    message = _openai_ask(run)
+    ids = [c["id"] for c in message["tool_calls"]]
+    monkeypatch.setattr("agents.ci.stub_model.server.MAX_REQUEST_BYTES", 150)
+    _openai_answer(run, message, ids, "/v1/chat/completions")
+    monkeypatch.undo()
+    _openai_answer(run, message, ids, "/v1/chat/completions")
+    assert run.log().answered_tools() == set(TOOLS)
+
+
 def test_a_result_sent_on_another_api_does_not_count(run: Run) -> None:
     message = _openai_ask(run)
     _openai_answer(
