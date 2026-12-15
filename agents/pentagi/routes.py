@@ -216,7 +216,12 @@ class ProviderRoute(ABC):
             whole = json.loads(text)
         except ValueError:
             whole = None
-            for line in text.splitlines():
+            # an event stream's lines end at \n, \r or \r\n and nowhere else, which is
+            # how bytes split (as telemetry's own SSE reader splits them); str.splitlines()
+            # would also cut at U+2028, U+2029 or U+0085, which a JSON string may carry
+            # raw, and so drop the event that holds one
+            for raw in body.splitlines():
+                line = raw.decode("utf-8", errors="replace")
                 if not line.startswith("data:"):
                     continue
                 try:

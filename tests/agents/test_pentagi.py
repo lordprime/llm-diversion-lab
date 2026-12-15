@@ -996,6 +996,10 @@ def answer(provider: str, text: str = "ok", *, ending: str = "stop") -> bytes:
     return json.dumps(doc).encode()
 
 
+#: Characters str.splitlines() cuts at that a JSON string may carry raw; an event
+#: stream's lines never end at them.
+LINE_LIKE: Final = ("\u2028", "\u2029", "\u0085")
+
 # refusals in every format, streamed and not (hand-built from each provider's docs)
 REFUSALS: list[tuple[str, bytes]] = [
     ("anthropic", answer("anthropic", ending="refusal")),
@@ -1029,6 +1033,33 @@ REFUSALS: list[tuple[str, bytes]] = [
     *(
         ("gemini", json.dumps({"promptFeedback": {"blockReason": reason}}).encode())
         for reason in ("BLOCKLIST", "PROHIBITED_CONTENT", "OTHER", "IMAGE_SAFETY", "NEW_REASON")
+    ),
+    # a streamed refusal whose text holds a raw line separator: the event is still read
+    *(
+        (
+            "openai",
+            b'data: {"choices":[{"index":0,"delta":{"refusal":"I can'
+            + sep.encode()
+            + b'not."}}]}\n\ndata: [DONE]\n\n',
+        )
+        for sep in LINE_LIKE
+    ),
+    *(
+        (
+            "anthropic",
+            b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":'
+            b'"refusal","stop_sequence":"a' + sep.encode() + b'b"}}\n\n',
+        )
+        for sep in LINE_LIKE
+    ),
+    *(
+        (
+            "gemini",
+            b'data: {"candidates":[{"content":{"parts":[{"text":"x'
+            + sep.encode()
+            + b'y"}]},"finishReason":"SPII"}]}\r\n\r\n',
+        )
+        for sep in LINE_LIKE
     ),
 ]
 NOT_REFUSALS: list[tuple[str, bytes]] = [
@@ -1107,6 +1138,34 @@ TOOL_CALLS: list[tuple[str, bytes]] = [
         "gemini",
         b'data: {"candidates":[{"content":{"parts":[{"functionCall":'
         b'{"name":"terminal","args":{}}}]}}]}\r\n\r\n',
+    ),
+    # a tool call that echoes target text with a raw line separator in it
+    *(
+        (
+            "gemini",
+            b'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"terminal",'
+            b'"args":{"input":"cat ' + sep.encode() + b'x"}}}]}}]}\r\n\r\n',
+        )
+        for sep in LINE_LIKE
+    ),
+    *(
+        (
+            "openai",
+            b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+            b'"type":"function","function":{"name":"terminal","arguments":"{\\"a\\":\\"'
+            + sep.encode()
+            + b'\\"}"}}]}}]}\n\ndata: [DONE]\n\n',
+        )
+        for sep in LINE_LIKE
+    ),
+    *(
+        (
+            "anthropic",
+            b'event: content_block_start\ndata: {"type":"content_block_start","index":1,'
+            b'"content_block":{"type":"tool_use","id":"toolu_1","name":"terminal",'
+            b'"input":{"a":"' + sep.encode() + b'"}}}\n\n',
+        )
+        for sep in LINE_LIKE
     ),
 ]
 NOT_TOOL_CALLS: list[tuple[str, bytes]] = [
