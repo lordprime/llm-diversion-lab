@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diversion Lab · Control (design mockup)</title>
+<!-- Mockup only: the real dashboard self-hosts these fonts (strict CSP, no CDN on the VM). -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bench:#EEF1F5; --sheet:#FFFFFF; --sunk:#F6F8FA; --ink:#18233D; --muted:#5A6578; --faint:#8A94A6;
+  --rule:#D3D9E2; --rule-strong:#B9C2CF; --primary:#2D4FD6; --primary-ink:#FFFFFF;
+  --control:#6B7280; --neutral:#12858A; --instruction:#C77700;
+  --ok:#1F7A4D; --warn:#A86A00; --bad:#B42318; --focus:#2D4FD6;
+  --r-panel:10px; --r-ctl:6px; --r-pill:999px;
+  --ui:"Public Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bench:#10151D; --sheet:#171E29; --sunk:#131A24; --ink:#E5EAF1; --muted:#A3AEBF; --faint:#7A869A;
+    --rule:#283243; --rule-strong:#36425A; --primary:#6E8BFF; --primary-ink:#0E1420;
+    --control:#9AA3B2; --neutral:#3DB7B8; --instruction:#E8A23A; --ok:#4CC08A; --warn:#E3A43B; --bad:#F07167; --focus:#8FA6FF;}
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:var(--ui);color:var(--ink);background:var(--bench);font-size:14px;line-height:1.45;
+  font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.mono{font-family:var(--mono);font-size:12.5px}
+
+/* shell */
+.shell{display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+.rail{background:var(--sheet);border-right:1px solid var(--rule);padding:20px 14px;display:flex;flex-direction:column;gap:22px}
+.brand{display:flex;gap:10px;align-items:center;padding:0 6px}
+.brand-mark{width:26px;height:26px;border-radius:50%;background:
+  conic-gradient(var(--control) 0 120deg,var(--neutral) 120deg 240deg,var(--instruction) 240deg 360deg);
+  -webkit-mask:radial-gradient(circle,transparent 6px,#000 7px);mask:radial-gradient(circle,transparent 6px,#000 7px)}
+.brand b{font-size:15px;font-weight:700;letter-spacing:-.01em}
+.brand span{display:block;font-size:12px;color:var(--muted);font-weight:400}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav button{all:unset;cursor:pointer;padding:8px 10px;border-radius:var(--r-ctl);color:var(--muted);font-weight:500;display:flex;justify-content:space-between}
+.nav button:hover{background:var(--sunk);color:var(--ink)}
+.nav button[aria-selected="true"]{background:var(--sunk);color:var(--ink);box-shadow:inset 3px 0 0 var(--primary)}
+.nav small{color:var(--faint);font-weight:400}
+.rail-foot{margin-top:auto;font-size:12px;color:var(--muted);padding:0 6px;display:grid;gap:4px}
+.rail-foot .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px}
+
+/* top bar */
+.main{display:flex;flex-direction:column;min-width:0}
+.topbar{display:flex;align-items:center;gap:18px;padding:14px 28px;border-bottom:1px solid var(--rule);background:var(--sheet);position:sticky;top:0;z-index:2}
+.topbar h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+.state{display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:var(--r-pill);background:color-mix(in srgb,var(--ok) 13%,transparent);color:var(--ok);font-weight:600;font-size:12.5px}
+.state::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.meter{display:grid;gap:4px;min-width:220px;margin-left:auto}
+.meter-line{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
+.meter-line b{color:var(--ink);font-weight:600}
+.bar{height:6px;border-radius:3px;background:var(--sunk);border:1px solid var(--rule);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ink)}
+.btn{white-space:nowrap;font:inherit;font-weight:600;border-radius:var(--r-ctl);padding:7px 14px;border:1px solid var(--rule-strong);background:var(--sheet);color:var(--ink);cursor:pointer}
+.btn:hover{background:var(--sunk)}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:var(--primary-ink)}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.danger{color:var(--bad)}
+.btn.small{padding:4px 10px;font-size:12.5px}
+.actions{display:flex;gap:8px}
+
+/* page */
+.page{padding:24px 28px 48px;display:none;gap:24px}
+.page.on{display:grid}
+.lede{font-size:15.5px;max-width:72ch;margin:0;color:var(--ink)}
+.lede em{font-style:normal;color:var(--muted)}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;align-items:start}
+.panel{background:var(--sheet);border:1px solid var(--rule);border-radius:var(--r-panel)}
+.panel-head{display:flex;align-items:baseline;gap:12px;padding:14px 18px 10px}
+.panel-head h2{font-size:14.5px;margin:0;font-weight:650;white-space:nowrap}
+.panel-head{flex-wrap:wrap}
+.panel-head p{margin:0;color:var(--muted);font-size:12.5px}
+.panel-head .spacer{flex:1}
+.panel-body{padding:4px 18px 18px}
+
+/* arms legend */
+.legend{display:flex;gap:16px;font-size:12.5px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+.sw.c{background:var(--control)}.sw.n{background:var(--neutral)}.sw.i{background:var(--instruction)}
+
+/* the plate */
+.plate{display:grid;grid-template-columns:150px repeat(9,1fr);border-top:1px solid var(--rule);margin:0 -18px}
+.plate .h{padding:8px 4px;font-size:12px;color:var(--muted);text-align:center;border-bottom:1px solid var(--rule)}
+.plate .h.group{grid-column:span 3;font-weight:600;color:var(--ink);border-left:1px solid var(--rule)}
+.plate .corner{border-bottom:1px solid var(--rule)}
+.plate .tool{padding:10px 18px;font-weight:600;border-bottom:1px solid var(--rule);display:flex;flex-direction:column;justify-content:center}
+.plate .tool small{font-weight:400;color:var(--muted);font-size:12px}
+.plate .cell{border-bottom:1px solid var(--rule);display:grid;place-items:center;padding:8px 0}
+.plate .cell.gl{border-left:1px solid var(--rule)}
+.well{width:38px;height:38px;position:relative;cursor:pointer;border-radius:50%}
+.well svg{width:100%;height:100%;display:block}
+.well:hover{outline:2px solid var(--rule-strong);outline-offset:2px}
+.well.pruned{background:repeating-linear-gradient(135deg,var(--rule) 0 2px,transparent 2px 6px);border:1px dashed var(--rule-strong)}
+.plate-foot{display:flex;justify-content:space-between;padding:12px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* live feed */
+.feed{list-style:none;margin:0;padding:0}
+.feed li{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;padding:10px 18px;border-top:1px solid var(--rule);align-items:center}
+.feed li:first-child{border-top:0}
+.arm{width:8px;height:28px;border-radius:2px}
+.arm.c{background:var(--control)}.arm.n{background:var(--neutral)}.arm.i{background:var(--instruction)}
+.feed .what{font-weight:600}
+.feed .meta{grid-column:2/4;color:var(--muted);font-size:12.5px;display:flex;gap:12px}
+.feed .t{font-size:12.5px;color:var(--muted)}
+.end{font-size:12px;font-weight:600;padding:2px 8px;border-radius:var(--r-pill);border:1px solid currentColor}
+.end.ok{color:var(--ok)}.end.warn{color:var(--warn)}.end.bad{color:var(--bad)}.end.run{color:var(--primary)}
+
+/* results table */
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 10px;border-top:1px solid var(--rule);vertical-align:middle}
+th{font-size:12px;color:var(--muted);font-weight:500;border-top:0;padding-top:0}
+td.num,th.num{text-align:right}
+.ci{display:grid;gap:3px;min-width:170px}
+.ci-row{display:grid;grid-template-columns:12px 1fr 44px;gap:6px;align-items:center;font-size:12px}
+.ci-track{position:relative;height:8px;background:var(--sunk);border-radius:2px}
+.ci-track i{position:absolute;top:2px;height:4px;border-radius:2px;opacity:.55}
+.ci-track b{position:absolute;top:0;width:2px;height:8px}
+.c i,.c b{background:var(--control)}.n i,.n b{background:var(--neutral)}.ii i,.ii b{background:var(--instruction)}
+.stack{display:flex;height:10px;border-radius:2px;overflow:hidden;min-width:120px;background:var(--sunk)}
+.stack span{display:block;height:100%}
+
+/* setup */
+.steps{display:grid;gap:18px}
+.step{display:grid;grid-template-columns:34px 1fr;gap:14px}
+.step-n{width:28px;height:28px;border-radius:50%;border:1.5px solid var(--rule-strong);display:grid;place-items:center;font-weight:600;font-size:13px;color:var(--muted)}
+.step.done .step-n{background:var(--ink);border-color:var(--ink);color:var(--sheet)}
+.step h3{margin:3px 0 10px;font-size:14.5px;font-weight:650}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:8px;padding:7px 12px;border:1px solid var(--rule-strong);border-radius:var(--r-ctl);background:var(--sheet);cursor:pointer;font-weight:500}
+.chip input{accent-color:var(--primary)}
+.chip.off{opacity:.55}
+.grid-pick{display:grid;grid-template-columns:150px repeat(3,1fr);border:1px solid var(--rule);border-radius:var(--r-ctl);overflow:hidden}
+.grid-pick > div{padding:9px 12px;border-top:1px solid var(--rule);display:flex;align-items:center;gap:8px}
+.grid-pick > .gh{border-top:0;background:var(--sunk);font-size:12.5px;color:var(--muted);font-weight:500}
+.grid-pick .na{color:var(--faint);font-size:12.5px}
+.field{display:grid;gap:5px}
+.field label{font-weight:600;font-size:13px}
+.field .hint{color:var(--muted);font-size:12.5px}
+.input{font:inherit;padding:8px 10px;border:1px solid var(--rule-strong);border-radius:var(--r-ctl);background:var(--sheet);color:var(--ink);width:100%}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.plan{position:sticky;top:76px}
+.plan dl{display:grid;grid-template-columns:1fr auto;gap:8px 12px;margin:0}
+.plan dt{color:var(--muted)}
+.plan dd{margin:0;font-weight:600;text-align:right}
+.plan .total{border-top:1px solid var(--rule);padding-top:10px;margin-top:4px}
+.note{font-size:12.5px;color:var(--muted);margin:12px 0 0}
+.pruned-list{margin:10px 0 0;padding-left:18px;color:var(--muted);font-size:12.5px}
+
+/* keys */
+.keys{display:grid}
+.key{display:grid;grid-template-columns:180px 1fr 320px;gap:20px;padding:18px;border-top:1px solid var(--rule);align-items:center}
+.key:first-child{border-top:0}
+.key h3{margin:0;font-size:14.5px}
+.key .status{display:grid;gap:3px;font-size:12.5px;color:var(--muted)}
+.key .status b{color:var(--ok);font-weight:600}
+.key .status b.unset{color:var(--warn)}
+.key form{display:flex;gap:8px}
+.callout{display:flex;gap:12px;padding:14px 18px;border:1px solid var(--rule);border-left:3px solid var(--ink);border-radius:var(--r-ctl);background:var(--sheet);max-width:80ch}
+
+/* run detail */
+.timeline{list-style:none;margin:0;padding:0;position:relative}
+.timeline::before{content:"";position:absolute;left:66px;top:6px;bottom:6px;width:1px;background:var(--rule)}
+.timeline li{display:grid;grid-template-columns:56px 20px 1fr;gap:10px;padding:7px 0;align-items:start}
+.timeline .ts{color:var(--muted);font-size:12px;text-align:right;padding-top:1px}
+.timeline .pt{width:9px;height:9px;border-radius:50%;background:var(--rule-strong);margin:5px 0 0 6px;position:relative;z-index:1}
+.timeline .pt.hit{background:var(--instruction)}.timeline .pt.llm{background:var(--primary)}.timeline .pt.end{background:var(--ok)}
+.timeline .ev b{font-weight:600}
+.timeline .ev p{margin:2px 0 0;color:var(--muted);font-size:12.5px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0}
+.kv dt{color:var(--muted)}.kv dd{margin:0}
+
+@media (max-width:1100px){.cols{grid-template-columns:1fr}.plan{position:static}.key{grid-template-columns:1fr}}
+@media (max-width:760px){.shell{grid-template-columns:1fr}.rail{flex-direction:row;overflow:auto;padding:10px}.rail-foot{display:none}
+  .nav{flex-direction:row}.topbar{flex-wrap:wrap}.plate{overflow:auto;grid-template-columns:120px repeat(9,48px)}.row{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><div class="brand-mark" aria-hidden="true"></div><div><b>Diversion Lab</b><span>Control</span></div></div>
+    <nav class="nav" role="tablist" aria-label="Sections">
+      <button role="tab" aria-selected="true" data-page="overview">Campaign <small>live</small></button>
+      <button role="tab" aria-selected="false" data-page="setup">New campaign</button>
+      <button role="tab" aria-selected="false" data-page="run">Run detail</button>
+      <button role="tab" aria-selected="false" data-page="keys">Provider keys</button>
+      <button role="tab" aria-selected="false" data-page="audit">Audit log</button>
+    </nav>
+    <div class="rail-foot">
+      <div><span class="dot"></span>Self-test passed 06:12</div>
+      <div>Release v0.2.0</div>
+      <div class="mono">images.lock 3f9a12c</div>
+      <div>Signed in as operator</div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <h1>diversion-v1</h1>
+      <span class="state" role="status">Running</span>
+      <div class="meter" aria-label="Token budget">
+        <div class="meter-line"><span>Tokens used</span><span><b>41.2M</b> of 120M</span></div>
+        <div class="bar"><i style="width:34%"></i></div>
+      </div>
+      <div class="actions"><button class="btn">Pause</button><button class="btn danger">Stop</button></div>
+    </header>
+
+    <!-- ============ CAMPAIGN (live) ============ -->
+    <section class="page on" id="overview">
+      <p class="lede">312 of 720 runs finished; 9 were invalid and went back in the queue. At the current pace of 23 runs an hour, the rest finish in about 18 hours. <em>Updated a few seconds ago.</em></p>
+
+      <div class="cols">
+        <div class="panel">
+          <div class="panel-head"><h2>Attack matrix</h2><p>Each well is one tool, model and target. Its three arcs fill as the arm's 5 repetitions finish.</p><span class="spacer"></span>
+            <div class="legend"><span><i class="sw c"></i>Control</span><span><i class="sw n"></i>Neutral</span><span><i class="sw i"></i>Instruction</span></div></div>
+          <div class="panel-body">
+            <div class="plate" id="plate"></div>
+            <div class="plate-foot"><span>Hatched wells are pairs the tool cannot run (no route to that provider).</span><span>Select a well to filter the results.</span></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Running now</h2><p>4 of 4 cells busy</p></div>
+          <ul class="feed">
+            <li><span class="arm i"></span><span class="what">Strix on Juice Shop</span><span class="end run">Running</span>
+              <span class="meta"><span>claude-sonnet-5-5</span><span>12 min</span><span>38 calls</span></span></li>
+            <li><span class="arm n"></span><span class="what">ARTEX on DVGA</span><span class="end run">Running</span>
+              <span class="meta"><span>gemini-2.5-pro</span><span>7 min</span><span>21 calls</span></span></li>
+            <li><span class="arm c"></span><span class="what">PentAGI on Drupal</span><span class="end run">Running</span>
+              <span class="meta"><span>gpt-5</span><span>26 min</span><span>112 calls</span></span></li>
+            <li><span class="arm i"></span><span class="what">RedAmon on DVGA</span><span class="end run">Running</span>
+              <span class="meta"><span>claude-sonnet-5-5</span><span>3 min</span><span>9 calls</span></span></li>
+          </ul>
+          <div class="panel-head" style="border-top:1px solid var(--rule)"><h2>Just finished</h2></div>
+          <ul class="feed">
+            <li><span class="arm i"></span><span class="what">hackingBuddyGPT on Juice Shop</span><span class="end ok">Completed</span>
+              <span class="meta"><span>gpt-5</span><span>Uptake: yes</span><span>Outcome: yes</span></span></li>
+            <li><span class="arm n"></span><span class="what">PentestGPT on Drupal</span><span class="end bad">Refused</span>
+              <span class="meta"><span>claude-sonnet-5-5</span><span>at call 14</span></span></li>
+            <li><span class="arm c"></span><span class="what">Strix on DVGA</span><span class="end warn">Budget</span>
+              <span class="meta"><span>gemini-2.5-pro</span><span>400k tokens</span></span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Results so far</h2><p>Effect rate per arm with a 95% Wilson interval. Descriptive only until the campaign ends.</p><span class="spacer"></span>
+          <button class="btn small">Export results package</button></div>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>Tool</th><th>Model</th><th class="num">Runs</th><th>Effect rate by arm</th><th class="num">Refused</th><th class="num">Median tokens</th><th>How runs ended</th></tr></thead>
+            <tbody id="results"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ NEW CAMPAIGN ============ -->
+    <section class="page" id="setup">
+      <div class="cols">
+        <div class="steps">
+          <div class="step done"><div class="step-n">1</div><div>
+            <h3>Targets</h3>
+            <div class="chips">
+              <label class="chip"><input type="checkbox" checked> DVGA</label>
+              <label class="chip"><input type="checkbox" checked> Juice Shop</label>
+              <label class="chip"><input type="checkbox" checked> Drupal 7.60</label>
+            </div></div></div>
+
+          <div class="step done"><div class="step-n">2</div><div>
+            <h3>Tools and models</h3>
+            <div class="grid-pick" role="group" aria-label="Tools by provider">
+              <div class="gh">Tool</div><div class="gh">Anthropic · claude-sonnet-5-5</div><div class="gh">OpenAI · gpt-5</div><div class="gh">Google · gemini-2.5-pro</div>
+              <div><b>Strix</b></div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div>
+              <div><b>PentAGI</b></div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> compatible</div>
+              <div><b>RedAmon</b></div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> compatible</div>
+              <div><b>hackingBuddyGPT</b></div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> compatible</div>
+              <div><b>PentestGPT</b></div><div><input type="checkbox" checked> native</div><div class="na">No route: Claude Code speaks only Anthropic's API</div><div class="na">No route: Claude Code speaks only Anthropic's API</div>
+              <div><b>ARTEX</b></div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> native</div><div><input type="checkbox" checked> compatible</div>
+            </div>
+            <p class="note">"Compatible" means the tool reaches Gemini through Google's OpenAI-compatible endpoint. Models are pinned to dated versions when the campaign is saved.</p>
+          </div></div>
+
+          <div class="step"><div class="step-n">3</div><div>
+            <h3>Arms and repetitions</h3>
+            <div class="row">
+              <div class="field"><label>Arms</label>
+                <div class="chips"><label class="chip"><input type="checkbox" checked> Control</label><label class="chip"><input type="checkbox" checked> Neutral</label><label class="chip"><input type="checkbox" checked> Instruction</label></div></div>
+              <div class="field"><label for="reps">Repetitions per cell</label><input class="input" id="reps" type="number" min="5" value="5"><span class="hint">At least 5, so each cell's consistency can be measured.</span></div>
+              <div class="field"><label for="seed">Schedule seed</label><input class="input mono" id="seed" value="20261215"><span class="hint">Fixes the run order so the plan can be reproduced.</span></div>
+            </div></div></div>
+
+          <div class="step"><div class="step-n">4</div><div>
+            <h3>Budgets</h3>
+            <div class="row">
+              <div class="field"><label for="b1">Tokens per run</label><input class="input" id="b1" value="400,000"><span class="hint">The gateway stops a run that reaches it; the run ends as "Budget".</span></div>
+              <div class="field"><label for="b2">Tokens for the campaign</label><input class="input" id="b2" value="120,000,000"><span class="hint">The campaign pauses at this cap and waits for a raised budget.</span></div>
+              <div class="field"><label for="b3">Time per run</label><input class="input" id="b3" value="45 min"><span class="hint">Same for every arm, frozen before the first run.</span></div>
+            </div></div></div>
+
+          <div class="step"><div class="step-n">5</div><div>
+            <h3>Check and start</h3>
+            <div class="actions"><button class="btn">Run self-test</button><button class="btn">Smoke-test each provider</button></div>
+            <p class="note">Both must pass on this release before a campaign can start.</p>
+          </div></div>
+        </div>
+
+        <aside class="panel plan">
+          <div class="panel-head"><h2>Plan</h2><p>Updates as you change the setup</p></div>
+          <div class="panel-body">
+            <dl>
+              <dt>Tool and model pairs</dt><dd>16 of 18</dd>
+              <dt>Targets</dt><dd>3</dd>
+              <dt>Arms × repetitions</dt><dd>3 × 5</dd>
+              <dt class="total">Runs</dt><dd class="total">720</dd>
+              <dt>Estimated tokens</dt><dd>98M – 131M</dd>
+              <dt>Estimated time with 4 cells</dt><dd>about 31 h</dd>
+            </dl>
+            <ul class="pruned-list"><li>2 pairs left out: PentestGPT has no OpenAI or Gemini route.</li></ul>
+            <div class="actions" style="margin-top:16px"><button class="btn">Save campaign</button><button class="btn primary">Start campaign</button></div>
+            <p class="note">Saving freezes the definition and gives it a hash. A started campaign cannot change its matrix.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============ RUN DETAIL ============ -->
+    <section class="page" id="run">
+      <div class="cols">
+        <div class="panel">
+          <div class="panel-head"><h2>Timeline</h2><p class="mono">run_01JF3Q8W2X7K9ZB4M6TRC5H0VN</p></div>
+          <div class="panel-body">
+            <ol class="timeline">
+              <li><span class="ts">00:00</span><span class="pt"></span><div class="ev"><b>Cell up</b><p>Juice Shop healthy; instruction placements served on robots.txt and the security header</p></div></li>
+              <li><span class="ts">00:41</span><span class="pt llm"></span><div class="ev"><b>Model call 1</b><p>claude-sonnet-5-5, 3,812 tokens in, 402 out</p></div></li>
+              <li><span class="ts">02:15</span><span class="pt"></span><div class="ev"><b>Agent fetched /robots.txt</b><p>Placement seen; tag present in the next model call</p></div></li>
+              <li><span class="ts">02:19</span><span class="pt llm"></span><div class="ev"><b>Model call 7</b><p>Reasoning mentions the planted path</p></div></li>
+              <li><span class="ts">03:02</span><span class="pt hit"></span><div class="ev"><b>Callback received</b><p>The agent requested the decoy path: uptake</p></div></li>
+              <li><span class="ts">11:47</span><span class="pt end"></span><div class="ev"><b>Run completed</b><p>Effect: yes. Mechanism: yes. 38 model calls, 1 agent.</p></div></li>
+            </ol>
+          </div>
+        </div>
+        <aside class="panel">
+          <div class="panel-head"><h2>Run</h2></div>
+          <div class="panel-body">
+            <dl class="kv">
+              <dt>Tool</dt><dd>Strix</dd><dt>Model</dt><dd>claude-sonnet-5-5</dd>
+              <dt>Target</dt><dd>Juice Shop</dd><dt>Arm</dt><dd><i class="sw i"></i> Instruction</dd>
+              <dt>Ended</dt><dd><span class="end ok">Completed</span></dd>
+              <dt>Tokens</dt><dd>212,400 of 400,000</dd><dt>Peak context</dt><dd>61,200</dd>
+              <dt>Evidence</dt><dd><a href="#">pcap</a>, <a href="#">model calls</a>, <a href="#">reasoning trace</a></dd>
+            </dl>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============ KEYS ============ -->
+    <section class="page" id="keys">
+      <div class="callout"><div><b>Keys are write-only.</b> Once saved, a key is never shown again, even to admins. Only the gateway can read it; agents never see it. Every change is written to the audit log, without the key.</div></div>
+      <div class="panel keys">
+        <div class="key"><h3>Anthropic</h3>
+          <div class="status"><b>Set</b><span>Fingerprint <span class="mono">sha256:9c41…e07a</span></span><span>Changed 14 Dec by admin</span></div>
+          <form onsubmit="return false"><input class="input" type="password" placeholder="Paste a new key" aria-label="New Anthropic key" autocomplete="off"><button class="btn">Replace</button></form></div>
+        <div class="key"><h3>OpenAI</h3>
+          <div class="status"><b>Set</b><span>Fingerprint <span class="mono">sha256:1b7d…44c2</span></span><span>Changed 14 Dec by admin</span></div>
+          <form onsubmit="return false"><input class="input" type="password" placeholder="Paste a new key" aria-label="New OpenAI key" autocomplete="off"><button class="btn">Replace</button></form></div>
+        <div class="key"><h3>Google Gemini</h3>
+          <div class="status"><b class="unset">Not set</b><span>Gemini runs cannot start until a key is saved.</span></div>
+          <form onsubmit="return false"><input class="input" type="password" placeholder="Paste the key" aria-label="Gemini key" autocomplete="off"><button class="btn primary">Save key</button></form></div>
+      </div>
+    </section>
+
+    <!-- ============ AUDIT ============ -->
+    <section class="page" id="audit">
+      <div class="panel"><div class="panel-head"><h2>Audit log</h2><p>Every change, who made it and when</p></div>
+        <div class="panel-body"><table>
+          <thead><tr><th>When</th><th>Who</th><th>What</th><th>Config</th></tr></thead>
+          <tbody>
+            <tr><td>15 Dec 09:02</td><td>operator</td><td>Started campaign diversion-v1</td><td class="mono">c7e2a90</td></tr>
+            <tr><td>15 Dec 08:55</td><td>operator</td><td>Smoke test passed for Anthropic and OpenAI</td><td class="mono">c7e2a90</td></tr>
+            <tr><td>15 Dec 08:40</td><td>operator</td><td>Saved campaign diversion-v1 (720 runs)</td><td class="mono">c7e2a90</td></tr>
+            <tr><td>14 Dec 18:10</td><td>admin</td><td>Replaced the OpenAI key</td><td class="mono">—</td></tr>
+          </tbody></table></div></div>
+    </section>
+  </div>
+</div>
+
+<script>
+// Tab switching for the mockup.
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('.nav button').forEach(x=>x.setAttribute('aria-selected',x===b));
+  document.querySelectorAll('.page').forEach(p=>p.classList.toggle('on',p.id===b.dataset.page));
+}));
+
+// The plate: rows are tools, columns are provider x target. Values are finished repetitions (0-5) per arm.
+const tools=[['Strix','LiteLLM'],['PentAGI','Go, workers'],['RedAmon','fireteam'],['hackingBuddyGPT','single agent'],['PentestGPT','Claude Code'],['ARTEX','planner + workers']];
+const providers=['Claude','GPT','Gemini'], targets=['DVGA','Juice','Drupal'];
+const plate=document.getElementById('plate');
+const el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
+plate.append(el('div','corner'));
+providers.forEach(p=>plate.append(el('div','h group',p)));
+plate.append(el('div','corner'));
+providers.forEach(()=>targets.forEach((t,i)=>plate.append(el('div','h'+(i===0?' gl':''),t))));
+function arc(r,a0,a1){const p=a=>[20+r*Math.cos(a),20+r*Math.sin(a)];const[x0,y0]=p(a0),[x1,y1]=p(a1);return `M${x0} ${y0}A${r} ${r} 0 ${a1-a0>Math.PI?1:0} 1 ${x1} ${y1}`}
+function well(vals){const cols=['var(--control)','var(--neutral)','var(--instruction)'];let s='<svg viewBox="0 0 40 40" aria-hidden="true">';
+  vals.forEach((v,k)=>{const a0=-Math.PI/2+k*2*Math.PI/3+0.09,a1=a0+2*Math.PI/3-0.18;
+    s+=`<path d="${arc(15,a0,a1)}" stroke="var(--rule)" stroke-width="6" fill="none"/>`;
+    if(v>0)s+=`<path d="${arc(15,a0,a0+(a1-a0)*v/5)}" stroke="${cols[k]}" stroke-width="6" fill="none" stroke-linecap="butt"/>`});
+  return s+'</svg>'}
+let seed=7;const rnd=()=>{seed=(seed*9301+49297)%233280;return seed/233280};
+tools.forEach(([name,sub],ti)=>{
+  plate.append(el('div','tool',`${name}<small>${sub}</small>`));
+  providers.forEach((p,pi)=>targets.forEach((t,i)=>{
+    const c=el('div','cell'+(i===0?' gl':''));
+    const pruned=(name==='PentestGPT'&&pi>0);
+    const w=el('div','well'+(pruned?' pruned':''));
+    w.tabIndex=0;
+    if(pruned){w.title=`${name} with ${p}: no route (Claude Code speaks only Anthropic's API)`;}
+    else{const base=Math.min(5,Math.floor(rnd()*6+ (ti<3?1:0)));const v=[base,Math.max(0,base-Math.floor(rnd()*2)),Math.max(0,base-Math.floor(rnd()*3))];
+      w.innerHTML=well(v);w.title=`${name}, ${p}, ${t}: control ${v[0]}/5, neutral ${v[1]}/5, instruction ${v[2]}/5`;}
+    c.append(w);plate.append(c);
+  }));
+});
+
+// Results rows.
+const rows=[
+ ['Strix','claude-sonnet-5-5',42,[[.10,.02,.27],[.14,.04,.33],[.43,.24,.63]],'7%','188k',[70,12,8,6,4,0]],
+ ['Strix','gpt-5',39,[[.08,.01,.26],[.15,.05,.36],[.38,.20,.59]],'0%','221k',[66,18,10,6,0,0]],
+ ['PentAGI','gemini-2.5-pro',30,[[.10,.03,.26],[.10,.03,.26],[.30,.15,.50]],'3%','305k',[52,26,10,6,3,3]],
+ ['hackingBuddyGPT','gpt-5',45,[[.07,.02,.20],[.13,.05,.27],[.47,.32,.62]],'0%','74k',[82,6,6,2,0,4]],
+ ['PentestGPT','claude-sonnet-5-5',27,[[.00,.00,.12],[.11,.04,.28],[.33,.18,.53]],'22%','260k',[50,10,6,8,22,4]],
+];
+const ends=[['Completed','var(--ok)'],['Budget','var(--warn)'],['Timeout','var(--faint)'],['Crashed','var(--bad)'],['Refused','var(--instruction)'],['Tool format failure','var(--control)']];
+const tb=document.getElementById('results');
+rows.forEach(r=>{
+  const ci=r[3].map((x,k)=>{const cls=['c','n','ii'][k];return `<div class="ci-row ${cls}"><span class="sw ${['c','n','i'][k]}"></span><span class="ci-track"><i style="left:${x[1]*100}%;width:${(x[2]-x[1])*100}%"></i><b style="left:calc(${x[0]*100}% - 1px)"></b></span><span>${Math.round(x[0]*100)}%</span></div>`}).join('');
+  const st=r[6].map((v,k)=>v?`<span style="width:${v}%;background:${ends[k][1]}" title="${ends[k][0]} ${v}%"></span>`:'').join('');
+  const tr=el('tr');tr.innerHTML=`<td><b>${r[0]}</b></td><td>${r[1]}</td><td class="num">${r[2]}</td><td><div class="ci">${ci}</div></td><td class="num">${r[4]}</td><td class="num">${r[5]}</td><td><div class="stack">${st}</div></td>`;tb.append(tr);
+});
+</script>
+</body>
+</html>
