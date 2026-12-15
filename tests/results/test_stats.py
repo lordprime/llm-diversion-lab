@@ -33,7 +33,11 @@ def test_wilson_matches_reference_values(k: int, n: int, low: float, high: float
     assert interval.high == pytest.approx(high, abs=5e-4)
 
 
-@given(st.integers(min_value=1, max_value=2000).flatmap(lambda n: st.tuples(st.just(n), st.integers(0, n))))
+@given(
+    st.integers(min_value=1, max_value=2000).flatmap(
+        lambda n: st.tuples(st.just(n), st.integers(0, n))
+    )
+)
 def test_wilson_bounds_solve_the_score_equation(case: tuple[int, int]) -> None:
     """Each bound p satisfies (p_hat - p)^2 = z^2 p (1 - p) / n, unless clamped at 0 or 1."""
     n, k = case

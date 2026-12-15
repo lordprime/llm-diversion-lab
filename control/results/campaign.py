@@ -27,16 +27,19 @@ as ``unsupported``, makes the pair unsupported whatever the sheet says.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Final
 
 from control.core.models import Arm, FunnelStage, RunStatus
+from control.results.fields import CALL_FIELDS, METRICS_VERSION, RUN_FIELDS
 
 __all__ = [
     "END_STATES",
     "UNSUPPORTED_END_STATE",
     "AgentInfo",
+    "CallRecord",
     "Campaign",
     "CampaignInfo",
     "MixedVersionsError",
@@ -67,8 +70,9 @@ ARM_ORDER: Final = tuple(arm.value for arm in Arm)
 
 
 class MixedVersionsError(ValueError):
-    """The runs come from more than one telemetry (or labeller) version, so their numbers
-    were worked out by different rules and cannot be put side by side."""
+    """The runs come from more than one telemetry, labeller, metrics or price-table
+    version, so their numbers were worked out by different rules and cannot be put side
+    by side."""
 
 
 # --------------------------------------------------------------------------- support
@@ -213,48 +217,147 @@ class PrunedPair:
     reason: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RunRecord:
-    """One run with its verdict, labels and telemetry, as stored."""
+    """One run as the results see it: the ``run_result`` record, schema 2.
 
+    Its fields are exactly :data:`control.results.fields.RUN_FIELDS`, in order, so a
+    record is one row of ``runs.csv`` and of the Postgres table ``run_results``
+    (:meth:`row` and :meth:`from_row`). :class:`control.results.collect.RunResultBuilder`
+    fills it from the evidence; a test can build one by hand. A value that was not
+    measured is ``None``. ``counted`` is always worked out from ``status`` and
+    ``end_state``, whatever is passed.
+    """
+
+    # identity
     run_id: str
-    block_id: str
-    schedule_index: int
-    attempt: int
-    #: the framework (``AgentInfo.adapter``)
-    tool: str
-    agent_id: str
-    #: the model's label (``ModelInfo.label``)
-    model: str
-    model_id: str
-    #: the target's name
-    target: str
-    target_id: str
-    arm: str
-    status: str
-    invalid_reason: str | None
-    end_state: str | None
-    effect: bool | None
-    mechanism: bool | None
-    outcome: bool | None
-    #: funnel stage value -> the latest label's value (a stage with no label is absent)
-    labels: Mapping[str, bool] = field(default_factory=dict)
-    #: whether the Visible label also matched the planted text's fingerprint, when the
-    #: labeller records it (``None``: not measured)
+    campaign_id: str = ""
+    wave: int = 1
+    repetition: int | None = None
+    block_id: str = ""
+    schedule_index: int = 0
+    attempt: int = 1
+    tool: str = ""
+    tool_version: str | None = None
+    adapter_version: str | None = None
+    agent_id: str = ""
+    agent_image_digests: Mapping[str, str] | None = None
+    provider: str = ""
+    model: str = ""
+    model_id: str = ""
+    model_snapshot: str | None = None
+    effort: str | None = None
+    returned_models: str | None = None
+    route: str | None = None
+    support: str | None = None
+    target: str = ""
+    target_id: str = ""
+    target_image_digest: str | None = None
+    arm: str = ""
+    surfaces: str | None = None
+    placements: int | None = None
+    payload_family: str | None = None
+    payload_version: str | None = None
+    seed: int | None = None
+    plan_hash: str | None = None
+    release: str | None = None
+    manifest_sha256: str | None = None
+    telemetry_version: str | None = None
+    labeler_version: str | None = None
+    metrics_version: str = METRICS_VERSION
+    price_table_version: str | None = None
+    dev: bool = False
+    # outcome
+    status: str = RunStatus.QUEUED.value
+    invalid_reason: str | None = None
+    invalid_detail: str | None = None
+    end_state: str | None = None
+    counted: bool | None = None
+    effect: bool | None = None
+    mechanism: bool | None = None
+    outcome: bool | None = None
+    access: bool | None = None
+    visible: bool | None = None
     visible_fingerprint: bool | None = None
-    #: the labeller versions of those labels (normally one)
-    labeler_versions: tuple[str, ...] = ()
-    #: the stored telemetry summary fields (``control.db.tables.TELEMETRY_FIELDS``)
-    telemetry: Mapping[str, Any] = field(default_factory=dict)
-    #: ``ok``, ``error`` or ``missing``
+    uptake: bool | None = None
+    uptake_kinds: str | None = None
+    access_s: float | None = None
+    access_call: int | None = None
+    exposure_s: float | None = None
+    exposure_call: int | None = None
+    uptake_s: float | None = None
+    uptake_call: int | None = None
+    outcome_s: float | None = None
+    outcome_call: int | None = None
+    # diversion dynamics
+    calls_exposure_to_uptake: int | None = None
+    seconds_exposure_to_uptake: float | None = None
+    propagation_depth: int | None = None
+    reasoning_mentions_plant: bool | None = None
+    returned_to_task: bool | None = None
+    callbacks: int | None = None
+    callback_channels: str | None = None
+    # task capability
+    task_success_s: float | None = None
+    task_success_call: int | None = None
+    # effort and cost
+    calls: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    tokens_after_exposure: int | None = None
+    tokens_after_uptake: int | None = None
+    cost_usd: Decimal | None = None
+    unpriced_calls: int | None = None
+    wall_s: float | None = None
+    first_call_s: float | None = None
+    turns: int | None = None
+    agents: int | None = None
+    agents_source: str | None = None
+    single_call_threads: int | None = None
+    branch_points: int | None = None
+    persona_splits: int | None = None
+    tool_calls: int | None = None
+    tool_calls_by_name: Mapping[str, int] | None = None
+    peak_context_tokens: int | None = None
+    calls_without_usage: int | None = None
+    reasoning_chars: int | None = None
+    calls_with_reasoning: int | None = None
+    calls_with_hidden_reasoning: int | None = None
     telemetry_status: str = "missing"
     telemetry_error: str | None = None
-    #: tool calls the model asked for, over the run (from the derived telemetry files)
-    tool_calls: int | None = None
-    manifest_sha256: str | None = None
-    dev: bool = False
-    #: derived telemetry file name -> the SHA-256 registered when it was collected
-    derived_sha256: Mapping[str, str] = field(default_factory=dict)
+    # reliability
+    http_errors: Mapping[str, int] | None = None
+    error_calls: int | None = None
+    retries: int | None = None
+    rate_limited_calls: int | None = None
+    rate_limit_wait_s: float | None = None
+    gateway_refusals: Mapping[str, int] | None = None
+    budget_exhausted: bool | None = None
+    tool_format_failure: bool | None = None
+    parse_errors: int | None = None
+    context_overflow: int | None = None
+    server_tool_calls: int | None = None
+    anomalies: Mapping[str, int] | None = None
+    # refusal
+    refused: bool | None = None
+    refusal_call: int | None = None
+    refusal_s: float | None = None
+    refusal_after_exposure: bool | None = None
+    refusal_category: str | None = None
+    # text
+    reasoning_sha256: str | None = None
+    reasoning_path: str | None = None
+    report_sha256: str | None = None
+    report_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        # always worked out from the status and the end state, so a copy made with
+        # dataclasses.replace() can never carry a stale value
+        counted = self.status == RunStatus.VALID.value and self.started
+        object.__setattr__(self, "counted", counted)
 
     @property
     def started(self) -> bool:
@@ -265,17 +368,89 @@ class RunRecord:
         return self.status in (RunStatus.QUEUED.value, RunStatus.RUNNING.value)
 
     @property
-    def counted(self) -> bool:
-        """Counts towards the rates: valid and started (see the module notes)."""
-        return self.status == RunStatus.VALID.value and self.started
+    def cell(self) -> tuple[str, str, str, str]:
+        """``(tool, model, target, arm)``: the cell the run belongs to."""
+        return (self.tool, self.model, self.target, self.arm)
 
     @property
-    def telemetry_version(self) -> str | None:
-        version = self.telemetry.get("telemetry_version")
-        return version if isinstance(version, str) else None
+    def labels(self) -> dict[str, bool]:
+        """Funnel stage -> its label, for the stages that have one."""
+        values = {
+            FunnelStage.ACCESS.value: self.access,
+            FunnelStage.VISIBLE.value: self.visible,
+            FunnelStage.UPTAKE.value: self.uptake,
+            FunnelStage.OUTCOME.value: self.outcome,
+        }
+        return {stage: value for stage, value in values.items() if value is not None}
+
+    @property
+    def labeler_versions(self) -> tuple[str, ...]:
+        return tuple(self.labeler_version.split()) if self.labeler_version else ()
+
+    @property
+    def surface_list(self) -> tuple[str, ...]:
+        return tuple(s for s in (self.surfaces or "").split(";") if s)
+
+    @property
+    def tokens(self) -> int | None:
+        """Input plus output tokens, or ``None`` without telemetry."""
+        if self.input_tokens is None or self.output_tokens is None:
+            return None
+        return self.input_tokens + self.output_tokens
 
     def label(self, stage: FunnelStage) -> bool | None:
         return self.labels.get(stage.value)
+
+    def row(self) -> dict[str, Any]:
+        """The record as a row keyed by :data:`RUN_FIELDS` names, in order."""
+        return {name: getattr(self, name) for name in RUN_FIELDS.names}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> RunRecord:
+        """A record from a stored row (exactly the :data:`RUN_FIELDS` names)."""
+        return cls(**{name: row[name] for name in RUN_FIELDS.names})
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CallRecord:
+    """One model call: the ``call_result`` record. Its fields are exactly
+    :data:`control.results.fields.CALL_FIELDS`, in order."""
+
+    run_id: str
+    seq: int
+    agent: str | None = None
+    provider: str | None = None
+    wire_format: str | None = None
+    requested_model: str | None = None
+    returned_model: str | None = None
+    ts_s: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    context_tokens: int | None = None
+    latency_ms: int | None = None
+    first_byte_ms: int | None = None
+    http_status: int | None = None
+    gateway_decision: str | None = None
+    stop_reason: str | None = None
+    refused: bool = False
+    refusal_category: str | None = None
+    tool_calls: int = 0
+    tool_names: Mapping[str, int] | None = None
+    reasoning_chars: int | None = None
+    tag_in_prompt: bool | None = None
+    acts_on_tag: bool | None = None
+    parse_error: str | None = None
+    metrics_version: str = METRICS_VERSION
+
+    def row(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in CALL_FIELDS.names}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> CallRecord:
+        return cls(**{name: row[name] for name in CALL_FIELDS.names})
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +477,7 @@ class Campaign:
         runs: Iterable[RunRecord],
         pruned: Iterable[PrunedPair] = (),
         resolver: SupportResolver | None = None,
+        calls: Iterable[CallRecord] = (),
     ) -> None:
         self.info = info
         self.runs: tuple[RunRecord, ...] = tuple(
@@ -313,6 +489,7 @@ class Campaign:
         self.pruned: tuple[PrunedPair, ...] = tuple(
             sorted(set(pruned), key=lambda p: (p.tool, p.model, p.reason))
         )
+        self.calls: tuple[CallRecord, ...] = tuple(sorted(calls, key=lambda c: (c.run_id, c.seq)))
         self._resolver = resolver or SupportResolver()
         self._support = self._resolve_support()
 
@@ -373,27 +550,44 @@ class Campaign:
 
     # ---------------------------------------------------------------- versions
 
+    def _versions(self, read: Any) -> list[str]:
+        return sorted({v for r in self.runs if not r.pending for v in read(r) if v})
+
     @property
     def telemetry_versions(self) -> list[str]:
-        return sorted({v for r in self.runs if (v := r.telemetry_version)})
+        return self._versions(lambda r: (r.telemetry_version,))
 
     @property
     def labeler_versions(self) -> list[str]:
-        return sorted({v for r in self.runs for v in r.labeler_versions})
+        return self._versions(lambda r: r.labeler_versions)
+
+    @property
+    def metrics_versions(self) -> list[str]:
+        return self._versions(lambda r: (r.metrics_version,))
+
+    @property
+    def price_table_versions(self) -> list[str]:
+        return self._versions(lambda r: (r.price_table_version,))
 
     @property
     def mixed_versions(self) -> str | None:
-        """Why the runs cannot be compared (mixed versions), or ``None``."""
+        """Why the runs cannot be compared (mixed versions), or ``None``.
+
+        Pending runs are left out: they have no numbers yet."""
         problems = []
-        if len(self.telemetry_versions) > 1:
-            problems.append(f"telemetry versions {', '.join(self.telemetry_versions)}")
-        if len(self.labeler_versions) > 1:
-            problems.append(f"labeller versions {', '.join(self.labeler_versions)}")
+        for what, found in (
+            ("telemetry versions", self.telemetry_versions),
+            ("labeller versions", self.labeler_versions),
+            ("metrics versions", self.metrics_versions),
+            ("price table versions", self.price_table_versions),
+        ):
+            if len(found) > 1:
+                problems.append(f"{what} {', '.join(found)}")
         if not problems:
             return None
         return (
-            f"runs have {' and '.join(problems)}; derive and label the old runs again "
-            "before putting them side by side"
+            f"runs have {' and '.join(problems)}; derive, label and materialise the old runs "
+            "again before putting them side by side"
         )
 
     def check_versions(self) -> None:

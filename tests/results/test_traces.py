@@ -145,7 +145,7 @@ def test_reasoning_rows_come_back_in_seq_order(tmp_path: Path) -> None:
 
 
 def test_missing_reasoning_is_an_error_with_a_reason(tmp_path: Path) -> None:
-    with pytest.raises(TraceError, match="no reasoning.jsonl"):
+    with pytest.raises(TraceError, match=r"no reasoning\.jsonl"):
         DerivedTelemetryFiles(tmp_path).reasoning(RUN)
 
 

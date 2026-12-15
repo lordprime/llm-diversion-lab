@@ -37,6 +37,7 @@ is a plain constraint change in a migration.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -46,6 +47,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Column,
     DateTime,
     Float,
     ForeignKey,
@@ -56,7 +58,9 @@ from sqlalchemy import (
     LargeBinary,
     MetaData,
     Numeric,
+    PrimaryKeyConstraint,
     String,
+    Table,
     Text,
     UniqueConstraint,
     func,
@@ -83,10 +87,14 @@ from control.core.models import (
     RunStatus,
     Surface,
 )
+from control.results.fields import CALL_FIELDS, RUN_FIELDS, FieldSet, Kind
 
 __all__ = [
+    "CALL_RESULTS",
+    "CELL_STATS",
     "EVENT_KEY",
     "EVENT_TABLES",
+    "RUN_RESULTS",
     "TELEMETRY_FIELDS",
     "Agent",
     "AgentEvent",
@@ -766,3 +774,71 @@ class GatewayGrant(Base):
     embeddings: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     expires_at: Mapped[datetime] = mapped_column(_TS)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
+
+
+# --------------------------------------------------------------------------- results
+
+
+#: The column type of each kind of result field.
+_RESULT_TYPES: Final[dict[Kind, Callable[[], Any]]] = {
+    Kind.TEXT: Text,
+    Kind.INT: BigInteger,
+    Kind.FLOAT: Float,
+    Kind.BOOL: Boolean,
+    Kind.DECIMAL: lambda: Numeric(20, 8),
+    Kind.JSON: JSONB,
+}
+
+
+def _result_columns(fields: FieldSet, required: tuple[str, ...]) -> list[Column[Any]]:
+    """One column per result field (:mod:`control.results.fields`), in its order.
+
+    The columns are the field list itself, so the stored rows, the exports and the data
+    dictionary can never disagree; migrations still spell every column out.
+    """
+    return [
+        Column(f.name, _RESULT_TYPES[f.kind](), nullable=f.name not in required) for f in fields
+    ]
+
+
+#: One run's ``run_result`` record (derived data: rebuilt from the evidence at any time).
+#: Written when the run is finished and labelled, and again when the metrics or the
+#: price table change (``control.results.materialise``).
+RUN_RESULTS: Final = Table(
+    "run_results",
+    Base.metadata,
+    *_result_columns(RUN_FIELDS, ("run_id", "campaign_id", "metrics_version")),
+    Column("materialised_at", _TS, nullable=False, server_default=func.now()),
+    PrimaryKeyConstraint("run_id"),
+    ForeignKeyConstraint(["run_id"], ["runs.run_id"]),
+    Index("ix_run_results_cell", "campaign_id", "tool", "model", "target", "arm"),
+)
+
+#: Each model call's ``call_result`` record; removed with its run's record.
+CALL_RESULTS: Final = Table(
+    "call_results",
+    Base.metadata,
+    *_result_columns(CALL_FIELDS, ("run_id", "seq", "metrics_version")),
+    PrimaryKeyConstraint("run_id", "seq"),
+    ForeignKeyConstraint(["run_id"], ["run_results.run_id"], ondelete="CASCADE"),
+)
+
+#: The materialised statistics of one cell: its row of ``cells.csv`` (``stats``), kept
+#: current as its runs finish. A full recompute from the evidence must give the same.
+CELL_STATS: Final = Table(
+    "cell_stats",
+    Base.metadata,
+    Column("campaign_id", _ID, nullable=False),
+    Column("tool", Text, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("target", Text, nullable=False),
+    Column("arm", Text, nullable=False),
+    Column("metrics_version", _VERSION, nullable=False),
+    Column("runs", BigInteger, nullable=False),
+    Column("counted", BigInteger, nullable=False),
+    Column("pending", BigInteger, nullable=False),
+    Column("stats", JSONB, nullable=False),
+    Column("updated_at", _TS, nullable=False, server_default=func.now()),
+    PrimaryKeyConstraint("campaign_id", "tool", "model", "target", "arm"),
+    ForeignKeyConstraint(["campaign_id"], ["experiments.experiment_id"]),
+)

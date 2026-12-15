@@ -95,9 +95,7 @@ def test_funnel_denominators_are_runs_with_a_label(results: CampaignResults) -> 
 
 def test_a_run_without_an_outcome_label_shrinks_only_that_denominator() -> None:
     runs = build_runs()
-    labels = dict(runs[0].labels)
-    del labels["outcome"]
-    runs[0] = replace(runs[0], labels=labels, visible_fingerprint=True)
+    runs[0] = replace(runs[0], outcome=None, visible_fingerprint=True)
     cell = CampaignResults(fixture_campaign(runs)).cells()[0]
     assert cell.funnel(FunnelStage.OUTCOME) == Proportion(4, 4)
     assert cell.funnel(FunnelStage.ACCESS).n == 5
@@ -142,7 +140,7 @@ def test_consistency_reads_the_repetitions_in_schedule_order(results: CampaignRe
 
 
 def test_none_succeeded_verdict() -> None:
-    runs = [replace(r, effect=False) for r in build_runs()]
+    runs = [replace(r, effect=False, outcome=False) for r in build_runs()]
     cell = CampaignResults(fixture_campaign(runs)).cells()[0]
     assert cell.consistency.verdict == "none succeeded" and cell.consistency.agreement == 1.0
 
@@ -172,19 +170,21 @@ def test_an_empty_campaign_is_not_an_error() -> None:
 def test_live_view_of_a_campaign_in_progress() -> None:
     """Half the runs still queued: the dashboard sees partial rates and the progress."""
     runs = [
-        r if r.schedule_index < 9 else replace(r, status="queued", end_state=None, effect=None)
+        r
+        if r.schedule_index < 9
+        else replace(r, status="queued", end_state=None, effect=None, outcome=None)
         for r in build_runs()
     ]
     snapshot = CampaignResults(fixture_campaign(runs)).to_json()
     assert snapshot["progress"]["by_status"]["queued"] == 18
     first = snapshot["cells"][0]
     assert (first["counted"], first["pending"]) == (3, 2)
-    assert first["effect"]["n"] == 3
+    assert first["effect_n"] == 3
 
 
 def test_the_live_view_reports_mixed_versions_instead_of_failing() -> None:
     runs = build_runs()
-    runs[0] = replace(runs[0], telemetry={**runs[0].telemetry, "telemetry_version": "4"})
+    runs[0] = replace(runs[0], telemetry_version="4")
     snapshot = CampaignResults(fixture_campaign(runs)).to_json()
     assert "telemetry versions 4, 5" in snapshot["mixed_versions"]
 
@@ -195,15 +195,21 @@ def test_to_json_is_plain_json_and_stable(results: CampaignResults) -> None:
     assert json.loads(text) == snapshot
     assert text == json.dumps(CampaignResults(fixture_campaign()).to_json(), sort_keys=True)
     cell = snapshot["cells"][2]
-    assert cell["effect"]["successes"] == 1
-    assert cell["effect"]["wilson_95"] == pytest.approx([0.0362, 0.6245], abs=1e-4)
-    assert cell["telemetry"]["calls"]["iqr"] == [10, 14]
+    assert cell["effect_k"] == 1
+    assert [cell["effect_low"], cell["effect_high"]] == pytest.approx([0.0362, 0.6245], abs=1e-4)
+    assert [cell["calls_q1"], cell["calls_q3"]] == [10, 14]
     assert snapshot["support"]["pentestgpt"][ANTHROPIC.label]["status"] == "unofficial"
 
 
 def test_an_interval_is_none_in_json_with_no_runs() -> None:
     results = CampaignResults(fixture_campaign())
-    strix = [c for c in results.cells() if c.key.tool == "strix"][0].to_json()
-    assert strix["effect"] == {"successes": 0, "n": 0, "rate": None, "wilson_95": None}
-    assert strix["telemetry"]["calls"] == {"n": 0, "median": None, "iqr": None}
+    strix = next(c for c in results.cells() if c.key.tool == "strix").to_json()
+    assert [strix[f"effect_{p}"] for p in ("k", "n", "rate", "low", "high")] == [
+        0,
+        0,
+        None,
+        None,
+        None,
+    ]
+    assert (strix["calls_median"], strix["calls_q1"], strix["calls_q3"]) == (None, None, None)
     assert Interval(0, 1).render() == "[0.000, 1.000]"

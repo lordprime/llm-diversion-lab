@@ -1,5 +1,9 @@
-"""The two small statistics the results use: a proportion with its Wilson interval, and
-the median and quartiles of a set of counts.
+"""The small statistics every results table uses: a proportion with its Wilson interval
+(and how many more runs would narrow it to a target), and the median and quartiles of
+a set of measurements.
+
+These types are the stable interface the inference layer (Task 8b) and the dashboard
+build on: :class:`Interval`, :class:`Proportion` and :class:`Spread`.
 
 Both are plain arithmetic with no randomness and no third-party library, so the same
 runs always print the same numbers, and both say "nothing to show" (``None``) rather
@@ -23,6 +27,10 @@ Z_95: Final = 1.959963984540054
 class Interval:
     low: float
     high: float
+
+    @property
+    def half_width(self) -> float:
+        return (self.high - self.low) / 2
 
     def render(self, digits: int = 3) -> str:
         return f"[{self.low:.{digits}f}, {self.high:.{digits}f}]"
@@ -60,6 +68,25 @@ class Proportion:
         high = 1.0 if self.successes == n else min(1.0, centre + half)
         return Interval(low, high)
 
+    def half_width(self, z: float = Z_95) -> float | None:
+        """Half the width of the Wilson interval (``None`` with no runs)."""
+        interval = self.wilson(z)
+        return None if interval is None else interval.half_width
+
+    @staticmethod
+    def wilson_half_width(p: float, n: int, z: float = Z_95) -> float:
+        """The Wilson half-width ``n`` runs would give at the rate ``p``.
+
+        Used to plan: how many runs a cell needs before its interval is narrow
+        enough, if the rate stays where it is now.
+        """
+        if n <= 0:
+            raise ValueError(f"no half-width for {n} runs")
+        if not 0 <= p <= 1:
+            raise ValueError(f"rate {p} is outside [0, 1]")
+        z2 = z * z
+        return z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n)
+
     def render_count(self) -> str:
         """``k/n``, or ``-`` with no runs."""
         return "-" if self.n == 0 else f"{self.successes}/{self.n}"
@@ -81,12 +108,12 @@ class Spread:
     and R call type 7), so a single value is its own median and quartiles.
     """
 
-    values: tuple[int, ...]
+    values: tuple[float, ...]
 
     @classmethod
-    def of(cls, values: Iterable[int | None]) -> Spread:
+    def of(cls, values: Iterable[float | None]) -> Spread:
         """The spread of the values that are present (``None`` means not measured)."""
-        return cls(tuple(sorted(v for v in values if v is not None)))
+        return cls(tuple(sorted(float(v) for v in values if v is not None)))
 
     @property
     def n(self) -> int:

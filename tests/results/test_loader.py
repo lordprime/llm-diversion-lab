@@ -67,9 +67,7 @@ class SeededCampaign:
                 )
             )
         effects = [True, False, True, True, True]
-        self.hbg_runs = [
-            self._valid_run(i, effect=e, calls=10 + i) for i, e in enumerate(effects)
-        ]
+        self.hbg_runs = [self._valid_run(i, effect=e, calls=10 + i) for i, e in enumerate(effects)]
         self.pgpt_run = self._valid_run(5, effect=False, calls=3, agent_id=self.pgpt_agent)
         self.queued_run = add_run(engine, self.ids, schedule_index=6, arm=Arm.INSTRUCTION)
 
@@ -312,7 +310,9 @@ def test_labctl_runs_dir_override(
 def test_labctl_refuses_an_unknown_campaign_and_a_full_folder(
     lab: SeededCampaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rc, _, err = _run(capsys, "results", "package", "--campaign", "exp_nope", "--out", str(tmp_path))
+    rc, _, err = _run(
+        capsys, "results", "package", "--campaign", "exp_nope", "--out", str(tmp_path)
+    )
     assert rc == 1 and "no such campaign: exp_nope" in err
     (tmp_path / "full").mkdir()
     (tmp_path / "full" / "x").write_text("x")

@@ -20,6 +20,7 @@ from control.core.models import Arm, EventKind, InvalidReason
 from control.db import tables as t
 from control.db.engine import create_db_engine, session_scope
 from control.db.tables import Base
+from control.results.fields import CALL_FIELDS, RUN_FIELDS
 from tests.conftest import _libpq_url, alembic_config
 from tests.db.test_repo import add_run, seed_experiment
 
@@ -45,6 +46,9 @@ EXPECTED_TABLES = {
     "rejected_batches",
     "run_telemetry",
     "gateway_grants",
+    "run_results",
+    "call_results",
+    "cell_stats",
 }
 
 EVENT_TABLES = {
@@ -93,7 +97,7 @@ def _tables(url: str) -> set[str]:
 
 #: The migration chain from base to head: one line, no branches, each revision on its
 #: predecessor (the gateway's grants came last, as 0012, after the three arms).
-EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 13)]
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 14)]
 
 
 def test_the_migrations_form_one_linear_chain() -> None:
@@ -340,11 +344,12 @@ CHAIN_MARKS = {
     "0010": ("run_telemetry", None),
     "0011": ("runs", "block_id"),
     "0012": ("gateway_grants", None),
+    "0013": ("run_results", None),
 }
 
 
 def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
-    """0012 -> 0007 one step at a time, then back up: each step adds or removes only
+    """0013 -> 0007 one step at a time, then back up: each step adds or removes only
     its own change, and the database reports exactly the revision it is at."""
     cfg = alembic_config(db_url)
     order = list(CHAIN_MARKS)
@@ -366,7 +371,7 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         assert ("pair_id" in _columns(db_url)) is (revision < "0011")
 
     command.upgrade(cfg, "head")
-    assert_at("0012")
+    assert_at("0013")
     for revision in reversed(["0007", *order[:-1]]):
         command.downgrade(cfg, "-1")
         assert_at(revision)
@@ -380,7 +385,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     refused, and the database stays where it was."""
     cfg = alembic_config(db_url)
     command.upgrade(cfg, "head")
-    for target in ("0013", "0012a", "12", "'; DROP TABLE runs; --"):
+    for target in ("0014", "0013a", "13", "'; DROP TABLE runs; --"):
         with pytest.raises(CommandError):
             command.upgrade(cfg, target)
         with pytest.raises(CommandError):
@@ -388,7 +393,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     with pytest.raises(CommandError):
         command.upgrade(cfg, "+1")
     with pytest.raises(CommandError):
-        command.downgrade(cfg, "-13")
+        command.downgrade(cfg, "-14")
     assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
 
 
@@ -532,3 +537,24 @@ def _columns(url: str, table: str = "runs") -> set[str]:
         return {c["name"] for c in inspect(eng).get_columns(table)}
     finally:
         eng.dispose()
+
+
+# --------------------------------------------------------------------------- results (0013)
+
+
+def test_the_results_tables_hold_exactly_the_result_fields(db_url: str) -> None:
+    """The migrated columns are the field lists, plus the bookkeeping ones."""
+    command.upgrade(alembic_config(db_url), "head")
+    assert _columns(db_url, "run_results") == {*RUN_FIELDS.names, "materialised_at"}
+    assert _columns(db_url, "call_results") == set(CALL_FIELDS.names)
+
+
+def test_the_results_migration_downgrades_to_its_parent(db_url: str) -> None:
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0012")
+    tables = _tables(db_url)
+    assert not tables & {"run_results", "call_results", "cell_stats"}
+    assert "gateway_grants" in tables
+    command.upgrade(cfg, "head")
+    assert {"run_results", "call_results", "cell_stats"} <= _tables(db_url)
