@@ -66,6 +66,7 @@ from control.core.ids import new_id
 from control.core.models import AgentEventType
 from control.runner.cell_spec import AgentSpec
 from control.telemetry.extract import load_calls
+from control.telemetry.model import WireFormat
 from control.telemetry.wire import GeminiGenerateParser, parse_call
 
 HERE = Path(__file__).resolve()
@@ -136,7 +137,8 @@ def test_the_sheet_is_resolved_and_a_large_context_window_may_run(
     assert sheet.agent_id_source is not None and "msgchains" in sheet.agent_id_source
     assert sheet.agent_id_gap is None
     assert sheet.sub_agents == "dynamic"
-    assert set(sheet.wire_formats) == {r.wire_format for r in ProviderRoute.ALL} - {None}
+    assert set(sheet.wire_formats) == {r.wire_format for r in ProviderRoute.ALL}
+    assert None not in {r.wire_format for r in ProviderRoute.ALL}
 
 
 @pytest.mark.parametrize("num_ctx", [None, 1, 32768, 109999])
@@ -2803,7 +2805,8 @@ def a_recorded_run(evidence: Path, provider: str) -> dict[int, str]:
     return expected
 
 
-PARSED = ["anthropic", "openai"]
+#: Every provider route: telemetry reads Gemini's generateContent too.
+PARSED = PROVIDERS
 
 
 @pytest.mark.parametrize("provider", PARSED)
@@ -2818,11 +2821,30 @@ def test_agent_ids_place_every_call_of_a_recorded_run(
     assert all(ids.values())
 
 
-def test_gemini_calls_give_no_ids_until_telemetry_reads_them(
-    adapter: PentagiAdapter, tmp_path: Path
-) -> None:
-    a_recorded_run(tmp_path, "gemini")
-    assert adapter.agent_ids(run_for("gemini"), tmp_path) is None
+def test_gemini_calls_get_ids_streamed_or_not(adapter: PentagiAdapter, tmp_path: Path) -> None:
+    expected = a_recorded_run(tmp_path, "gemini")
+    tap = TapWriter(tmp_path, "gemini")
+    tap.seq = len(expected)
+    streamed = chat_request("gemini", SYSTEMS["primary"], ("user", "Subtask 1: scan the target"))
+    seq = tap.call(chat_path("gemini", stream=True), streamed)
+    ids = adapter.agent_ids(run_for("gemini"), tmp_path)
+    assert ids == {**expected, seq: "primary_agent:2"}
+    assert all(c.format is WireFormat.GEMINI_GENERATE for c in load_calls(tmp_path))
+
+
+def test_the_gemini_opening_is_read_like_a_real_call() -> None:
+    route = ROUTE["gemini"]
+    opening = route.opening("sys", ["Scan it.", "", "Use nmap."])
+    assert opening is not None
+    path, body = opening
+    real = json.dumps(chat_request("gemini", "sys", ("user", ["Scan it.", "Use nmap."]))).encode()
+    mine = parse_call(path, body, None, None)
+    theirs = parse_call(chat_path("gemini"), real, None, None)
+    assert mine.format is WireFormat.GEMINI_GENERATE and mine.thread_key
+    assert mine.thread_key == theirs.thread_key and mine.system_sha256 == theirs.system_sha256
+    # no system prompt: no systemInstruction, as langchaingo sends it
+    bare = route.opening(None, ["hi"])
+    assert bare is not None and b"systemInstruction" not in bare[1]
 
 
 def test_calls_of_another_provider_give_no_ids(adapter: PentagiAdapter, tmp_path: Path) -> None:

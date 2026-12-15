@@ -243,13 +243,12 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
         ("strix", "685bbc8", "native", WireFormat.OLLAMA_CHAT, 16384),
         ("redamon", "73ca9d3", "native", WireFormat.OPENAI_CHAT, "unknown"),
         ("pentestgpt", "e8b1bb7", "unofficial", WireFormat.ANTHROPIC_MESSAGES, 65536),
-        # PentAGI's commercial routes (M3 Task 3): Anthropic and OpenAI natively; its
-        # Gemini route has no telemetry wire format yet
+        # PentAGI's commercial routes (M3 Task 3), each on its provider's native API
         (
             "pentagi",
             "b611fbe",
             "native",
-            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT),
+            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT, WireFormat.GEMINI_GENERATE),
             110000,
         ),
     ],

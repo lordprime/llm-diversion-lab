@@ -531,8 +531,8 @@ class GeminiRoute(ProviderRoute):
     url_var = "GEMINI_SERVER_URL"
     url_suffix = ""
     gateway_key_env = "GEMINI_API_KEY"
-    #: telemetry has no parser for generateContent yet (see the M3 Task 3 report)
-    wire_format = None
+    #: telemetry reads generateContent and streamGenerateContent natively
+    wire_format = WireFormat.GEMINI_GENERATE
     ROLE_OPTIONS: ClassVar[Mapping[str, Mapping[str, Any]]] = {
         role: _role(max_tokens, temperature=1.0, topP=0.95, **extra)
         for role, max_tokens, extra in (
@@ -646,7 +646,16 @@ class GeminiRoute(ProviderRoute):
         return self._one_answer(count, "generationConfig.candidateCount")
 
     def opening(self, system: str | None, first: Sequence[str]) -> tuple[str, bytes] | None:
-        return None
+        """generateContent's body as langchaingo builds it (llms/googleai/googleai.go:
+        301-318, 737-760): the system message becomes ``systemInstruction`` and the
+        first human message ``contents[0]`` with role ``user``, one text part each.
+        Empty text parts are left out, as convertParts leaves them out (googleai.go:
+        659-665). The model sits in the path, which telemetry's parser needs too."""
+        parts = [{"text": part} for part in first if part]
+        doc: dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
+        if system:
+            doc["systemInstruction"] = {"role": "system", "parts": [{"text": system}]}
+        return "/v1beta/models/pentagi-chain:generateContent", json.dumps(doc).encode("utf-8")
 
 
 ProviderRoute.ALL = (AnthropicRoute(), OpenAIRoute(), GeminiRoute())

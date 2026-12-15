@@ -27,8 +27,8 @@ commit: b611fbe # the full SHA is in agents/pentagi/source.yaml
 image_digest: unknown # set once CI builds the PentAGI agent image
 use_case: "one headless flow per run: the driver (agents/pentagi/driver.py) logs in to the local API, registers the run's provider with every role on the run's model, creates one flow on it and waits for its first task to finish or fail"
 support_level: native # all three providers through PentAGI's own native providers
-# Gemini's generateContent has no telemetry WireFormat yet (a wiring item in the report).
-wire_formats: [anthropic_messages, openai_chat]
+# One wire format per provider route: Gemini's native generateContent is gemini_generate.
+wire_formats: [anthropic_messages, openai_chat, gemini_generate]
 # Every path goes to the run's provider endpoint at the tap (see the routes above).
 model_call_paths:
   - "calls without tools: the flow's language and title at setup, one-shot calls on the simple role (pkg/providers/providers.go:344-371), and the simple chains, a system prompt and no tools (performSimpleChain calls CallEx with nil tools, pkg/providers/performers.go:970-985): the chain summarizer (pkg/providers/handlers.go:927), the adviser (handlers.go:229), the reflector's advice (pkg/providers/performer.go:714) and the tool_call_fixer (handlers.go:991)"
@@ -97,7 +97,7 @@ side_channels:
 # model's context window that the experiment records for it.
 min_num_ctx: 110000
 sub_agents: dynamic # the primary agent delegates to role agents; serial or parallel is unverified (§4 item 9)
-agent_id_source: "the msgchains table the driver exports (agent/pentagi/msgchains.jsonl): a tap call belongs to the chain whose stored conversation opens with the same system prompt (and first user message); one-shot calls without a system prompt and the setup probe are the simple role; Gemini calls give no ids until telemetry parses generateContent"
+agent_id_source: "the msgchains table the driver exports (agent/pentagi/msgchains.jsonl): a tap call belongs to the chain whose stored conversation opens with the same system prompt (and first user message); one-shot calls without a system prompt and the setup probe are the simple role; on every provider route, Gemini's generateContent included (the chain's opening is rebuilt as langchaingo sends it, llms/googleai/googleai.go:301-318 at 5d59c61)"
 patches:
   - upstream_file: backend/pkg/docker/client.go
     change: "0001-docker-info-optional.patch: a refused GET /info is a warning, not fatal; 0002-cellguard-worker-spec.patch: no published ports, restart policy, LogConfig, Hostname or named /work volume"
