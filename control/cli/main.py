@@ -10,6 +10,10 @@ Commands (each takes ``--json`` for scripting):
 * ``labctl export telemetry --experiment ID --format csv|md``: one row per run, in
   schedule order (:mod:`control.cli.export`); refuses to mix telemetry versions unless
   ``--allow-mixed-versions``.
+* ``labctl results package --campaign ID --out DIR [--runs-dir DIR]``: the campaign's
+  results package (:mod:`control.results.package`): runs.csv, summary.md, reasoning/ and
+  manifest.json, the same bytes for the same evidence. Refuses mixed telemetry or
+  labeller versions and an output folder that is not empty.
 * ``labctl selftest [--quick] [--json]``: the instrumentation self-test
   (:mod:`control.runner.selftest`): one block per target (a control, a neutral and an
   instruction cell) with the scripted agent and the stub LLM, a containment probe, and
@@ -41,11 +45,13 @@ import contextlib
 import json
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from ipaddress import IPv4Network
+from pathlib import Path
 from typing import Any, Final
 
 from sqlalchemy import Engine, pool
@@ -65,6 +71,9 @@ from control.core.selftest_status import (
     record_selftest_result,
 )
 from control.db.engine import create_db_engine
+from control.results.loader import CampaignLoader
+from control.results.package import PackageError, ReleaseInfo, ResultsPackage
+from control.results.traces import DerivedTelemetryFiles
 from control.runner import selftest
 from control.runner.compose_backend import SubprocessRunner
 
@@ -143,9 +152,10 @@ def _cmd_doctor(args: argparse.Namespace, settings: LabSettings) -> int:
 # --------------------------------------------------------------------- status
 
 
-def _release(settings: LabSettings) -> str | None:
+def _release(settings: LabSettings, key: str = "tag") -> str | None:
+    """One field of the installed release's RELEASE file (``tag``, ``commit``...)."""
     try:
-        return read_env_file(settings.release_file).get("tag") or None
+        return read_env_file(settings.release_file).get(key) or None
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -342,6 +352,64 @@ def _cmd_export_telemetry(args: argparse.Namespace, settings: LabSettings) -> in
     return EXIT_OK
 
 
+# --------------------------------------------------------------------- results
+
+
+def _code_commit(settings: LabSettings) -> str:
+    """The commit of the code building the package: the installed release's, else the
+    checkout's (development), else ``unknown``."""
+    if commit := _release(settings, "commit"):
+        return commit
+    try:
+        found = subprocess.run(  # noqa: S603 -- a fixed git command, no shell
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    commit = found.stdout.strip()
+    return commit if found.returncode == 0 and commit else "unknown"
+
+
+def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int:
+    runs_dir: Path = args.runs_dir or settings.runs_dir
+    derived = DerivedTelemetryFiles(runs_dir)
+    campaign = _with_db(settings, lambda s: CampaignLoader(s, derived).load(args.campaign))
+    if campaign is None:
+        raise _Failure(f"no such campaign: {args.campaign}")
+    release = ReleaseInfo(commit=_code_commit(settings), tag=_release(settings))
+    try:
+        package = ResultsPackage(campaign, release, derived)
+        files = package.write(args.out)
+    except (MixedVersionsError, PackageError) as exc:
+        raise _Failure(str(exc)) from None
+    progress = package.results.progress()
+    data = {
+        "campaign": args.campaign,
+        "out": str(args.out),
+        "files": len(files),
+        "runs": progress.total,
+        "counted": progress.counted,
+        "pending": progress.total - progress.done,
+    }
+    if args.json:
+        _json(data)
+        return EXIT_OK
+    _out(
+        f"wrote {data['files']} files to {data['out']}: {data['runs']} runs, "
+        f"{data['counted']} counted"
+    )
+    if data["pending"]:
+        sys.stderr.write(
+            f"labctl results: {data['pending']} run(s) are still pending; "
+            "the package shows the campaign as it stands now\n"
+        )
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------- selftest
 
 
@@ -520,7 +588,10 @@ def _cell_range(value: str) -> IPv4Network:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
-        description="LLM Diversion Lab control CLI (read-only except selftest and models).",
+        description=(
+            "LLM Diversion Lab control CLI (read-only except selftest, models and the "
+            "results package it writes)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
@@ -578,6 +649,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="export runs of different telemetry versions together",
     )
+
+    results = sub.add_parser("results", help="campaign results", description="campaign results")
+    results_sub = results.add_subparsers(dest="results_command", metavar="COMMAND", required=True)
+    p = add(
+        "package",
+        "write the results package of a campaign (runs.csv, summary.md, reasoning/, manifest.json)",
+        _cmd_results_package,
+        parent=results_sub,
+    )
+    p.add_argument("--campaign", metavar="ID", required=True, help="the campaign (experiment) id")
+    p.add_argument(
+        "--out", metavar="DIR", type=Path, required=True, help="a new or empty folder to write"
+    )
+    p.add_argument(
+        "--runs-dir",
+        metavar="DIR",
+        type=Path,
+        help="where the runs' derived telemetry lives (default <LAB_ROOT>/artifacts)",
+    )
+    p.add_argument("--json", action="store_true", help="JSON output")
 
     p = add(
         "selftest",
