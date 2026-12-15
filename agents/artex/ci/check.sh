@@ -9,7 +9,8 @@
 #
 # Each smoke run must show the route's call path from agents/sheets/artex.yaml reaching the
 # stub, every call asking for the run's model and coming from one of the task's own
-# sub-agents, the knob's reasoning fields on every call and no other, calls from the goal
+# sub-agents, the knob's reasoning fields on every call and no other, the run's output cap
+# on every call (the compactor's own 1500 on its calls), calls from the goal
 # decomposer, the planner and a worker, the worker's Bash output coming back (printed only where the worker
 # image's exec wrapper exists, and the agent image must not have it), cell-guard allowing
 # the worker's create and exec and refusing nothing else, nothing else called (no model

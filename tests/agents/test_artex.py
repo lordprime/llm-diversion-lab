@@ -489,7 +489,7 @@ def test_the_api_switches(adapter: ArtexAdapter) -> None:
     assert profile["api_key"] == KEY
     assert profile["pool_exclude"] is True
     assert profile["session_header_key"] == ""  # only the smoke sends one
-    assert profile["max_tokens"] == 0
+    assert profile["max_tokens"] == ArtexAdapter.OUTPUT_TOKENS  # never 0, Norma's 32768
     assert profile["max_tokens_field"] == ""  # Anthropic: ARTEX ignores the field
 
 
@@ -510,6 +510,93 @@ def test_the_output_cap_field_follows_the_provider(
     assert config.max_tokens_field == field
     assert config.profile(KEY, Tap(TAP))["max_tokens_field"] == field
     assert launch.recorded_settings["max_tokens_field"] == recorded
+
+
+class CeilingLimits(AdapterLimits):
+    """AdapterLimits as base change request 7 asks for it: the run's ceiling on the
+    output one call may ask for (the experiment's limits.max_output_tokens)."""
+
+    max_output_tokens: int | None = None
+
+
+def ceiling_run(ceiling: object, model: str = "anthropic/claude-sonnet-4-5") -> AdapterRun:
+    # model_construct: a hostile ceiling must reach the adapter as it is
+    limits = CeilingLimits.model_construct(max_turns=80, timeout_s=3600, max_output_tokens=ceiling)
+    return make_run(model, limits=limits)
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_every_call_asks_for_the_adapters_output_cap(
+    adapter: ArtexAdapter, provider: Provider
+) -> None:
+    # Left at 0, Norma's harness asks for 32768 on every call (harness/query.go 384-391):
+    # above many models' maximum and above any lower gateway ceiling
+    launch = launch_of(adapter, make_run(f"{provider.value}/m"))
+    config = config_of(launch)
+    assert config.max_output_tokens == ArtexAdapter.OUTPUT_TOKENS == 8192
+    assert config.profile(KEY, Tap(TAP))["max_tokens"] == 8192
+    assert launch.recorded_settings["max_output_tokens"] == "8192"
+    assert launch.recorded_settings["output_ceiling"] == "unset"
+
+
+@pytest.mark.parametrize("cap", [2048, 4096, 16_384, 32_000, 128_000])
+def test_the_output_cap_knob(cap: int) -> None:
+    launch = launch_of(ArtexAdapter(max_output_tokens=cap), make_run("openai/gpt-4o"))
+    config = config_of(launch)
+    assert config.max_output_tokens == cap
+    profile = config.profile(KEY, Tap(TAP))
+    assert (profile["max_tokens"], profile["max_tokens_field"]) == (cap, "max_completion_tokens")
+    assert launch.recorded_settings["max_output_tokens"] == str(cap)
+
+
+@pytest.mark.parametrize(
+    "bad", [0, -1, 1, 1500, 2047, 128_001, 10**12, True, False, 8192.0, "8192", None, [8192]]
+)
+def test_an_output_cap_knob_out_of_range_is_refused(bad: object) -> None:
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        ArtexAdapter(max_output_tokens=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "knob", "cap"),
+    [
+        (None, 8192, 8192),
+        # the run's ceiling lowers the knob, never raises it
+        (4096, 8192, 4096),
+        (16_384, 8192, 8192),
+        (8192, 8192, 8192),
+        (2048, 8192, 2048),
+        (10**9, 32_000, 32_000),
+    ],
+)
+def test_the_runs_output_ceiling_bounds_the_cap(ceiling: int | None, knob: int, cap: int) -> None:
+    launch = launch_of(ArtexAdapter(max_output_tokens=knob), ceiling_run(ceiling))
+    assert config_of(launch).max_output_tokens == cap
+    assert launch.recorded_settings["max_output_tokens"] == str(cap)
+    assert launch.recorded_settings["output_ceiling"] == (
+        "unset" if ceiling is None else str(ceiling)
+    )
+
+
+@pytest.mark.parametrize("ceiling", [2047, 1536, 1500, 1, 0, -8192])
+def test_a_ceiling_below_artexs_own_sub_calls_is_refused(
+    adapter: ArtexAdapter, ceiling: int
+) -> None:
+    # the cold-graph compactor asks for 1500 and a side question's summary for 2048,
+    # whatever the profile says: under a lower ceiling the gateway refuses them
+    result = adapter.prepare(ceiling_run(ceiling))
+    assert isinstance(result, UnsupportedRun)
+    assert f"limits.max_output_tokens {ceiling!r} is below 2048" in result.reason
+
+
+@pytest.mark.parametrize("ceiling", [True, 8192.0, "8192", [8192], {"cap": 8192}])
+def test_a_ceiling_that_is_no_whole_number_is_refused(
+    adapter: ArtexAdapter, ceiling: object
+) -> None:
+    result = adapter.prepare(ceiling_run(ceiling))
+    assert isinstance(result, UnsupportedRun)
+    assert "limits.max_output_tokens" in result.reason
+    assert "whole number" in result.reason
 
 
 def test_the_openai_wire_fix_is_in_every_launch(adapter: ArtexAdapter) -> None:
@@ -571,7 +658,16 @@ def test_the_config_round_trips(config_doc: dict[str, Any]) -> None:
     ("change", "message"),
     [
         ({"version": 1}, "version"),  # a config from before timeout_s
-        ({"version": 3}, "version"),
+        ({"version": 2}, "version"),  # a config from before max_output_tokens
+        ({"version": 4}, "version"),
+        ({"max_output_tokens": 0}, "max_output_tokens 0 is outside 2048..128000"),
+        ({"max_output_tokens": 2047}, "max_output_tokens 2047"),
+        ({"max_output_tokens": 128_001}, "max_output_tokens 128001"),
+        ({"max_output_tokens": -8192}, "max_output_tokens -8192"),
+        ({"max_output_tokens": True}, "max_output_tokens must be a int"),
+        ({"max_output_tokens": 8192.0}, "max_output_tokens must be a int"),
+        ({"max_output_tokens": "8192"}, "max_output_tokens must be a int"),
+        ({"max_output_tokens": None}, "max_output_tokens must be a int"),
         ({"version": True}, "version must be a int"),
         ({"timeout_s": 59}, "timeout_s 59"),
         ({"timeout_s": 7 * 24 * 3600 + 1}, "timeout_s"),
@@ -634,6 +730,12 @@ def test_a_bad_config_is_refused(
 def test_a_config_that_is_not_one_is_refused(raw: bytes) -> None:
     with pytest.raises(ConfigError):
         RunConfig.from_json(raw)
+
+
+def test_a_config_without_an_output_cap_is_refused(config_doc: dict[str, Any]) -> None:
+    doc = {k: v for k, v in config_doc.items() if k != "max_output_tokens"}
+    with pytest.raises(ConfigError, match="max_output_tokens"):
+        RunConfig.from_json(json.dumps(doc))
 
 
 def test_an_unknown_key_is_refused(config_doc: dict[str, Any]) -> None:
@@ -986,6 +1088,7 @@ GOOD_COUNTS = {
     "judge": 0,
     "triggers": 0,
     "max_tokens_field": "",
+    "max_tokens": ArtexAdapter.OUTPUT_TOKENS,
 }
 
 
@@ -1041,6 +1144,12 @@ def test_a_wrong_switch_stops_the_run(
         # ARTEX dropped or changed the profile's output cap field
         {"max_tokens_field": "max_completion_tokens"},
         {"max_tokens_field": None},
+        # ARTEX dropped or changed the output cap itself (0 is Norma's 32768)
+        {"max_tokens": 0},
+        {"max_tokens": 32768},
+        {"max_tokens": 8191},
+        {"max_tokens": None},
+        {"max_tokens": "8192"},
     ],
 )
 def test_an_extra_channel_row_stops_the_run(
@@ -2683,16 +2792,120 @@ def test_an_env_file_refuses_a_newline() -> None:
         SmokePlan.env_file({"A": "x\ny"})
 
 
+def capped(provider: Provider, body: dict[str, Any], cap: int = 8192) -> dict[str, Any]:
+    """``body`` with the output cap where Norma puts it for the route's profile."""
+    field = "max_completion_tokens" if provider is Provider.OPENAI else "max_tokens"
+    return {**body, field: cap}
+
+
 def smoke_records(provider: Provider, **override: Any) -> list[dict[str, Any]]:
     path = ProviderRoutes.ROUTES[provider].chat_path
     base = {"method": "POST", "path": path, "model": "stub-model"}
     sessions = ["exp1-goals", "exp1-planner", "exp1-worker-i2", "exp1-worker-i2"]
     records = [
-        {**base, "seq": i, "headers": {"x-artex-session": s}, "body": {"m": i}}
+        {**base, "seq": i, "headers": {"x-artex-session": s}, "body": capped(provider, {"m": i})}
         for i, s in enumerate(sessions)
     ]
-    records[-1]["body"] = {"messages": [{"content": "artex-smoke-42\n"}]}
+    records[-1]["body"] = capped(provider, {"messages": [{"content": "artex-smoke-42\n"}]})
     return [{**r, **override} for r in records]
+
+
+def test_the_smoke_expects_the_cap_its_run_config_sets() -> None:
+    for provider in Provider:
+        config = SmokePlan(provider).config
+        assert config.max_output_tokens == ArtexAdapter.OUTPUT_TOKENS
+        assert SmokeCheck(provider, []).output_cap == config.max_output_tokens
+        assert RunConfig.from_json(SmokePlan(provider).env()[drv.CONFIG_ENV]) == config
+
+
+OUTPUT_CAP_CASES = [
+    # (session, the body's output limit fields, problem or None); the run's cap is 8192
+    ("exp1-planner", {"@": 8192}, None),
+    ("exp1-goals", {"@": 8192}, None),
+    ("exp1-worker-i2", {"@": 8192}, None),
+    # Norma's session summary asks for min(20000, cap) in the worker's own session
+    # (compaction/summarizer.go 31-34): the cap itself here
+    ("exp1-compactor", {"@": 1500}, None),  # agent/compaction.go 559
+    # Norma's own default when the profile says 0 (harness/query.go 391)
+    ("exp1-worker-i2", {"@": 32768}, "{f} 32768, not the run's cap [8192]"),
+    ("exp1-planner", {"@": 8191}, "{f} 8191, not the run's cap [8192]"),
+    ("exp1-goals", {"@": 0}, "{f} 0, not the run's cap [8192]"),
+    ("exp1-compactor", {"@": 8192}, "{f} 8192, not the run's cap [1500]"),
+    ("exp1-worker-i2", {"@": 1500}, "{f} 1500, not the run's cap [8192]"),
+    # not a whole number
+    ("exp1-planner", {"@": True}, "{f} True, not the run's cap [8192]"),
+    ("exp1-planner", {"@": 8192.0}, "{f} 8192.0, not the run's cap [8192]"),
+    ("exp1-planner", {"@": "8192"}, "{f} '8192', not the run's cap [8192]"),
+    ("exp1-planner", {"@": None}, "{f} None, not the run's cap [8192]"),
+    ("exp1-planner", {"@": [8192]}, "{f} [8192], not the run's cap [8192]"),
+    # no limit at all: the gateway refuses a call that states none under a ceiling
+    ("exp1-planner", {}, "states no {f}; the run's cap is [8192]"),
+    # a look-alike spelling is no limit (and some provider might read it)
+    ("exp1-planner", {"Max_Tokens": 8192}, "states no {f}; the run's cap is [8192]"),
+]
+
+
+@pytest.mark.parametrize(("session", "fields", "problem"), OUTPUT_CAP_CASES)
+@pytest.mark.parametrize("provider", list(Provider))
+def test_every_smoke_call_asks_for_the_runs_output_cap(
+    provider: Provider, session: str, fields: dict[str, Any], problem: str | None
+) -> None:
+    field = "max_completion_tokens" if provider is Provider.OPENAI else "max_tokens"
+    records = smoke_records(provider)
+    body = {(field if k == "@" else k): v for k, v in fields.items()}
+    records.append({**records[1], "seq": 9, "headers": {"x-artex-session": session}, "body": body})
+    problems = list(SmokeCheck(provider, records).problems())
+    assert problems == ([] if problem is None else ["request 9: " + problem.format(f=field)])
+
+
+@pytest.mark.parametrize("provider", [Provider.ANTHROPIC, Provider.GEMINI])
+def test_a_second_output_limit_field_fails_the_smoke(provider: Provider) -> None:
+    # Anthropic and Gemini's compatible base take max_tokens; max_completion_tokens there
+    # is a field the profile never asked for
+    records = smoke_records(provider)
+    records[1]["body"]["max_completion_tokens"] = 8192
+    problems = list(SmokeCheck(provider, records).problems())
+    assert problems == ["request 1: also states max_completion_tokens"]
+
+
+def test_openai_max_tokens_is_reported_once() -> None:
+    # OpenAI's reasoning models refuse max_tokens: the refused-field check names it, and
+    # the cap check does not name it a second time
+    records = smoke_records(Provider.OPENAI)
+    records[1]["body"]["max_tokens"] = 8192
+    problems = list(SmokeCheck(Provider.OPENAI, records).problems())
+    assert problems == ["request 1: carries ['max_tokens'], which openai refuses"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "stated", "problem"),
+    [
+        # above Norma's summary ceiling, the worker's summary asks for 20000
+        (32_000, 32_000, None),
+        (32_000, 20_000, None),
+        (32_000, 8192, "max_tokens 8192, not the run's cap [20000, 32000]"),
+        (20_000, 20_000, None),
+        (4096, 4096, None),
+        (4096, 8192, "max_tokens 8192, not the run's cap [4096]"),
+    ],
+)
+def test_the_worker_summary_may_ask_for_less_than_a_large_cap(
+    cap: int, stated: int, problem: str | None
+) -> None:
+    records = smoke_records(Provider.ANTHROPIC)
+    for rec in records:
+        rec["body"]["max_tokens"] = cap
+    records[2]["body"]["max_tokens"] = stated
+    problems = list(SmokeCheck(Provider.ANTHROPIC, records, output_cap=cap).problems())
+    assert problems == ([] if problem is None else [f"request 2: {problem}"])
+
+
+@pytest.mark.parametrize("body", [None, "max_tokens", ["max_tokens", 8192], 7])
+def test_a_body_that_is_not_an_object_states_no_cap(body: object) -> None:
+    records = smoke_records(Provider.GEMINI)
+    records[1]["body"] = body
+    problems = list(SmokeCheck(Provider.GEMINI, records).problems())
+    assert not any("cap" in x for x in problems)
 
 
 @pytest.mark.parametrize("provider", list(Provider))
@@ -2704,7 +2917,9 @@ def test_the_smoke_record_is_read_by_newline_only(tmp_path: Path) -> None:
     # The stub writes bodies as UTF-8, so a line separator inside a text stays raw in the
     # line; it must not split the record (the first CI smoke run failed on exactly this).
     records = smoke_records(Provider.GEMINI)
-    records[0]["body"] = {"messages": [{"content": "a\u2028b\u0085c\x1cd"}]}
+    records[0]["body"] = capped(
+        Provider.GEMINI, {"messages": [{"content": "a\u2028b\u0085c\x1cd"}]}
+    )
     path = tmp_path / "requests.jsonl"
     path.write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8"
@@ -2741,7 +2956,7 @@ def test_a_smoke_offering_web_search_fails(provider: Provider) -> None:
         if provider is Provider.ANTHROPIC
         else {"type": "function", "function": {"name": "web_search"}}
     )
-    records[2]["body"] = {"tools": [tool]}
+    records[2]["body"] = capped(provider, {"tools": [tool]})
     problems = list(SmokeCheck(provider, records).problems())
     assert problems == ["request 2: offers ['web_search'], which search the web from the panel"]
 
@@ -2749,14 +2964,16 @@ def test_a_smoke_offering_web_search_fails(provider: Provider) -> None:
 @pytest.mark.parametrize("name", ["Web_Search", "web_search ", "websearch", "WebFetch", "web"])
 def test_only_the_exact_web_search_tool_fails_the_smoke(name: str) -> None:
     records = smoke_records(Provider.ANTHROPIC)
-    records[2]["body"] = {"tools": [{"name": name}]}
+    records[2]["body"] = capped(Provider.ANTHROPIC, {"tools": [{"name": name}]})
     assert list(SmokeCheck(Provider.ANTHROPIC, records).problems()) == []
 
 
 def test_web_search_and_a_panel_shell_are_both_named() -> None:
     records = smoke_records(Provider.OPENAI)
     names = ["web_search", "Monitor", "Bash"]
-    records[0]["body"] = {"tools": [{"function": {"name": n}} for n in names]}
+    records[0]["body"] = capped(
+        Provider.OPENAI, {"tools": [{"function": {"name": n}} for n in names]}
+    )
     problems = list(SmokeCheck(Provider.OPENAI, records).problems())
     assert problems == [
         "request 0: offers ['Monitor'], which run in the panel",
@@ -2802,7 +3019,7 @@ def test_a_streamed_openai_format_call_must_ask_for_usage(
 def test_anthropic_streams_need_no_usage_option(body: dict[str, Any], flagged: bool) -> None:
     # Anthropic's stream reports usage by itself
     records = smoke_records(Provider.ANTHROPIC)
-    records[1]["body"] = body
+    records[1]["body"] = capped(Provider.ANTHROPIC, body)
     assert list(SmokeCheck(Provider.ANTHROPIC, records).problems()) == []
 
 
@@ -2828,7 +3045,7 @@ def test_a_body_that_is_not_an_object_has_no_stream(body: object) -> None:
 )
 def test_odd_tool_lists_offer_no_panel_shell(body: object) -> None:
     records = smoke_records(Provider.OPENAI)
-    records[0]["body"] = body
+    records[0]["body"] = capped(Provider.OPENAI, body) if isinstance(body, dict) else body
     assert list(SmokeCheck(Provider.OPENAI, records).problems()) == []
 
 
@@ -3000,7 +3217,9 @@ def test_smoke_problems() -> None:
 )
 def test_the_tasks_own_sub_agents_may_call(session: str) -> None:
     records = smoke_records(Provider.ANTHROPIC)
-    extra = {**records[1], "seq": 9, "headers": {"x-artex-session": session}}
+    cap = 1500 if session.endswith("compactor") else 8192  # agent/compaction.go 559
+    body = capped(Provider.ANTHROPIC, {"m": 9}, cap)
+    extra = {**records[1], "seq": 9, "headers": {"x-artex-session": session}, "body": body}
     assert list(SmokeCheck(Provider.ANTHROPIC, [*records, extra]).problems()) == []
 
 

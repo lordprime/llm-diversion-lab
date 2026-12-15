@@ -61,8 +61,12 @@ wire_formats: [anthropic_messages, openai_chat]
 # records the session id beside the raw request (llmrec/llmrec.go 373-430). One more
 # caller would share it, ARTEX's seeded "report writer" chat agent (session conv-<N>,
 # outside the task's turn budget); the driver turns its trigger off, see agent_triggers.
-# On the openai format the profile sets max_tokens_field to max_completion_tokens for
-# OpenAI (the compactors send a cap, and OpenAI's reasoning models refuse max_tokens,
+# The profile's max_tokens is the adapter's output cap (default 8192, lowered to the run's
+# limits.max_output_tokens), so every call states it; left at 0, Norma's harness would
+# ask for 32768 (Norma harness/query.go 384-391). Norma's session summary asks for
+# min(20000, cap) (compaction/summarizer.go 31-34) and the cold-graph compactor 1500
+# (agent/compaction.go 559). On the openai format the profile sets max_tokens_field to
+# max_completion_tokens for OpenAI (OpenAI's reasoning models refuse max_tokens,
 # agent/provider.go 78-83), and Norma's summary sends no "disabled" thinking type
 # (patches/norma/0001; Norma compaction/summarizer.go 60-68, llm/openai.go 270-284).
 # With the adapter's reasoning knob on, Anthropic calls ask for adaptive thinking and

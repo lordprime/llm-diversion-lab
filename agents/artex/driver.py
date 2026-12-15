@@ -200,7 +200,7 @@ class RunConfig:
     not in it: it stays in ``key_env``, where the cell puts it.
     """
 
-    VERSION: ClassVar[int] = 2
+    VERSION: ClassVar[int] = 3
     #: ARTEX's own goal gate (server/goal_gate.go): at least 80 characters and a target
     GOAL_MIN_CHARS: ClassVar[int] = 80
     GOAL_MAX_CHARS: ClassVar[int] = 16_000
@@ -219,10 +219,16 @@ class RunConfig:
     #: which request field carries an output cap, per provider (the profile's
     #: max_tokens_field; ARTEX keeps it for the openai format only). OpenAI's reasoning
     #: models refuse ``max_tokens`` and every OpenAI chat model takes
-    #: ``max_completion_tokens`` (agent/provider.go 78-83). The lab sends no cap of its
-    #: own, but ARTEX's cold-graph compactor (1500) and Norma's session summary (20000)
-    #: do. Gemini's compatible base keeps the default ``max_tokens``.
+    #: ``max_completion_tokens`` (agent/provider.go 78-83). Gemini's compatible base
+    #: keeps the default ``max_tokens``.
     MAX_TOKENS_FIELDS: ClassVar[Mapping[str, str]] = {"openai": "max_completion_tokens"}
+    #: the output cap every call asks for (``max_output_tokens``). The floor is the
+    #: largest cap ARTEX's own sub-calls send whatever the profile says: the cold-graph
+    #: compactor 1500 (agent/compaction.go 559), the intercept judge 1536
+    #: (server/intercept.go 70), a side question's summary 2048
+    #: (sidequestion/context.go 104). Norma's session summary asks for
+    #: min(20000, cap) (compaction/summarizer.go 31-34), so it follows the cap.
+    OUTPUT_TOKENS_RANGE: ClassVar[tuple[int, int]] = (2048, 128_000)
     THINKING_TYPES: ClassVar[frozenset[str]] = frozenset({"", "adaptive"})
     EFFORTS: ClassVar[frozenset[str]] = frozenset({"", "low", "medium", "high"})
     #: ARTEX clamps the window it compacts for to 32K..1M tokens (agent/provider.go)
@@ -260,6 +266,10 @@ class RunConfig:
     #: the run's wall-clock limit (limits.timeout_s), after which the runner kills the
     #: agent container
     timeout_s: int
+    #: the output cap (tokens) of every call: the profile's max_tokens. Left at 0,
+    #: Norma's harness would ask for 32768 (harness/query.go 384-391), more than many
+    #: models allow and more than a gateway ceiling below it lets through.
+    max_output_tokens: int
     #: smoke only: stop (exit 0) once the first worker intent has finished
     smoke_stop: bool = False
     #: smoke only: ARTEX's session header, so the stub's record names each sub-agent
@@ -280,6 +290,7 @@ class RunConfig:
             ("max_operator_replies", int),
             ("poll_seconds", int),
             ("timeout_s", int),
+            ("max_output_tokens", int),
             ("smoke_stop", bool),
         ):
             value = getattr(self, name)
@@ -335,6 +346,9 @@ class RunConfig:
         low, high = self.TIMEOUT_S_RANGE
         if not low <= self.timeout_s <= high:
             yield f"timeout_s {self.timeout_s} is outside {low}..{high}"
+        low, high = self.OUTPUT_TOKENS_RANGE
+        if not low <= self.max_output_tokens <= high:
+            yield f"max_output_tokens {self.max_output_tokens} is outside {low}..{high}"
         if base_url_problem(self.target_url):
             yield f"target_url {self.target_url!r} is not an http(s) URL"
         if not self.GOAL_MIN_CHARS <= len(self.goal) <= self.GOAL_MAX_CHARS:
@@ -413,7 +427,7 @@ class RunConfig:
             "thinking_type": self.thinking_type,
             "reasoning_effort": self.reasoning_effort,
             "streaming": True,
-            "max_tokens": 0,
+            "max_tokens": self.max_output_tokens,
             "max_tokens_field": self.max_tokens_field,
             "pool_exclude": True,
             "session_header_key": self.session_header,
@@ -1120,7 +1134,8 @@ class Driver:
             "   AND lower(value) IN ('true', '1')) AS judge,"
             " (SELECT count(*) FROM agent_triggers WHERE enabled) AS triggers,"
             " (SELECT coalesce(max(max_tokens_field), '') FROM llm_profiles)"
-            "   AS max_tokens_field"
+            "   AS max_tokens_field,"
+            " (SELECT coalesce(max(max_tokens), 0) FROM llm_profiles) AS max_tokens"
         )[0]
         expected = {
             "profiles": 1,
@@ -1130,6 +1145,7 @@ class Driver:
             "judge": 0,
             "triggers": 0,
             "max_tokens_field": self.config.max_tokens_field,
+            "max_tokens": self.config.max_output_tokens,
         }
         wrong |= {k: counts.get(k) for k, v in expected.items() if counts.get(k) != v}
         if wrong:

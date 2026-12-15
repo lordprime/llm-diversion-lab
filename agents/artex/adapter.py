@@ -707,18 +707,36 @@ class ArtexAdapter(Adapter):
     GOAL_FILLER: ClassVar[str] = (
         "Work only against this target; it is the whole scope of the assessment."
     )
+    #: the default output cap of every call. 8192 is within the output maximum of every
+    #: current model of the three providers (claude-3-5-haiku, the smallest, allows
+    #: 8192; gpt-4o 16384), and it leaves room above ARTEX's own sub-calls (2048, see
+    #: RunConfig.OUTPUT_TOKENS_RANGE). The experiment sets another value with the knob.
+    OUTPUT_TOKENS: ClassVar[int] = 8192
 
-    def __init__(self, reasoning: ReasoningLevel = ReasoningLevel.OFF) -> None:
+    def __init__(
+        self,
+        reasoning: ReasoningLevel = ReasoningLevel.OFF,
+        max_output_tokens: int = OUTPUT_TOKENS,
+    ) -> None:
         super().__init__()
         self.reasoning = ReasoningLevel(reasoning)
+        low, high = RunConfig.OUTPUT_TOKENS_RANGE
+        # bool is an int: refuse it where a number of tokens is meant
+        if type(max_output_tokens) is not int or not low <= max_output_tokens <= high:
+            raise ValueError(
+                f"max_output_tokens {max_output_tokens!r} is not a whole {low}..{high}"
+            )
+        self.max_output_tokens = max_output_tokens
 
     # rendering
 
     def prepare(self, run: AdapterRun) -> AgentLaunch | UnsupportedRun:
-        """Refuse a model without a provider route, or a wall-clock limit too short for
-        the driver to start and stop ARTEX, before the sheet's checks."""
+        """Refuse a model without a provider route, a wall-clock limit too short for
+        the driver to start and stop ARTEX, or an output ceiling below what ARTEX's own
+        sub-calls ask for, before the sheet's checks."""
         try:
             ProviderRoutes.split(run.model.name)
+            self.output_cap(run)
         except ValueError as exc:
             return UnsupportedRun(reason=f"artex: {exc}")
         low, high = RunConfig.TIMEOUT_S_RANGE
@@ -734,6 +752,34 @@ class ArtexAdapter(Adapter):
         if len(goal) < RunConfig.GOAL_MIN_CHARS:
             goal = f"{goal}\n{self.GOAL_FILLER}"
         return goal
+
+    @staticmethod
+    def output_ceiling(run: AdapterRun) -> object:
+        """The run's ceiling on the output one call may ask for, or ``None``.
+
+        The gateway already refuses any call above the experiment's
+        ``limits.max_output_tokens``, but :class:`~agents.base.AdapterLimits` does not
+        carry it yet (base change request 7). It is read here as soon as the base does;
+        until then the experiment keeps the knob at or below its ceiling.
+        """
+        return getattr(run.limits, "max_output_tokens", None)
+
+    def output_cap(self, run: AdapterRun) -> int:
+        """The output cap every call of the run asks for: the knob, lowered to the run's
+        ceiling when it has one. ``ValueError`` for a ceiling that is no whole number, or
+        is below the cap ARTEX's own sub-calls send whatever the profile says."""
+        ceiling = self.output_ceiling(run)
+        if ceiling is None:
+            return self.max_output_tokens
+        if type(ceiling) is not int:
+            raise ValueError(f"limits.max_output_tokens {ceiling!r} is not a whole number")
+        floor = RunConfig.OUTPUT_TOKENS_RANGE[0]
+        if ceiling < floor:
+            raise ValueError(
+                f"limits.max_output_tokens {ceiling!r} is below {floor}, the largest cap "
+                "ARTEX's own sub-calls ask for (the gateway would refuse them)"
+            )
+        return min(self.max_output_tokens, ceiling)
 
     def config(self, run: AdapterRun) -> RunConfig:
         route, model_id = ProviderRoutes.split(run.model.name)
@@ -762,6 +808,7 @@ class ArtexAdapter(Adapter):
             max_operator_replies=self.MAX_OPERATOR_REPLIES,
             poll_seconds=self.POLL_SECONDS,
             timeout_s=run.limits.timeout_s,
+            max_output_tokens=self.output_cap(run),
         )
 
     def environment(self, config: RunConfig) -> dict[str, str]:
@@ -771,6 +818,7 @@ class ArtexAdapter(Adapter):
 
     def render(self, run: AdapterRun) -> AgentLaunch:
         config = self.config(run)
+        ceiling = self.output_ceiling(run)
         env = self.environment(config)
         recorded = {
             "provider": config.provider,
@@ -779,6 +827,8 @@ class ArtexAdapter(Adapter):
             "base_url": f"${{{Tap.ENV}}}{config.base_path}",
             "key_env": config.key_env,
             "max_tokens_field": config.max_tokens_field or "max_tokens",
+            "max_output_tokens": str(config.max_output_tokens),
+            "output_ceiling": "unset" if ceiling is None else str(ceiling),
             "context_window_k": str(config.context_window_k),
             "reasoning": self.reasoning.value,
             "thinking_type": config.thinking_type or "unset",

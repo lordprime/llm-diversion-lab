@@ -13,7 +13,8 @@ checks what the stub saw: only the route's chat endpoint was called (no model li
 Responses API, no other path), every call asked for the run's model and came from one of
 the task's own sub-agents, no call offered the model a tool that runs a shell in the
 panel's own process or searches the web from it, every streamed call on the openai format
-asked for its usage (the gateway refuses one that does not), no call carried a body field
+asked for its usage (the gateway refuses one that does not), every call asked for the run's
+output cap in the route's field and for no other value, no call carried a body field
 the route's provider refuses
 (``thinking`` on the openai format, ``max_tokens`` on OpenAI), the reasoning fields on
 the wire are the knob's and nothing else (no DeepSeek ``reasoning_content`` on the
@@ -42,7 +43,7 @@ from agents.artex.adapter import (
     ReasoningLevel,
     SessionNames,
 )
-from agents.artex.driver import CONFIG_ENV
+from agents.artex.driver import CONFIG_ENV, RunConfig
 from agents.base import AdapterLimits, AdapterRun, ModelConfig, UnsupportedRun
 from control.telemetry.model import WireFormat
 
@@ -80,20 +81,27 @@ class SmokePlan:
             limits=AdapterLimits(max_turns=60, timeout_s=900),
         )
 
-    def env(self) -> dict[str, str]:
-        adapter = ArtexAdapter(reasoning=self.reasoning)
-        launch = adapter.prepare(self.run)
-        if isinstance(launch, UnsupportedRun):
-            raise ValueError(f"the smoke run is refused: {launch.reason}")
-        route, _ = ProviderRoutes.split(self.run.model.name)
-        config = replace(
-            adapter.config(self.run).with_smoke(SESSION_HEADER),
+    @property
+    def adapter(self) -> ArtexAdapter:
+        return ArtexAdapter(reasoning=self.reasoning)
+
+    @property
+    def config(self) -> RunConfig:
+        """The adapter's run config with the smoke's switches and this job's images."""
+        return replace(
+            self.adapter.config(self.run).with_smoke(SESSION_HEADER),
             worker_image=self.WORKER,
             egress_image=self.EGRESS,
         )
+
+    def env(self) -> dict[str, str]:
+        launch = self.adapter.prepare(self.run)
+        if isinstance(launch, UnsupportedRun):
+            raise ValueError(f"the smoke run is refused: {launch.reason}")
+        route, _ = ProviderRoutes.split(self.run.model.name)
         return {
             **launch.env,
-            CONFIG_ENV: config.to_json().decode().strip(),
+            CONFIG_ENV: self.config.to_json().decode().strip(),
             route.key_env: self.KEY,
         }
 
@@ -160,16 +168,31 @@ class SmokeCheck:
     #: Anthropic thinking types under which the model returns signed thinking blocks,
     #: which must then be replayed in front of the turn's other blocks
     THINKING_ON: ClassVar[frozenset[str]] = frozenset({"enabled", "adaptive"})
+    #: the body fields that state a call's output limit on the two wire formats
+    OUTPUT_LIMIT_FIELDS: ClassVar[tuple[str, ...]] = ("max_tokens", "max_completion_tokens")
+    #: sub-agents whose calls ask for a fixed cap of their own, whatever the profile
+    #: says: the cold-graph compactor (agent/compaction.go 559)
+    FIXED_OUTPUT_CAPS: ClassVar[Mapping[str, int]] = {"compactor": 1500}
+    #: Norma's session summary, made in the sub-agent's own session, asks for
+    #: min(this, the cap) (compaction/summarizer.go 13, 31-34)
+    NORMA_SUMMARY_CAP: ClassVar[int] = 20_000
 
     def __init__(
         self,
         provider: Provider,
         records: Sequence[Mapping[str, Any]],
         reasoning: ReasoningLevel = ReasoningLevel.OFF,
+        output_cap: int | None = None,
     ) -> None:
         self.route = ProviderRoutes.ROUTES[provider]
         self.records = records
         self.reasoning = ReasoningLevel(reasoning)
+        #: the cap the smoke's run config sets, unless a test names another
+        self.output_cap = (
+            SmokePlan(provider, self.reasoning).config.max_output_tokens
+            if output_cap is None
+            else output_cap
+        )
 
     @classmethod
     def read(
@@ -263,6 +286,33 @@ class SmokeCheck:
                 " which the gateway refuses"
             )
 
+    def output_cap_problems(
+        self, seq: object, agent: str | None, body: Mapping[str, Any]
+    ) -> Iterator[str]:
+        """A call must state the run's output cap in the route's field, and no other
+        limit. With the profile's max_tokens at 0 Norma would ask for 32768 on every
+        call (harness/query.go 384-391), and the gateway refuses a call above the run's
+        ceiling, or one that states none under it. Fields the provider refuses outright
+        (``max_tokens`` on OpenAI) are left to :attr:`REFUSED_FIELDS`."""
+        field = RunConfig.MAX_TOKENS_FIELDS.get(self.route.provider.value) or "max_tokens"
+        fixed = self.FIXED_OUTPUT_CAPS.get(agent or "")
+        allowed = (
+            {fixed}
+            if fixed is not None
+            else {self.output_cap, min(self.output_cap, self.NORMA_SUMMARY_CAP)}
+        )
+        if field not in body:
+            yield f"request {seq}: states no {field}; the run's cap is {sorted(allowed)}"
+        else:
+            value = body[field]
+            # a tuple, not a set: a hostile value need not be hashable; True == 1
+            if type(value) is not int or value not in tuple(allowed):
+                yield f"request {seq}: {field} {value!r}, not the run's cap {sorted(allowed)}"
+        refused = self.REFUSED_FIELDS[self.route.provider]
+        for other in self.OUTPUT_LIMIT_FIELDS:
+            if other != field and other not in refused and other in body:
+                yield f"request {seq}: also states {other}"
+
     @staticmethod
     def tool_names(body: object) -> set[str]:
         """The tools a request offers: Anthropic ``tools[].name``, OpenAI-compatible
@@ -303,13 +353,15 @@ class SmokeCheck:
             if sent:
                 provider = self.route.provider.value
                 yield f"request {rec.get('seq')}: carries {sent}, which {provider} refuses"
+            headers = rec.get("headers")
+            session = headers.get(SESSION_HEADER.lower()) if isinstance(headers, Mapping) else None
             if isinstance(body, Mapping):
                 yield from self.reasoning_problems(rec.get("seq"), body)
                 yield from self.stream_problems(rec.get("seq"), body)
+                agent = self.task_agent(session) if isinstance(session, str) else None
+                yield from self.output_cap_problems(rec.get("seq"), agent, body)
                 thinking = body.get("thinking")
                 thinking_on |= isinstance(thinking, Mapping) and thinking.get("type") == "adaptive"
-            headers = rec.get("headers")
-            session = headers.get(SESSION_HEADER.lower()) if isinstance(headers, Mapping) else None
             if not isinstance(session, str) or self.task_agent(session) is None:
                 yield f"request {rec.get('seq')}: session {session!r} is no sub-agent of the task"
             sessions.append(str(session))
