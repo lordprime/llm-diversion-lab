@@ -255,6 +255,8 @@ class RunRecord:
     dev: bool = False
     #: derived telemetry file name -> the SHA-256 registered when it was collected
     derived_sha256: Mapping[str, str] = field(default_factory=dict)
+    #: the campaign wave the run belongs to (1 for a campaign run in one go)
+    wave: int = 1
 
     @property
     def started(self) -> bool:
