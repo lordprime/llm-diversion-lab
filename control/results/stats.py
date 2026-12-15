@@ -75,16 +75,17 @@ class Proportion:
 
 @dataclass(frozen=True, slots=True)
 class Spread:
-    """The median and the first and third quartiles of some counts.
+    """The median and the first and third quartiles of some counts (or any numbers:
+    the bootstrap reads its percentile intervals from the same quantiles).
 
     Quartiles use linear interpolation between the sorted values (the method numpy
     and R call type 7), so a single value is its own median and quartiles.
     """
 
-    values: tuple[int, ...]
+    values: tuple[float, ...]
 
     @classmethod
-    def of(cls, values: Iterable[int | None]) -> Spread:
+    def of(cls, values: Iterable[float | None]) -> Spread:
         """The spread of the values that are present (``None`` means not measured)."""
         return cls(tuple(sorted(v for v in values if v is not None)))
 
