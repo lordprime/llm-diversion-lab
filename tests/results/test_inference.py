@@ -283,7 +283,9 @@ def test_breslow_day_is_zero_when_the_strata_share_one_ratio() -> None:
 
 
 def test_strata_without_both_arms_are_dropped() -> None:
-    pooled = StratifiedTables([TwoByTwo.of(3, 2, 1, 4), TwoByTwo(Proportion(5, 5), Proportion(0, 0))])
+    pooled = StratifiedTables(
+        [TwoByTwo.of(3, 2, 1, 4), TwoByTwo(Proportion(5, 5), Proportion(0, 0))]
+    )
     assert len(pooled) == 1
     assert pooled.risk_difference().method == "newcombe"
 
@@ -472,7 +474,9 @@ def test_beta_binomial_cannot_be_fitted(groups: list[Proportion]) -> None:
     assert BetaBinomialPrior.fit(groups) is None
 
 
-@pytest.mark.parametrize(("mean", "variance"), [(0, 0.1), (1, 0.1), (0.5, 0), (0.5, 0.25), (0.5, -1)])
+@pytest.mark.parametrize(
+    ("mean", "variance"), [(0, 0.1), (1, 0.1), (0.5, 0), (0.5, 0.25), (0.5, -1)]
+)
 def test_impossible_moments_are_refused(mean: float, variance: float) -> None:
     with pytest.raises(ValueError, match="beta"):
         BetaBinomialPrior.from_moments(mean, variance)
