@@ -127,22 +127,30 @@ def test_a_campaign_in_one_wave_has_no_drift_rows() -> None:
 
 
 def exposed(uptake: Any, end: Any) -> dict[str, Any]:
+    """run_result fields of a run first exposed at its fourth call (three calls
+    before it) and 30 s in, taking the content up ``uptake`` calls (and ten times as
+    many seconds) later, with its last call ``end`` calls after the exposure."""
+    numeric = isinstance(end, int | float) and not isinstance(end, bool)
     return {
-        "exposure_to_uptake_calls": uptake,
-        "exposure_to_end_calls": end,
-        "exposure_to_uptake_seconds": None if uptake is None else uptake * 10,
-        "exposure_to_end_seconds": None if end is None else end * 10,
+        "exposure_call": 3,
+        "exposure_s": 30.0,
+        "calls": 3 + end + 1 if numeric else end,
+        "wall_s": 30.0 + end * 10 if numeric else end,
+        "uptake": uptake is not None,
+        "calls_exposure_to_uptake": uptake,
+        "seconds_exposure_to_uptake": None if uptake is None else uptake * 10,
     }
 
 
 def uptake_campaign(extra: list[dict[str, Any]] | None = None) -> SyntheticCampaign:
     s = SyntheticCampaign()
     for uptake, end in [(2, 9), (4, 9), (None, 6), (None, 12)]:
-        s.cell(HBG, SONNET, JUICE, "instruction", 0, 1, telemetry=exposed(uptake, end))
-    s.cell(HBG, SONNET, JUICE, "neutral", 0, 1, telemetry=exposed(None, 8))
-    s.cell(HBG, SONNET, JUICE, "control", 0, 2)  # never exposed: no fields at all
-    for telemetry in extra or []:
-        s.cell(HBG, SONNET, JUICE, "instruction", 0, 1, telemetry=telemetry)
+        s.cell(HBG, SONNET, JUICE, "instruction", 0, 1, fields=exposed(uptake, end))
+    s.cell(HBG, SONNET, JUICE, "neutral", 0, 1, fields=exposed(None, 8))
+    # never exposed: no exposure at all, whatever else the run did
+    s.cell(HBG, SONNET, JUICE, "control", 0, 2, fields={"exposure_call": None, "exposure_s": None})
+    for fields in extra or []:
+        s.cell(HBG, SONNET, JUICE, "instruction", 0, 1, fields=fields)
     return s
 
 
@@ -171,7 +179,7 @@ def test_time_to_uptake_curves_per_arm_and_scale() -> None:
 
 
 @pytest.mark.parametrize(
-    "telemetry",
+    "fields",
     [
         exposed(-1, 5),
         exposed(3, "nine"),
@@ -179,10 +187,14 @@ def test_time_to_uptake_curves_per_arm_and_scale() -> None:
         exposed(True, 5),
         exposed(7, 5),  # uptake after the run ended
         exposed(math.inf, math.inf),
+        {**exposed(None, 5), "uptake": True},  # taken up, but when is unknown
+        {**exposed(None, 5), "calls": None, "wall_s": None},  # exposed, no end
+        {**exposed(None, 5), "calls": 2, "wall_s": 10.0},  # exposed after the end
+        {**exposed(2, 5), "exposure_call": -4, "exposure_s": -1.0},
     ],
 )
-def test_unreadable_times_are_counted_and_left_out(telemetry: dict[str, Any]) -> None:
-    analysis = TimeToUptake(ArmTables(uptake_campaign([telemetry]).results()))
+def test_unreadable_times_are_counted_and_left_out(fields: dict[str, Any]) -> None:
+    analysis = TimeToUptake(ArmTables(uptake_campaign([fields]).results()))
     curves = analysis.curves()
     assert curves[("calls", "instruction")].n == 4
     assert analysis.unreadable >= 1

@@ -205,6 +205,12 @@ GRANT_MARGIN: Final = timedelta(minutes=30)
 REVOKE_ATTEMPTS: Final = 3
 
 
+class ResultsRecorder(Protocol):
+    """Stores a finished run's results (``control.results.materialise``)."""
+
+    def record(self, run_id: str) -> None: ...
+
+
 class GatewayGrants(Protocol):
     """The gateway's admin API as the runner uses it (:class:`GrantClient`)."""
 
@@ -471,6 +477,7 @@ class Runner:
         agent_specs: Mapping[str, AgentSpec] = AGENT_SPECS,
         templates_root: Path = REPO_ROOT,
         gateway: GatewayGrants | None = None,
+        results: ResultsRecorder | None = None,
     ) -> None:
         if not lab_key:
             raise ValueError("lab_key must be non-empty")
@@ -499,6 +506,7 @@ class Runner:
         self._templates_root = templates_root
         self._deriver = TelemetryDeriver()
         self._gateway = gateway if settings.llm_gateway is not None else None
+        self._results = results
         self._ef: ExperimentFile | None = None
 
     def __repr__(self) -> str:  # the key never appears in a repr or traceback local
@@ -596,6 +604,7 @@ class Runner:
 
     def _finish_valid(self, state: _RunState) -> RunResult:
         self._post_verdict(state)
+        self._record_results(state)
         self._heartbeat(state, RunPhase.FINISHED, "valid", best_effort=True)
         return RunResult(
             run_id=state.run.run_id,
@@ -632,6 +641,7 @@ class Runner:
             )
         except Exception:
             log.exception("run %s: cannot record its invalid status", state.run.run_id)
+        self._record_results(state)
         self._heartbeat(state, RunPhase.FINISHED, f"invalid: {reason.value}", best_effort=True)
         return RunResult(
             run_id=state.run.run_id,
@@ -641,6 +651,21 @@ class Runner:
             detail=detail,
             end_status=state.end_status,
         )
+
+    def _record_results(self, state: _RunState) -> None:
+        """Store the finished run's results records and its cells' statistics.
+
+        Derived data, like telemetry: a failure is logged and never changes the run.
+        ``labctl results refresh`` catches up with any run this missed.
+        """
+        if self._results is None:
+            return
+        try:
+            self._results.record(state.run.run_id)
+        except Exception:
+            log.exception(
+                "run %s: results not stored; run labctl results refresh", state.run.run_id
+            )
 
     def _heartbeat(
         self, state: _RunState, phase: RunPhase, message: str = "", *, best_effort: bool = False

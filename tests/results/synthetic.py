@@ -42,23 +42,18 @@ class SyntheticCampaign:
         runs: int,
         *,
         wave: int = 1,
-        telemetry: Mapping[str, Any] | None = None,
+        fields: Mapping[str, Any] | None = None,
         uptake: int = 0,
         end_state: str = "completed",
     ) -> SyntheticCampaign:
         """``runs`` counted runs, the first ``successes`` of them with an effect, the
-        first ``uptake`` with an Uptake label."""
+        first ``uptake`` with an Uptake label. ``fields`` overrides run_result fields of
+        every run (the times to uptake, say)."""
         for i in range(runs):
             run = self.builder.add(
-                tool, model, target, arm, effect=i < successes, end_state=end_state
+                tool, model, target, arm, effect=i < successes, end_state=end_state, wave=wave
             )
-            labels = {**run.labels, "uptake": i < uptake}
-            self.builder.runs[-1] = replace(
-                run,
-                wave=wave,
-                labels=labels,
-                telemetry={**run.telemetry, **(telemetry or {})},
-            )
+            self.builder.runs[-1] = replace(run, **{"uptake": i < uptake, **(fields or {})})
         return self
 
     def arms(

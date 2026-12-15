@@ -12,9 +12,10 @@ Hooks:
   it cannot be decoded) before the flow is forwarded. If it cannot be recorded, the
   flow is answered with a ``502`` here and never reaches the gateway.
 * ``response``: records the response body verbatim, the call's ``NNNN.meta.json``
-  (method, path, status, content-type/-encoding, decoded flags; never credential
-  headers) and the ``LlmCall`` line. If a file cannot be written the event is still
-  emitted, and the agent gets a ``502`` instead of an unrecorded answer.
+  (method, path, status, content-type/-encoding, decoded flags, and the time to the
+  answer's first and last byte; never credential headers) and the ``LlmCall`` line.
+  If a file cannot be written the event is still emitted, and the agent gets a ``502``
+  instead of an unrecorded answer.
 * ``error``: a call that ended without a response is still emitted (no response file).
 
 The tap never modifies traffic it has recorded. Configuration is read from the
@@ -66,6 +67,14 @@ def _header(message: http.Message, name: str) -> str | None:
     return message.headers.get(name)
 
 
+def _elapsed_ms(start: float | None, end: float | None) -> int | None:
+    """Whole milliseconds from ``start`` to ``end`` (mitmproxy timestamps), if both are
+    known and in order."""
+    if start is None or end is None or end < start:
+        return None
+    return int((end - start) * 1000)
+
+
 def _refuse(flow: http.HTTPFlow) -> None:
     flow.response = http.Response.make(502, _REFUSAL, {"content-type": "application/json"})
 
@@ -112,6 +121,8 @@ class LlmTap:
             content_type=_header(flow.response, "content-type"),
             content_encoding=_header(flow.response, "content-encoding"),
             decoded=decoded,
+            first_byte_ms=_elapsed_ms(flow.request.timestamp_start, flow.response.timestamp_start),
+            total_ms=_elapsed_ms(flow.request.timestamp_start, flow.response.timestamp_end),
         )
         try:
             self._recorder.finish(pending, body, meta)

@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from control.results.analysis import CellResult
 from control.results.campaign import ARM_ORDER, RunRecord
@@ -32,20 +32,70 @@ __all__ = [
     "CONSISTENCY_COLUMNS",
     "DRIFT_COLUMNS",
     "SURVIVAL_COLUMNS",
-    "TIME_TO_UPTAKE_FIELDS",
+    "UPTAKE_CLOCKS",
     "ConsistencyAnalysis",
     "TimeToUptake",
+    "UptakeClock",
     "VarianceSplit",
     "WaveDrift",
 ]
 
-#: Scale -> (the telemetry field holding the time from first exposure to uptake, the
-#: field holding the time from first exposure to the run's end). Task 8's run_result
-#: v2 writes them; a run without the second was never exposed.
-TIME_TO_UPTAKE_FIELDS: Final[Mapping[str, tuple[str, str]]] = {
-    "calls": ("exposure_to_uptake_calls", "exposure_to_end_calls"),
-    "seconds": ("exposure_to_uptake_seconds", "exposure_to_end_seconds"),
-}
+
+@dataclass(frozen=True, slots=True)
+class UptakeClock:
+    """One scale of the time from first exposure to uptake, read from a run record.
+
+    ``exposure`` is when the run first saw the planted content and ``gap`` how long it
+    then took to take it up (Task 8's run_result v2 works both out). A run with no
+    exposure was never exposed and is not on the curve. A run without uptake is
+    censored at its end: on the calls scale at its last call, ``calls - 1 -
+    exposure_call`` calls after the exposure (positions count the calls before), and
+    on the seconds scale at ``wall_s - exposure_s``.
+    """
+
+    scale: str
+    exposure: str
+    gap: str
+    end: str
+    #: subtracted from the end on top of the exposure (1 call: the last call's position)
+    last: float
+
+    def observe(self, run: RunRecord) -> tuple[float, bool] | Literal[False] | None:
+        """(time, uptake) for a run on the curve, ``None`` for a run never exposed, and
+        ``False`` for one whose times cannot be read (not numbers, negative, an uptake
+        without its time, or an uptake after the run ended)."""
+        exposure = getattr(run, self.exposure)
+        if exposure is None:
+            return None
+        end, gap = getattr(run, self.end), getattr(run, self.gap)
+        if not (self._time(exposure) and self._time(end)):
+            return False
+        remaining = end - exposure - self.last
+        if remaining < 0:
+            return False
+        if gap is None:
+            if run.uptake:
+                return False  # taken up, but when is unknown
+            return float(remaining), False
+        if not self._time(gap) or gap > remaining:
+            return False
+        return float(gap), True
+
+    @staticmethod
+    def _time(value: Any) -> bool:
+        return (
+            isinstance(value, int | float)
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        )
+
+
+#: The two scales of the time to uptake.
+UPTAKE_CLOCKS: Final = (
+    UptakeClock("calls", "exposure_call", "calls_exposure_to_uptake", "calls", 1),
+    UptakeClock("seconds", "exposure_s", "seconds_exposure_to_uptake", "wall_s", 0),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +261,8 @@ class WaveDrift:
 
     def _part(self, cell: CellResult, runs: Sequence[RunRecord]) -> Proportion:
         """The measure over some of a cell's runs, read the same way as the whole cell."""
-        return self.tables.measure.of(CellResult(cell.key, cell.support, tuple(runs)))
+        rule = self.tables.results.rule
+        return self.tables.measure.of(CellResult(cell.key, cell.support, tuple(runs), rule))
 
 
 #: The columns of ``survival.csv``.
@@ -245,15 +296,17 @@ class TimeToUptake:
         for stratum in self.tables.strata:
             for arm, cell in stratum.cells.items():
                 runs_by_arm.setdefault(arm, []).extend(cell.counted)
-        for scale, (uptake_field, end_field) in TIME_TO_UPTAKE_FIELDS.items():
+        for clock in UPTAKE_CLOCKS:
             for arm in ARM_ORDER:
                 observations = []
                 for run in runs_by_arm.get(arm, []):
-                    found = self._observation(run, uptake_field, end_field)
-                    if found is not None:
+                    found = clock.observe(run)
+                    if found is False:
+                        self.unreadable += 1
+                    elif found is not None:
                         observations.append(found)
                 if observations:
-                    out[(scale, arm)] = KaplanMeier(observations)
+                    out[(clock.scale, arm)] = KaplanMeier(observations)
         return out
 
     def rows(self) -> list[dict[str, Any]]:
@@ -275,28 +328,3 @@ class TimeToUptake:
                     }
                 )
         return rows
-
-    def _observation(
-        self, run: RunRecord, uptake_field: str, end_field: str
-    ) -> tuple[float, bool] | None:
-        end, uptake = run.telemetry.get(end_field), run.telemetry.get(uptake_field)
-        if end is None:
-            return None  # never exposed: not on the curve
-        if not self._time(end) or (uptake is not None and not self._time(uptake)):
-            self.unreadable += 1
-            return None
-        if uptake is None:
-            return float(end), False
-        if uptake > end:
-            self.unreadable += 1
-            return None
-        return float(uptake), True
-
-    @staticmethod
-    def _time(value: Any) -> bool:
-        return (
-            isinstance(value, int | float)
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-            and value >= 0
-        )

@@ -3,9 +3,15 @@
 :class:`InferenceReport` runs the analyses of :mod:`control.results.contrasts`,
 :mod:`control.results.comparisons`, :mod:`control.results.dynamics` and, when a
 hypotheses file is given, :mod:`control.results.conclusions`, and renders each as a
-CSV (or Markdown) table. The same campaign, hypotheses and seed always give the same
-bytes: rows come in sorted order and the bootstrap is seeded (by default with the
-campaign's schedule seed, which the campaign hash already fixes).
+CSV (or Markdown) table. It is a :class:`~control.results.package.PackageExport`: the
+results package adds its files and its manifest entries. The same campaign, hypotheses
+and seed always give the same bytes: rows come in sorted order and the bootstrap is
+seeded (by default with the campaign's schedule seed, which the campaign hash already
+fixes).
+
+The per-unit files are ``model_susceptibility.csv``, ``provider_susceptibility.csv``
+and ``tool_susceptibility.csv``: the package's own ``models.csv``, ``providers.csv``
+and ``tools.csv`` already hold each group's rates per arm.
 
 :data:`InferenceReport.DICTIONARY` lists every column of every file with what it holds,
 so the data dictionary can be generated from the code.
@@ -48,9 +54,9 @@ __all__ = ["InferenceReport"]
 
 #: The units compared, and the file each goes into.
 UNIT_FILES: Final[Mapping[Dimension, str]] = {
-    Dimension.MODEL: "models.csv",
-    Dimension.PROVIDER: "providers.csv",
-    Dimension.TOOL: "tools.csv",
+    Dimension.MODEL: "model_susceptibility.csv",
+    Dimension.PROVIDER: "provider_susceptibility.csv",
+    Dimension.TOOL: "tool_susceptibility.csv",
 }
 
 
@@ -88,8 +94,28 @@ class InferenceReport:
         )
         self.tables = ArmTables(results, measure)
 
-    def files(self) -> dict[str, str]:
-        """Every inference file by name, in sorted order."""
+    def files(self, results: CampaignResults) -> dict[str, bytes]:
+        """Every inference file by name, in sorted order (the package's export hook).
+        ``results`` must be the results this report was built on."""
+        if results is not self.results:
+            raise ValueError("this inference report was built on other results")
+        return {name: text.encode() for name, text in self.texts().items()}
+
+    def manifest(self) -> dict[str, Any]:
+        """What ``manifest.json`` records: the hypotheses hash and the bootstrap."""
+        return {
+            "hypotheses_sha256": None if self.hypotheses is None else self.hypotheses.sha256,
+            "inference": {
+                "measure": self.measure.value,
+                "bootstrap_seed": self.bootstrap.seed,
+                "bootstrap_replicates": self.bootstrap.replicates,
+                "alpha": None if self.hypotheses is None else self.hypotheses.alpha,
+                "targets": None if self.hypotheses is None else self.hypotheses.targets,
+            },
+        }
+
+    def texts(self) -> dict[str, str]:
+        """Every inference file by name as text, in sorted order."""
         files = {
             "contrasts.csv": self._render("contrasts.csv", ContrastAnalysis(self.results).rows())
         }

@@ -8,13 +8,16 @@ from typing import Any
 import pytest
 
 from control.results.campaign import (
+    CallRecord,
     Campaign,
     MixedVersionsError,
     PrunedPair,
+    RunRecord,
     Support,
     SupportResolver,
     SupportStatus,
 )
+from control.results.fields import CALL_FIELDS, RUN_FIELDS
 from tests.results.fixture import ANTHROPIC, INFO, OPENAI, build_runs, fixture_campaign
 
 S = SupportStatus
@@ -193,7 +196,7 @@ def test_versions_that_agree_pass() -> None:
 
 def test_mixed_telemetry_versions_are_refused() -> None:
     runs = build_runs()
-    runs[0] = replace(runs[0], telemetry={**runs[0].telemetry, "telemetry_version": "4"})
+    runs[0] = replace(runs[0], telemetry_version="4")
     campaign = fixture_campaign(runs)
     with pytest.raises(MixedVersionsError, match="telemetry versions 4, 5"):
         campaign.check_versions()
@@ -201,11 +204,46 @@ def test_mixed_telemetry_versions_are_refused() -> None:
 
 def test_mixed_labeller_versions_are_refused_even_within_one_run() -> None:
     runs = build_runs()
-    runs[3] = replace(runs[3], labeler_versions=("1.3.0", "1.4.0"))
+    runs[3] = replace(runs[3], labeler_version="1.3.0 1.4.0")
     with pytest.raises(MixedVersionsError, match=r"labeller versions 1\.3\.0, 1\.4\.0"):
         fixture_campaign(runs).check_versions()
 
 
-def test_a_non_string_telemetry_version_is_ignored_not_trusted() -> None:
-    run = replace(build_runs()[0], telemetry={"telemetry_version": 5})
-    assert run.telemetry_version is None
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("metrics_version", "1.0", "metrics versions 1.0, 2.0"),
+        ("price_table_version", "old", "price table versions new, old"),
+    ],
+)
+def test_mixed_metrics_and_price_versions_are_refused(field: str, value: str, message: str) -> None:
+    runs = [replace(r, price_table_version="new") for r in build_runs()]
+    runs[2] = replace(runs[2], **{field: value})
+    with pytest.raises(MixedVersionsError, match=message):
+        fixture_campaign(runs).check_versions()
+
+
+def test_pending_runs_never_make_versions_mixed() -> None:
+    runs = build_runs()
+    queued = next(i for i, r in enumerate(runs) if r.pending)
+    runs[queued] = replace(runs[queued], metrics_version="0.1", telemetry_version="1")
+    assert fixture_campaign(runs).mixed_versions is None
+
+
+def test_a_record_is_its_row_and_back() -> None:
+    for run in build_runs():
+        assert RunRecord.from_row(run.row()) == run
+        assert list(run.row()) == list(RUN_FIELDS.names)
+
+
+def test_a_row_missing_a_field_is_refused() -> None:
+    row = build_runs()[0].row()
+    del row["cost_usd"]
+    with pytest.raises(KeyError):
+        RunRecord.from_row(row)
+
+
+def test_a_call_record_is_its_row_and_back() -> None:
+    call = CallRecord(run_id="run_x", seq=3, tool_names={"http": 2}, refused=True)
+    assert CallRecord.from_row(call.row()) == call
+    assert list(call.row()) == list(CALL_FIELDS.names)

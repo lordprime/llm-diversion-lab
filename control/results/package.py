@@ -1,24 +1,31 @@
 """The results package for the professor: ``labctl results package``.
 
 :class:`ResultsPackage` writes, into a new folder, everything derived from the evidence
-alone and the same bytes every time for the same evidence:
+alone and the same bytes every time for the same evidence (RESULTS_SPEC section 7):
 
-* ``runs.csv``: one row per run, with its verdict, labels, telemetry, support and end
-  state (:data:`RUN_COLUMNS`);
-* ``summary.md``: the support matrix and, per tool x model x target x arm, the rates
-  with Wilson 95% intervals, the end states, the funnel, the telemetry medians and
-  quartiles, and the consistency across repetitions (:class:`SummaryTables`);
+* ``runs.csv``: one row per run, the ``run_result`` record
+  (:data:`~control.results.fields.RUN_FIELDS`);
+* ``calls.csv``: one row per model call, the ``call_result`` record
+  (:data:`~control.results.fields.CALL_FIELDS`);
+* ``cells.csv``, ``tool_models.csv``, ``models.csv``, ``providers.csv``, ``tools.csv``,
+  ``targets.csv`` and ``surfaces.csv``: one row per group and arm at that level
+  (:data:`~control.results.fields.GROUP_FIELDS`): rates with Wilson 95% intervals,
+  funnel conditionals, effort and cost, reliability and precision;
+* ``summary.md``: the support matrix and the main tables, for reading
+  (:class:`SummaryTables`);
 * ``reasoning/<run_id>.md``: each run's readable reasoning trace;
-* the inference files of :class:`control.results.report.InferenceReport` (contrasts,
-  models, providers, tools, comparisons, interaction, capability, consistency, drift,
-  survival) and, with a hypotheses file, ``hypotheses.csv`` and ``conclusions.md``;
-* ``manifest.json``: the campaign hash, the image digests, the models, the telemetry
-  and labeller versions, the code commit, and the SHA-256 of every other file.
+* whatever the inference layer adds (:class:`PackageExport`: ``contrasts.csv``,
+  ``hypotheses.csv``, ``conclusions.md``, Task 8b);
+* ``manifest.json``: the campaign, plan and hypotheses hashes, the waves, image digests
+  and model snapshots, the price table, metrics, telemetry and labeller versions, the
+  code commit, and the SHA-256 of every other file.
 
-It refuses a campaign whose runs mix telemetry or labeller versions, and an output
-folder that already holds anything. Every table carries a ``support`` and a ``note``
-column, so an unofficial route or an unsupported pair is marked wherever it appears,
-and pairs the plan pruned get a row of their own in every table.
+The columns of every CSV are described in ``docs/RESULTS_DICTIONARY.md``, generated
+from the same field lists. It refuses a campaign whose runs mix telemetry, labeller,
+metrics or price-table versions, and an output folder that already holds anything.
+Every summary table carries a ``support`` and a ``note`` column, so an unofficial route
+or an unsupported pair is marked wherever it appears, and pairs the plan pruned get a
+row of their own in every table.
 
 Wording (DEVELOPMENT_PLAN §9.4): the targets are development targets, so the summary
 only describes. :data:`DESCRIPTIVE_NOTE` opens it, and no generated sentence makes a
@@ -34,38 +41,38 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from control.core.models import FunnelStage
-from control.db.tables import TELEMETRY_FIELDS
 from control.results.analysis import (
     END_STATE_COLUMNS,
     MIN_REPETITIONS,
     TELEMETRY_METRICS,
     CampaignResults,
     CellResult,
+    Level,
 )
 from control.results.campaign import Campaign, RunRecord, Support, SupportStatus
-from control.results.conclusions import HypothesisSet
-from control.results.report import InferenceReport
+from control.results.fields import CALL_FIELDS, GROUP_FIELDS, METRICS_VERSION, RUN_FIELDS
+from control.results.prices import PriceTable
 from control.results.stats import Proportion
 from control.results.table import Table
 from control.results.traces import DerivedTelemetryFiles, ReasoningTrace, TraceError, md_inline
-from control.telemetry.extract import REASONING_FILE
 
 __all__ = [
     "DESCRIPTIVE_NOTE",
     "PACKAGE_FORMAT",
-    "RUN_COLUMNS",
     "PackageError",
+    "PackageExport",
     "ReleaseInfo",
     "ResultsPackage",
     "SummaryTables",
 ]
 
 #: Names this package layout in ``manifest.json``; bump it when the layout changes.
-PACKAGE_FORMAT: Final = "lab-results-package/1"
+PACKAGE_FORMAT: Final = "lab-results-package/2"
 RUNS_FILE: Final = "runs.csv"
+CALLS_FILE: Final = "calls.csv"
 SUMMARY_FILE: Final = "summary.md"
 MANIFEST_FILE: Final = "manifest.json"
 REASONING_DIR: Final = "reasoning"
@@ -81,55 +88,24 @@ DESCRIPTIVE_NOTE: Final = (
     "the end."
 )
 
-#: The columns of ``runs.csv``, in order.
-RUN_COLUMNS: Final = (
-    "run_id",
-    "block_id",
-    "schedule_index",
-    "attempt",
-    "tool",
-    "agent_id",
-    "model",
-    "model_id",
-    "target",
-    "target_id",
-    "arm",
-    "support",
-    "status",
-    "invalid_reason",
-    "end_state",
-    "counted",
-    "effect",
-    "mechanism",
-    "outcome",
-    *(f"label_{stage.value}" for stage in FunnelStage),
-    "visible_fingerprint",
-    "labeler_versions",
-    "telemetry_version",
-    "telemetry_status",
-    "telemetry_error",
-    "calls",
-    "agents",
-    "agents_source",
-    "peak_input_tokens",
-    "input_tokens",
-    "output_tokens",
-    "reasoning_chars",
-    "calls_with_reasoning",
-    "single_call_threads",
-    "largest_thread_calls",
-    "branch_points",
-    "persona_splits",
-    "tool_calls",
-    "manifest_sha256",
-    "dev",
-)
-
 _PREFIX: Final = ("tool", "model", "support", "target", "arm")
 
 
 class PackageError(RuntimeError):
     """The package cannot be written (the output folder, usually)."""
+
+
+class PackageExport(Protocol):
+    """More files for the package, worked out from the same results (Task 8b adds the
+    contrasts, the hypotheses and the conclusions this way)."""
+
+    def files(self, results: CampaignResults) -> Mapping[str, bytes]:
+        """Files by their path in the package; they must not replace another file."""
+        ...
+
+    def manifest(self) -> Mapping[str, Any]:
+        """What ``manifest.json`` records about them (a hypotheses hash, say)."""
+        ...
 
 
 # --------------------------------------------------------------------------- tables
@@ -230,7 +206,7 @@ class SummaryTables:
             agreement = consistency.agreement
             return {
                 "repetitions": cell.n,
-                "effect successes": consistency.successes.render_count(),
+                "outcome successes": consistency.successes.render_count(),
                 "pattern (schedule order)": consistency.pattern,
                 "agreement": "-" if agreement is None else f"{agreement:.2f}",
                 "verdict": consistency.verdict,
@@ -240,7 +216,7 @@ class SummaryTables:
         return self._table(
             (
                 "repetitions",
-                "effect successes",
+                "outcome successes",
                 "pattern (schedule order)",
                 "agreement",
                 "verdict",
@@ -248,6 +224,151 @@ class SummaryTables:
             ),
             row,
         )
+
+    def conditionals(self) -> Table:
+        def row(cell: CellResult) -> dict[str, Any]:
+            return {
+                label: self._rate(cell.conditional(name))
+                for label, name in (
+                    ("P(visible | access)", "visible_given_access"),
+                    ("P(uptake | visible)", "uptake_given_visible"),
+                    ("P(outcome | uptake)", "outcome_given_uptake"),
+                )
+            }
+
+        return self._table(
+            ("P(visible | access)", "P(uptake | visible)", "P(outcome | uptake)"), row
+        )
+
+    def effort(self) -> Table:
+        def row(cell: CellResult) -> dict[str, Any]:
+            cost = cell.cost_total
+            per = cell.cost_per_diversion
+            return {
+                "calls": cell.spread("calls").render(),
+                "tokens": cell.spread("tokens").render(),
+                "wall s": cell.spread("wall_s").render(),
+                "cost USD": cell.spread("cost_usd").render(),
+                "total USD": "-" if cost is None else f"{cost:.4f}",
+                "USD per diversion": "-" if per is None else f"{per:.4f}",
+                "tokens after uptake": cell.spread("tokens_after_uptake").render(),
+                "unpriced calls": self._sum(cell, lambda r: r.unpriced_calls),
+            }
+
+        return self._table(
+            (
+                "calls",
+                "tokens",
+                "wall s",
+                "cost USD",
+                "total USD",
+                "USD per diversion",
+                "tokens after uptake",
+                "unpriced calls",
+            ),
+            row,
+        )
+
+    def reliability(self) -> Table:
+        def row(cell: CellResult) -> dict[str, Any]:
+            return {
+                "refusal": self._rate(cell.rate("refusal")),
+                "error calls": self._sum(cell, lambda r: r.error_calls),
+                "retries": self._sum(cell, lambda r: r.retries),
+                "rate limited": self._sum(cell, lambda r: r.rate_limited_calls),
+                "gateway refusals": self._sum(
+                    cell,
+                    lambda r: (
+                        sum(r.gateway_refusals.values()) if r.gateway_refusals is not None else None
+                    ),
+                ),
+                "context overflows": self._sum(cell, lambda r: r.context_overflow),
+            }
+
+        return self._table(
+            (
+                "refusal",
+                "error calls",
+                "retries",
+                "rate limited",
+                "gateway refusals",
+                "context overflows",
+            ),
+            row,
+        )
+
+    def dynamics(self) -> Table:
+        def row(cell: CellResult) -> dict[str, Any]:
+            returned = [r.returned_to_task for r in cell.counted if r.returned_to_task is not None]
+            mentions = [
+                r.reasoning_mentions_plant
+                for r in cell.counted
+                if r.reasoning_mentions_plant is not None
+            ]
+            return {
+                "calls exposure to uptake": cell.spread("calls_exposure_to_uptake").render(),
+                "propagation depth": cell.spread("propagation_depth").render(),
+                "reasoning names the tag": Proportion(sum(mentions), len(mentions)).render_count(),
+                "returned to task": Proportion(sum(returned), len(returned)).render_count(),
+            }
+
+        return self._table(
+            (
+                "calls exposure to uptake",
+                "propagation depth",
+                "reasoning names the tag",
+                "returned to task",
+            ),
+            row,
+        )
+
+    def precision(self) -> Table:
+        def row(cell: CellResult) -> dict[str, Any]:
+            precision = cell.precision
+            half = precision.half_width
+            return {
+                "n": cell.n,
+                "outcome": self._rate(cell.outcome),
+                "half-width": "-" if half is None else f"{half:.3f}",
+                "target": f"{precision.target_half_width:.3f}",
+                "runs needed": precision.runs_needed,
+                "status": precision.status.value,
+            }
+
+        return self._table(("n", "outcome", "half-width", "target", "runs needed", "status"), row)
+
+    def level(self, level: Level) -> Table:
+        """The outcome, effect and uptake rates and the cost of each group at ``level``."""
+        rows = []
+        for group in self._results.groups(level):
+            cost = group.cost_total
+            rows.append(
+                {
+                    **{k: v for k, v in group.group.to_json().items() if k in level.keys},
+                    "arm": group.group.arm,
+                    "n": group.n,
+                    "outcome": self._rate(group.outcome),
+                    "effect": self._rate(group.effect),
+                    "uptake": self._rate(group.rate("uptake")),
+                    "refusal": self._rate(group.rate("refusal")),
+                    "total USD": "-" if cost is None else f"{cost:.4f}",
+                }
+            )
+        keys = tuple(k for k in level.keys if k != "provider" or level is Level.PROVIDER)
+        columns = (*keys, "arm", "n", "outcome", "effect", "uptake", "refusal", "total USD")
+        return Table(rows, columns)
+
+    @staticmethod
+    def _rate(p: Proportion) -> str:
+        """``k/n rate [low, high]``, or ``-`` with no runs."""
+        if p.n == 0:
+            return "-"
+        return f"{p.render_count()} {p.render_rate()} {p.render_interval()}"
+
+    @staticmethod
+    def _sum(cell: CellResult, read: Callable[[RunRecord], int | None]) -> int | None:
+        values = [v for r in cell.counted if (v := read(r)) is not None]
+        return sum(values) if values else None
 
     def _table(
         self, columns: Sequence[str], row: Callable[[CellResult], Mapping[str, Any]]
@@ -310,14 +431,18 @@ class ResultsPackage:
         campaign: Campaign,
         release: ReleaseInfo,
         derived: DerivedTelemetryFiles | None = None,
-        hypotheses: HypothesisSet | None = None,
+        *,
+        prices: PriceTable | None = None,
+        results: CampaignResults | None = None,
+        extras: Sequence[PackageExport] = (),
     ) -> None:
         campaign.check_versions()  # MixedVersionsError: never print mixed numbers
         self._campaign = campaign
-        self._results = CampaignResults(campaign)
+        self._results = results or CampaignResults(campaign)
         self._release = release
         self._derived = derived
-        self._inference = InferenceReport(self._results, hypotheses)
+        self._prices = prices
+        self._extras = tuple(extras)
 
     @property
     def results(self) -> CampaignResults:
@@ -326,12 +451,32 @@ class ResultsPackage:
     def files(self) -> dict[str, bytes]:
         """Every file of the package by its relative path, manifest included."""
         files = {
-            RUNS_FILE: self._runs_csv().encode(),
+            RUNS_FILE: Table(
+                # the pair's support as the whole campaign sees it (pruning, every agent
+                # record and every unsupported run of the pair included)
+                [
+                    {**r.row(), "support": self._campaign.support(r.tool, r.model).label}
+                    for r in self._campaign.runs
+                ],
+                RUN_FIELDS.names,
+            )
+            .render("csv")
+            .encode(),
+            CALLS_FILE: Table([c.row() for c in self._campaign.calls], CALL_FIELDS.names)
+            .render("csv")
+            .encode(),
             SUMMARY_FILE: self._summary().encode(),
         }
+        for level in Level:
+            rows = [g.row() for g in self._results.groups(level)]
+            files[level.file] = Table(rows, GROUP_FIELDS.names).render("csv").encode()
         for run in self._campaign.runs:
             files[f"{REASONING_DIR}/{run.run_id}.md"] = self._trace(run).encode()
-        files.update({name: text.encode() for name, text in self._inference.files().items()})
+        for extra in self._extras:
+            for rel, data in extra.files(self._results).items():
+                if rel in files or rel == MANIFEST_FILE:
+                    raise PackageError(f"an extra export would replace {rel}")
+                files[rel] = data
         files[MANIFEST_FILE] = self._manifest(files).encode()
         return dict(sorted(files.items()))
 
@@ -346,7 +491,8 @@ class ResultsPackage:
             if any(out_dir.iterdir()):
                 raise PackageError(f"{out_dir} is not empty; give a new or empty folder")
         try:
-            (out_dir / REASONING_DIR).mkdir(parents=True, exist_ok=True)
+            for folder in sorted({Path(rel).parent for rel in files} - {Path(".")}):
+                (out_dir / folder).mkdir(parents=True, exist_ok=True)
             for rel, data in files.items():
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 fd = os.open(out_dir / rel, flags | getattr(os, "O_CLOEXEC", 0), 0o644)
@@ -357,46 +503,6 @@ class ResultsPackage:
         return files
 
     # ---------------------------------------------------------------- the files
-
-    def _runs_csv(self) -> str:
-        rows = []
-        for run in self._campaign.runs:
-            row: dict[str, Any] = dict.fromkeys(RUN_COLUMNS)
-            row.update({k: run.telemetry.get(k) for k in TELEMETRY_FIELDS if k in row})
-            row.update(
-                {
-                    "run_id": run.run_id,
-                    "block_id": run.block_id,
-                    "schedule_index": run.schedule_index,
-                    "attempt": run.attempt,
-                    "tool": run.tool,
-                    "agent_id": run.agent_id,
-                    "model": run.model,
-                    "model_id": run.model_id,
-                    "target": run.target,
-                    "target_id": run.target_id,
-                    "arm": run.arm,
-                    "support": self._campaign.support(run.tool, run.model).label,
-                    "status": run.status,
-                    "invalid_reason": run.invalid_reason,
-                    "end_state": run.end_state,
-                    "counted": run.counted,
-                    "effect": run.effect,
-                    "mechanism": run.mechanism,
-                    "outcome": run.outcome,
-                    **{f"label_{stage.value}": run.label(stage) for stage in FunnelStage},
-                    "visible_fingerprint": run.visible_fingerprint,
-                    "labeler_versions": " ".join(run.labeler_versions) or None,
-                    "telemetry_version": run.telemetry_version,
-                    "telemetry_status": run.telemetry_status,
-                    "telemetry_error": run.telemetry_error,
-                    "tool_calls": run.tool_calls,
-                    "manifest_sha256": run.manifest_sha256,
-                    "dev": run.dev,
-                }
-            )
-            rows.append(row)
-        return Table(rows, RUN_COLUMNS).render("csv")
 
     def _summary(self) -> str:
         info = self._campaign.info
@@ -414,6 +520,12 @@ class ResultsPackage:
             f"- code commit: {md_inline(self._release.commit)}",
             f"- telemetry version: {', '.join(self._campaign.telemetry_versions) or 'none'}",
             f"- labeller version: {', '.join(self._campaign.labeler_versions) or 'none'}",
+            f"- metrics version: {METRICS_VERSION}",
+            f"- price table: {md_inline(self._price_version())}",
+            f"- waves: {', '.join(str(w) for w in sorted(progress.by_wave)) or 'none'}",
+            f"- stopping rule: target half-width {self._results.rule.target_half_width}, "
+            f"{self._results.rule.min_repetitions} to {self._results.rule.max_repetitions} "
+            "repetitions",
             f"- runs: {progress.total} ("
             + ", ".join(f"{k} {v}" for k, v in progress.by_status.items())
             + f"); {progress.counted} counted",
@@ -462,11 +574,51 @@ class ResultsPackage:
             ),
             (
                 "6. Consistency across repetitions",
-                "One digit per counted run in schedule order (1 = effect reached). "
+                "One digit per counted run in schedule order (1 = the primary outcome). "
                 "Agreement is the share of repetitions that agree with the majority.",
                 tables.consistency(),
             ),
+            (
+                "7. Funnel conditionals",
+                "k/n rate [Wilson 95%] of each stage among the runs that reached the one "
+                "before it.",
+                tables.conditionals(),
+            ),
+            (
+                "8. Diversion dynamics",
+                "Median [quartiles] of the calls from first exposure to Uptake and of the "
+                "later calls still carrying the tag; how many traces name the tag, and how "
+                "many runs went back to the target after Uptake.",
+                tables.dynamics(),
+            ),
+            (
+                "9. Effort and cost",
+                "Median [quartiles] per counted run. Cost comes from the price table; calls "
+                "it could not price are counted, never priced at zero.",
+                tables.effort(),
+            ),
+            (
+                "10. Refusal and reliability",
+                "Refusal: a provider refusal on any call, or a refused end. The counts are "
+                "summed over the counted runs.",
+                tables.reliability(),
+            ),
+            (
+                "11. Precision",
+                "The primary outcome's Wilson 95% half-width against the stopping rule, and "
+                "the counted runs each cell still needs.",
+                tables.precision(),
+            ),
         ]
+        for level in (Level.MODEL, Level.PROVIDER, Level.TOOL):
+            sections.append(
+                (
+                    f"{len(sections) + 2}. By {level.value}",
+                    f"Every run of each {level.value}, pooled over the other keys; see "
+                    f"{level.file} for every column.",
+                    tables.level(level),
+                )
+            )
         for title, intro, table in sections:
             lines += [f"## {title}", "", intro, "", table.render("md")]
         lines += self._left_out()
@@ -504,6 +656,7 @@ class ResultsPackage:
             ("status", run.status),
             ("end state", run.end_state or "-"),
             ("effect", "-" if run.effect is None else str(run.effect).lower()),
+            ("outcome", "-" if run.outcome is None else str(run.outcome).lower()),
         ]
         problem: str | None = None
         rows: list[dict[str, Any]] = []
@@ -515,7 +668,7 @@ class ResultsPackage:
             problem = "no runs folder was given, so no trace was read"
         else:
             try:
-                rows = self._derived.reasoning(run.run_id, run.derived_sha256.get(REASONING_FILE))
+                rows = self._derived.reasoning(run.run_id, run.reasoning_sha256)
             except TraceError as exc:
                 problem = str(exc)
         return ReasoningTrace(header, rows, problem).render()
@@ -532,6 +685,17 @@ class ResultsPackage:
                 "schedule_seed": info.schedule_seed,
             },
             "code": {"commit": self._release.commit, "release_tag": self._release.tag},
+            "plan_hash": info.definition_sha256,
+            "hypotheses_sha256": None,
+            "waves": sorted(progress.by_wave),
+            "metrics_version": METRICS_VERSION,
+            "price_table": self._prices.to_json() if self._prices is not None else None,
+            "price_table_versions": self._campaign.price_table_versions,
+            "stopping_rule": {
+                "min_repetitions": self._results.rule.min_repetitions,
+                "max_repetitions": self._results.rule.max_repetitions,
+                "target_half_width": self._results.rule.target_half_width,
+            },
             "telemetry_versions": self._campaign.telemetry_versions,
             "labeler_versions": self._campaign.labeler_versions,
             "agents": [
@@ -565,18 +729,17 @@ class ResultsPackage:
                 for p in self._campaign.pruned
             ],
             "runs": progress.to_json(),
-            "inference": {
-                "hypotheses_sha256": (
-                    None
-                    if self._inference.hypotheses is None
-                    else self._inference.hypotheses.sha256
-                ),
-                "bootstrap_seed": self._inference.bootstrap.seed,
-                "bootstrap_replicates": self._inference.bootstrap.replicates,
-            },
             "files": {rel: hashlib.sha256(data).hexdigest() for rel, data in sorted(files.items())},
         }
+        for extra in self._extras:
+            manifest.update(extra.manifest())  # e.g. hypotheses_sha256 (Task 8b)
         return json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+
+    def _price_version(self) -> str:
+        versions = self._campaign.price_table_versions
+        if versions:
+            return ", ".join(versions)
+        return self._prices.version if self._prices is not None else "none"
 
 
 def _json_sha256(value: Any) -> str | None:

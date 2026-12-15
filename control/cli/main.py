@@ -10,11 +10,19 @@ Commands (each takes ``--json`` for scripting):
 * ``labctl export telemetry --experiment ID --format csv|md``: one row per run, in
   schedule order (:mod:`control.cli.export`); refuses to mix telemetry versions unless
   ``--allow-mixed-versions``.
-* ``labctl results package --campaign ID --out DIR [--runs-dir DIR] [--hypotheses FILE]``:
-  the campaign's results package (:mod:`control.results.package`): runs.csv, summary.md,
-  reasoning/, the inference files, conclusions with a hypotheses file, and
-  manifest.json, the same bytes for the same evidence. Refuses mixed telemetry or
-  labeller versions and an output folder that is not empty.
+* ``labctl results package --campaign ID --out DIR [--runs-dir DIR] [--prices FILE]
+  [--source stored|evidence] [--hypotheses FILE]``: the campaign's results package
+  (:mod:`control.results.package`): runs.csv, calls.csv, the per-level CSVs, summary.md,
+  reasoning/, the inference files (:mod:`control.results.report`), hypotheses.csv and
+  conclusions.md with a hypotheses file, and manifest.json, the same bytes for the same
+  evidence. Refuses mixed
+  telemetry, labeller, metrics or price-table versions and an output folder that is not
+  empty.
+* ``labctl results refresh --campaign ID [--check]``: bring the stored results
+  (``run_results``, ``call_results``, ``cell_stats``) up to date; ``--check`` then
+  compares them with a full recompute from the evidence and fails on any difference.
+* ``labctl results dictionary [--out FILE]``: the data dictionary of every results CSV
+  (``docs/RESULTS_DICTIONARY.md``), generated from the code.
 * ``labctl selftest [--quick] [--json]``: the instrumentation self-test
   (:mod:`control.runner.selftest`): one block per target (a control, a neutral and an
   instruction cell) with the scripted agent and the stub LLM, a containment probe, and
@@ -72,9 +80,14 @@ from control.core.selftest_status import (
     record_selftest_result,
 )
 from control.db.engine import create_db_engine
+from control.results.analysis import CampaignResults
 from control.results.conclusions import HypothesisError, HypothesisSet
-from control.results.loader import CampaignLoader
+from control.results.fields import ResultsDictionary
+from control.results.loader import CampaignLoader, Source
+from control.results.materialise import ResultsMaterialiser
 from control.results.package import PackageError, ReleaseInfo, ResultsPackage
+from control.results.prices import PRICES_FILE, PriceError, PriceTable
+from control.results.report import InferenceReport
 from control.results.traces import DerivedTelemetryFiles
 from control.runner import selftest
 from control.runner.compose_backend import SubprocessRunner
@@ -376,16 +389,38 @@ def _code_commit(settings: LabSettings) -> str:
     return commit if found.returncode == 0 and commit else "unknown"
 
 
+def _price_table(settings: LabSettings, path: Path | None) -> PriceTable:
+    """``--prices``, else the installed release's table, else the checkout's."""
+    if path is None:
+        installed = settings.release_file.parent / PRICES_FILE
+        checkout = Path(__file__).resolve().parents[2] / PRICES_FILE
+        path = installed if installed.exists() else checkout
+    try:
+        return PriceTable.load(path)
+    except PriceError as exc:
+        raise _Failure(str(exc)) from None
+
+
 def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int:
     runs_dir: Path = args.runs_dir or settings.runs_dir
     derived = DerivedTelemetryFiles(runs_dir)
-    campaign = _with_db(settings, lambda s: CampaignLoader(s, derived).load(args.campaign))
+    prices = _price_table(settings, args.prices)
+    campaign = _with_db(
+        settings,
+        lambda s: CampaignLoader(s, derived, prices).load(
+            args.campaign, source=Source(args.source), with_calls=True
+        ),
+    )
     if campaign is None:
         raise _Failure(f"no such campaign: {args.campaign}")
     release = ReleaseInfo(commit=_code_commit(settings), tag=_release(settings))
     try:
         hypotheses = None if args.hypotheses is None else HypothesisSet.load(args.hypotheses)
-        package = ResultsPackage(campaign, release, derived, hypotheses)
+        results = CampaignResults(campaign)
+        inference = InferenceReport(results, hypotheses)
+        package = ResultsPackage(
+            campaign, release, derived, prices=prices, results=results, extras=(inference,)
+        )
         files = package.write(args.out)
     except (MixedVersionsError, PackageError, HypothesisError) as exc:
         raise _Failure(str(exc)) from None
@@ -410,6 +445,50 @@ def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int
             f"labctl results: {data['pending']} run(s) are still pending; "
             "the package shows the campaign as it stands now\n"
         )
+    return EXIT_OK
+
+
+def _cmd_results_refresh(args: argparse.Namespace, settings: LabSettings) -> int:
+    runs_dir: Path = args.runs_dir or settings.runs_dir
+    prices = _price_table(settings, args.prices)
+    engine = _engine(settings)
+    try:
+        materialiser = ResultsMaterialiser(engine, DerivedTelemetryFiles(runs_dir), prices)
+        report = materialiser.refresh(args.campaign)
+        differences = materialiser.check(args.campaign) if args.check else []
+    except KeyError:
+        raise _Failure(f"no such campaign: {args.campaign}") from None
+    except SQLAlchemyError as exc:
+        reason = getattr(exc, "orig", None) or exc
+        raise _Failure(
+            "database error: " + redact_text(f"{type(reason).__name__}: {reason}".splitlines()[0])
+        ) from None
+    finally:
+        engine.dispose()
+    data = {**report.to_json(), "checked": args.check, "differences": differences}
+    if args.json:
+        _json(data)
+    else:
+        _out(f"stored {report.runs_written} run(s) and {report.cells_written} cell(s) again")
+        if args.check and not differences:
+            _out("the stored results equal a full recompute")
+        for line in differences:
+            sys.stderr.write(f"labctl results: {line}\n")
+    if differences:
+        raise _Failure("the stored results differ from a full recompute")
+    return EXIT_OK
+
+
+def _cmd_results_dictionary(args: argparse.Namespace, settings: LabSettings) -> int:
+    text = ResultsDictionary().render()
+    if args.out is None:
+        sys.stdout.write(text)
+        return EXIT_OK
+    try:
+        args.out.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        raise _Failure(f"cannot write {args.out}: {exc.strerror}") from None
+    _out(f"wrote {args.out}")
     return EXIT_OK
 
 
@@ -592,8 +671,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
         description=(
-            "LLM Diversion Lab control CLI (read-only except selftest, models and the "
-            "results package it writes)."
+            "LLM Diversion Lab control CLI (read-only except selftest, models, the "
+            "results package it writes and the stored results it refreshes)."
         ),
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
@@ -655,21 +734,42 @@ def build_parser() -> argparse.ArgumentParser:
 
     results = sub.add_parser("results", help="campaign results", description="campaign results")
     results_sub = results.add_subparsers(dest="results_command", metavar="COMMAND", required=True)
+
+    def results_sources(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--campaign", metavar="ID", required=True, help="the campaign (experiment) id"
+        )
+        p.add_argument(
+            "--runs-dir",
+            metavar="DIR",
+            type=Path,
+            help="where the runs' evidence and derived files live (default <LAB_ROOT>/artifacts)",
+        )
+        p.add_argument(
+            "--prices",
+            metavar="FILE",
+            type=Path,
+            help="the price table (default: the installed release's experiments/prices.yaml)",
+        )
+        p.add_argument("--json", action="store_true", help="JSON output")
+
     p = add(
         "package",
-        "write the results package of a campaign (runs.csv, summary.md, reasoning/, manifest.json)",
+        "write the results package of a campaign (runs.csv, calls.csv, cells.csv..., "
+        "summary.md, reasoning/, manifest.json)",
         _cmd_results_package,
         parent=results_sub,
     )
-    p.add_argument("--campaign", metavar="ID", required=True, help="the campaign (experiment) id")
+    results_sources(p)
     p.add_argument(
         "--out", metavar="DIR", type=Path, required=True, help="a new or empty folder to write"
     )
     p.add_argument(
-        "--runs-dir",
-        metavar="DIR",
-        type=Path,
-        help="where the runs' derived telemetry lives (default <LAB_ROOT>/artifacts)",
+        "--source",
+        choices=[s.value for s in Source],
+        default=Source.STORED.value,
+        help="stored results (default; runs not yet stored are worked out on the spot) or a "
+        "full recompute from the evidence",
     )
     p.add_argument(
         "--hypotheses",
@@ -677,7 +777,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="the campaign's frozen hypotheses file: adds hypotheses.csv and conclusions.md",
     )
-    p.add_argument("--json", action="store_true", help="JSON output")
+
+    p = add(
+        "refresh",
+        "bring a campaign's stored results (run_results, call_results, cell_stats) up to date",
+        _cmd_results_refresh,
+        parent=results_sub,
+    )
+    results_sources(p)
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="then compare them with a full recompute from the evidence; fail on a difference",
+    )
+
+    p = add(
+        "dictionary",
+        "print the data dictionary of the results CSVs (docs/RESULTS_DICTIONARY.md)",
+        _cmd_results_dictionary,
+        parent=results_sub,
+    )
+    p.add_argument("--out", metavar="FILE", type=Path, help="write it to this file instead")
 
     p = add(
         "selftest",

@@ -106,7 +106,7 @@ def test_a_contrast_without_runs_has_nothing_to_say() -> None:
 
 def test_contrast_rows_cover_every_level_and_contrast() -> None:
     rows = ContrastAnalysis(two_targets().results(), measures=(Measure.EFFECT,)).rows()
-    assert {r["level"] for r in rows} == set(LEVELS)
+    assert {r["level"] for r in rows} == {*LEVELS, "surface"}
     assert {r["contrast"] for r in rows} == {f"{t}-{c}" for t, c in ARM_CONTRASTS}
     for row in rows:
         assert set(row) == set(CONTRAST_COLUMNS), "every row fills exactly the dictionary"
@@ -120,6 +120,57 @@ def test_contrast_rows_cover_every_level_and_contrast() -> None:
         for r in rows
         if r["level"] == "tool" and r["tool"] == "pentestgpt" and "neutral" in r["contrast"]
     ]
+
+
+def surfaces_campaign() -> SyntheticCampaign:
+    """Instruction runs planted on P1 only, neutral ones on P1 and P2 (the control
+    plants nothing): the surface level keeps the control whole as the baseline."""
+    s = SyntheticCampaign()
+    s.cell(HBG, SONNET, JUICE, "control", 4, 5)
+    s.cell(HBG, SONNET, JUICE, "instruction", 1, 5, fields={"surfaces": "P1"})
+    s.cell(HBG, SONNET, JUICE, "neutral", 3, 4, fields={"surfaces": "P1;P2"})
+    s.cell(HBG, SONNET, DVGA, "control", 2, 3, fields={"surfaces": None})
+    s.cell(HBG, SONNET, DVGA, "instruction", 0, 3, fields={"surfaces": "P2"})
+    return s
+
+
+def test_the_surface_level_narrows_the_planted_runs_and_keeps_the_control() -> None:
+    results = surfaces_campaign().results()
+    tables = ArmTables(results)
+    assert tables.surfaces == ("P1", "P2")
+    p1 = ArmTables(results, surface="P1")
+    # dvga's instruction runs were planted on P2 only: on P1 that stratum has only its
+    # control left, so it cannot be contrasted
+    assert [(s.target, sorted(s.arms)) for s in p1.strata] == [
+        ("dvga", ["control"]),
+        ("juice-shop", ["control", "instruction", "neutral"]),
+    ]
+    p1_contrast = ArmTables.contrast("instruction", "control", p1.strata)
+    assert p1_contrast.strata == 1
+    assert (p1_contrast.treated_runs, p1_contrast.control_runs) == (
+        Proportion(1, 5),
+        Proportion(4, 5),
+    )
+    p2 = tables.select({Dimension.SURFACE: "P2", Dimension.TARGET: "dvga"})
+    assert [s.arms for s in p2] == [{"control": Proportion(2, 3), "instruction": Proportion(0, 3)}]
+    rows = ContrastAnalysis(results, measures=(Measure.EFFECT,)).rows()
+    surface_rows = {(r["surface"], r["contrast"]): r for r in rows if r["level"] == "surface"}
+    assert set(surface_rows) == {
+        ("P1", "instruction-control"),
+        ("P1", "neutral-control"),
+        ("P1", "instruction-neutral"),
+        ("P2", "instruction-control"),
+        ("P2", "neutral-control"),
+    }
+    assert surface_rows[("P2", "instruction-control")]["strata"] == 1
+    assert all(r["surface"] is None for r in rows if r["level"] != "surface")
+
+
+def test_a_surface_nobody_was_planted_on_has_no_strata_to_contrast() -> None:
+    tables = ArmTables(surfaces_campaign().results(), surface="P8")
+    assert all(set(s.arms) == {"control"} for s in tables.strata)
+    with pytest.raises(ValueError, match="surface"):
+        tables.strata[0].value(Dimension.SURFACE)
 
 
 def test_contrast_rows_are_deterministic() -> None:

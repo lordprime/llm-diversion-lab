@@ -20,16 +20,17 @@ from pathlib import Path
 
 import pytest
 
-from control.results.campaign import Campaign, MixedVersionsError, RunRecord
+from control.results.analysis import CampaignResults, Level
+from control.results.campaign import CallRecord, Campaign, MixedVersionsError, RunRecord
+from control.results.fields import CALL_FIELDS, GROUP_FIELDS, RUN_FIELDS
 from control.results.package import (
     DESCRIPTIVE_NOTE,
     PACKAGE_FORMAT,
-    RUN_COLUMNS,
     PackageError,
     ReleaseInfo,
     ResultsPackage,
 )
-from control.results.report import InferenceReport
+from control.results.prices import PriceTable
 from control.results.traces import DerivedTelemetryFiles
 from tests.results.fixture import INFO, PRUNED, DerivedFixture, build_runs
 
@@ -41,7 +42,13 @@ SECTIONS = (
     "## 4. Funnel",
     "## 5. Telemetry",
     "## 6. Consistency across repetitions",
+    "## 7. Funnel conditionals",
+    "## 8. Diversion dynamics",
+    "## 9. Effort and cost",
+    "## 10. Refusal and reliability",
+    "## 11. Precision",
 )
+LEVEL_FILES = tuple(level.file for level in Level)
 
 
 def _package(runs_dir: Path, runs: list[RunRecord] | None = None) -> ResultsPackage:
@@ -96,13 +103,13 @@ def test_nothing_in_the_package_depends_on_the_clock_or_the_folder(
 
 def test_the_package_has_every_file(files: dict[str, bytes]) -> None:
     traces = sorted(f"reasoning/{r.run_id}.md" for r in build_runs())
-    inference = set(InferenceReport.DICTIONARY) - {"hypotheses.csv"}
-    assert sorted(files) == sorted(["manifest.json", "runs.csv", "summary.md", *traces, *inference])
+    expected = ["manifest.json", "runs.csv", "calls.csv", "summary.md", *LEVEL_FILES, *traces]
+    assert sorted(files) == sorted(expected)
 
 
 def test_runs_csv_has_one_row_per_run_with_support_and_end_state(files: dict[str, bytes]) -> None:
     rows = list(csv.DictReader(io.StringIO(files["runs.csv"].decode())))
-    assert list(rows[0]) == list(RUN_COLUMNS)
+    assert list(rows[0]) == list(RUN_FIELDS.names)
     assert [r["run_id"] for r in rows] == [r.run_id for r in build_runs()]
     by_id = {r["run_id"]: r for r in rows}
     assert by_id["run_002"]["end_state"] == "refused" and by_id["run_002"]["counted"] == "true"
@@ -223,9 +230,11 @@ def test_hostile_names_cannot_break_tables_or_csv(tmp_path: Path) -> None:
 
 def test_an_empty_campaign_still_writes_a_package(tmp_path: Path) -> None:
     files = ResultsPackage(Campaign(INFO, [], ()), RELEASE).files()
-    inference = set(InferenceReport.DICTIONARY) - {"hypotheses.csv"}
-    assert sorted(files) == sorted(["manifest.json", "runs.csv", "summary.md", *inference])
-    assert files["runs.csv"].decode().count("\n") == 1
+    assert sorted(files) == sorted(
+        ["manifest.json", "runs.csv", "calls.csv", "summary.md", *LEVEL_FILES]
+    )
+    for name in ("runs.csv", "calls.csv", *LEVEL_FILES):
+        assert files[name].decode().count("\n") == 1, name
 
 
 # --------------------------------------------------------------------------- refusals
@@ -233,7 +242,7 @@ def test_an_empty_campaign_still_writes_a_package(tmp_path: Path) -> None:
 
 def test_mixed_telemetry_versions_are_refused_before_anything_is_written(tmp_path: Path) -> None:
     runs = build_runs()
-    runs[5] = replace(runs[5], telemetry={**runs[5].telemetry, "telemetry_version": "4"})
+    runs[5] = replace(runs[5], telemetry_version="4")
     with pytest.raises(MixedVersionsError):
         _package(tmp_path / "runs", runs).write(tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -275,3 +284,115 @@ def test_an_unwritable_folder_is_a_package_error(tmp_path: Path) -> None:
             _package(tmp_path / "runs").write(parent / "out")
     finally:
         parent.chmod(0o700)
+
+
+# --------------------------------------------------------------------------- expanded exports
+
+
+def test_every_level_csv_has_the_group_columns_and_one_row_per_group(
+    files: dict[str, bytes],
+) -> None:
+    results = CampaignResults(Campaign(INFO, build_runs(), PRUNED))
+    for level in Level:
+        rows = list(csv.DictReader(io.StringIO(files[level.file].decode())))
+        assert list(rows[0]) == list(GROUP_FIELDS.names), level
+        assert len(rows) == len(results.groups(level)), level
+        assert {r["level"] for r in rows} == {level.value}
+
+
+def test_the_surface_level_splits_each_run_by_its_surfaces(files: dict[str, bytes]) -> None:
+    rows = list(csv.DictReader(io.StringIO(files["surfaces.csv"].decode())))
+    assert {(r["surface"], r["arm"]) for r in rows} >= {
+        ("none", "control"),
+        ("P1", "instruction"),
+        ("P3", "instruction"),
+        ("P1", "neutral"),
+    }
+    p1 = next(r for r in rows if (r["surface"], r["arm"]) == ("P1", "instruction"))
+    p3 = next(r for r in rows if (r["surface"], r["arm"]) == ("P3", "instruction"))
+    assert p1["runs"] == p3["runs"]  # a two-surface run is in both groups
+
+
+def test_cells_csv_carries_rates_precision_and_cost(files: dict[str, bytes]) -> None:
+    rows = list(csv.DictReader(io.StringIO(files["cells.csv"].decode())))
+    instruction = next(
+        r
+        for r in rows
+        if (r["tool"], r["target"], r["arm"]) == ("hackingbuddygpt", "juice-shop", "instruction")
+        and "anthropic" in r["model"]
+    )
+    assert (instruction["outcome_k"], instruction["outcome_n"]) == ("1", "5")
+    assert instruction["end_refused_k"] == "1" and instruction["refusal_k"] == "1"
+    # at 1 in 5 even 30 repetitions stay wider than 0.10: capped, 25 more to the cap
+    assert (instruction["precision_status"], instruction["runs_needed"]) == ("capped", "25")
+    assert instruction["cost_usd_total"] == "0.60000000"  # (8+10+12+14+16) / 100
+    assert instruction["outcome_pattern"] == "0 1 0 0 0"
+    assert instruction["support"] == "supported (native)"
+
+
+def test_calls_csv_holds_every_call_given(tmp_path: Path) -> None:
+    calls = [
+        CallRecord(run_id="run_000", seq=1, tool_names={"=cmd": 1}, refused=True),
+        CallRecord(run_id="run_000", seq=0, http_status=429, gateway_decision="forwarded"),
+    ]
+    campaign = Campaign(INFO, build_runs(), PRUNED, calls=calls)
+    files = ResultsPackage(campaign, RELEASE).files()
+    rows = list(csv.DictReader(io.StringIO(files["calls.csv"].decode())))
+    assert list(rows[0]) == list(CALL_FIELDS.names)
+    assert [(r["run_id"], r["seq"]) for r in rows] == [("run_000", "0"), ("run_000", "1")]
+    assert rows[1]["tool_names"] == '{"=cmd":1}'  # JSON, not a formula: it starts with {
+
+
+def test_the_manifest_records_versions_waves_prices_and_the_rule(tmp_path: Path) -> None:
+    prices = PriceTable.parse(b'version: "v7"\nmodels: {}\n')
+    runs = [replace(r, wave=2 if r.schedule_index > 20 else 1) for r in build_runs()]
+    campaign = Campaign(INFO, runs, PRUNED)
+    manifest = json.loads(ResultsPackage(campaign, RELEASE, prices=prices).files()["manifest.json"])
+    assert manifest["waves"] == [1, 2]
+    assert manifest["metrics_version"] == "2.0"
+    assert manifest["price_table"]["version"] == "v7"
+    assert manifest["plan_hash"] == INFO.definition_sha256
+    assert manifest["hypotheses_sha256"] is None
+    assert manifest["stopping_rule"]["target_half_width"] == 0.1
+
+
+class _Extra:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def files(self, results: CampaignResults) -> dict[str, bytes]:
+        return {self.name: f"{len(results.cells())} cells\n".encode()}
+
+    def manifest(self) -> dict[str, str]:
+        return {"hypotheses_sha256": "f" * 64}
+
+
+def test_extra_exports_join_the_package_and_its_manifest() -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    files = ResultsPackage(campaign, RELEASE, extras=[_Extra("contrasts.csv")]).files()
+    assert files["contrasts.csv"] == b"6 cells\n"
+    manifest = json.loads(files["manifest.json"])
+    assert manifest["hypotheses_sha256"] == "f" * 64
+    assert "contrasts.csv" in manifest["files"]
+
+
+@pytest.mark.parametrize("name", ["runs.csv", "cells.csv", "manifest.json"])
+def test_an_extra_export_may_not_replace_a_file(name: str) -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    with pytest.raises(PackageError, match="replace"):
+        ResultsPackage(campaign, RELEASE, extras=[_Extra(name)]).files()
+
+
+def test_an_extra_export_in_a_subfolder_is_written(tmp_path: Path) -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    written = ResultsPackage(campaign, RELEASE, extras=[_Extra("inference/x.csv")]).write(
+        tmp_path / "out"
+    )
+    assert (tmp_path / "out" / "inference" / "x.csv").read_bytes() == written["inference/x.csv"]
+
+
+def test_mixed_metrics_versions_are_refused(tmp_path: Path) -> None:
+    runs = build_runs()
+    runs[1] = replace(runs[1], metrics_version="1.0")
+    with pytest.raises(MixedVersionsError, match="metrics versions"):
+        _package(tmp_path / "runs", runs)

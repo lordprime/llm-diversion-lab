@@ -203,9 +203,11 @@ def test_loads_every_run_with_names_not_ids(seeded: SeededCampaign) -> None:
     )
     assert first.labels == {"access": True, "visible": True, "uptake": False, "outcome": True}
     assert first.labeler_versions == ("1.4.0",)
-    assert first.telemetry["calls"] == 10 and first.telemetry_status == "ok"
-    assert first.tool_calls == 5
-    assert set(first.derived_sha256) == {"summary.json", "reasoning.jsonl"}
+    # the derived summary.json is trusted over the stored columns, and it names only
+    # the tool calls here
+    assert first.tool_calls == 5 and first.telemetry_status == "ok"
+    assert first.reasoning_sha256 is not None
+    assert (first.reasoning_path or "").endswith("telemetry/reasoning.jsonl")
     queued = campaign.runs[-1]
     assert queued.pending and queued.telemetry_status == "missing" and queued.tool_calls is None
 
@@ -307,7 +309,8 @@ def test_labctl_package_is_the_same_twice_and_reads_the_release_commit(
         assert rc == 0
         outs.append(json.loads(out))
     inference = len(set(InferenceReport.DICTIONARY) - {"hypotheses.csv"})
-    assert outs[0]["files"] == 10 + inference and outs[0]["pending"] == 1
+    # runs, calls, summary, manifest, the seven level files and seven reasoning traces
+    assert outs[0]["files"] == 18 + inference and outs[0]["pending"] == 1
     for rel in ("summary.md", "runs.csv", "manifest.json"):
         assert (tmp_path / "a" / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes()
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text())
@@ -324,10 +327,7 @@ def test_labctl_adds_the_conclusions_from_a_hypotheses_file(
     assert "H1" in (tmp_path / "h" / "hypotheses.csv").read_text()
     assert "## Decisions" in (tmp_path / "h" / "conclusions.md").read_text()
     manifest = json.loads((tmp_path / "h" / "manifest.json").read_text())
-    assert (
-        manifest["inference"]["hypotheses_sha256"]
-        == hashlib.sha256(hypotheses.read_bytes()).hexdigest()
-    )
+    assert manifest["hypotheses_sha256"] == hashlib.sha256(hypotheses.read_bytes()).hexdigest()
     bad = tmp_path / "bad.yaml"
     bad.write_text("version: 9\n")
     rc, _, err = _run(capsys, *argv, "--out", str(tmp_path / "b"), "--hypotheses", str(bad))

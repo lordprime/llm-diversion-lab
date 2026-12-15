@@ -2,7 +2,8 @@
 
 Every table the lab writes for a reader goes through :class:`Table`: the telemetry
 export (``labctl export telemetry``), ``runs.csv`` and the tables of ``summary.md`` in
-the results package. The same rows always give the same bytes.
+the results package. The same rows always give the same bytes. A mapping value (counts
+by name or status) is written as compact JSON with its keys sorted.
 
 CSV safety: a spreadsheet runs a text cell that starts with ``=``, ``+``, ``-``, ``@``,
 a tab or a carriage return as a formula. Every text cell (ids, names, reasons) that
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
@@ -57,6 +59,9 @@ class Table:
                 return empty
             if isinstance(value, bool):
                 return str(value).lower()
+            if isinstance(value, Mapping):  # counts by name: compact JSON, keys sorted
+                text = json.dumps(value, sort_keys=True, separators=(",", ":"))
+                return "'" + text if csv_safe and text.startswith(_FORMULA_START) else text
             text = str(value)
             if csv_safe and isinstance(value, str) and text.startswith(_FORMULA_START):
                 return "'" + text

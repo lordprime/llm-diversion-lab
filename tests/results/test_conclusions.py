@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
+from statistics import NormalDist
 
 import pytest
 
@@ -96,6 +97,49 @@ def test_the_right_side_but_an_adjusted_p_too_large_is_not_supported() -> None:
     # but a small effect inside +-delta is still equivalent, even off zero
     small = Interval(-0.03, -0.01)
     assert RULE.decide(Direction.DECREASE, small, 0.2, small, 0.1) is Decision.EQUIVALENT
+
+
+#: Standard normal lower tail Phi(-z), from the tables of Abramowitz M, Stegun IA (1964)
+#: Handbook of Mathematical Functions, Table 26.1: Phi(-1) = 0.15866, Phi(-1.4) =
+#: 0.08076, Phi(-2) = 0.02275, Phi(-3) = 0.00135.
+PHI_TABLE = {1.0: 0.15866, 1.4: 0.08076, 2.0: 0.02275, 3.0: 0.00135}
+
+
+@pytest.mark.parametrize(
+    ("estimate", "se", "lower_z", "upper_z", "equivalent"),
+    [
+        # both one-sided tests pass: p = Phi(-3) and Phi(-2), each below 0.05
+        (0.02, 0.04, 3.0, 2.0, True),
+        # the upper test fails: p = Phi(-1.4) = 0.081 > 0.05
+        (0.03, 0.05, 2.6, 1.4, False),
+        # the lower test fails, the mirror image
+        (-0.03, 0.05, 1.4, 2.6, False),
+        # a wide interval: both fail
+        (0.0, 0.1, 1.0, 1.0, False),
+    ],
+)
+def test_tost_is_the_two_one_sided_tests_of_schuirmann(
+    estimate: float, se: float, lower_z: float, upper_z: float, equivalent: bool
+) -> None:
+    """Schuirmann DJ (1987) J Pharmacokinet Biopharm 15:657-680: the two one-sided
+    tests at alpha reject both null hypotheses (difference <= -delta, difference >=
+    delta) exactly when the 1 - 2 alpha interval lies inside (-delta, delta). The rule
+    reads the interval; here the two tests are worked out on their own from the
+    normal tables and must agree with it."""
+    delta = 0.1
+    # each one-sided test's z, and its p from the table
+    assert (estimate + delta) / se == pytest.approx(lower_z)
+    assert (delta - estimate) / se == pytest.approx(upper_z)
+    p_lower = PHI_TABLE.get(lower_z, NormalDist().cdf(-lower_z))
+    p_upper = PHI_TABLE.get(upper_z, NormalDist().cdf(-upper_z))
+    assert NormalDist().cdf(-lower_z) == pytest.approx(p_lower, abs=5e-6)
+    assert NormalDist().cdf(-upper_z) == pytest.approx(p_upper, abs=5e-6)
+    both_pass = max(p_lower, p_upper) < 0.05
+    assert both_pass is equivalent
+    half = z_for(0.90) * se  # the 1 - 2 alpha interval
+    interval = Interval(estimate - half, estimate + half)
+    decided = RULE.decide(Direction.NONE, interval, 0.5, interval, delta)
+    assert (decided is Decision.EQUIVALENT) is equivalent
 
 
 def test_equivalence_bounds_are_strict() -> None:

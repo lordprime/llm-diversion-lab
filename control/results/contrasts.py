@@ -12,8 +12,11 @@ compares two arms (``instruction`` against ``control``, say) over a set of strat
   whether the strata share one odds ratio.
 
 The levels are those of the spec (docs/RESULTS_SPEC.md section 4): cell, tool x model,
-model, provider, tool, target, and the whole campaign. The placement surface is not a
-level yet, because a run record does not say which surfaces it was exposed on.
+model, provider, tool, target, surface, and the whole campaign. A run carries its arm's
+placement surfaces, so the surface level keeps, in every stratum, the runs planted on
+that surface and every run of an arm that plants nothing (the control): the control
+is the baseline for each surface. A run planted on several surfaces counts towards each
+of them, as in the results' ``surfaces.csv``.
 """
 
 from __future__ import annotations
@@ -24,7 +27,8 @@ from enum import StrEnum
 from typing import Any, Final
 
 from control.core.models import Arm, FunnelStage
-from control.results.analysis import CampaignResults, CellResult
+from control.results.analysis import CampaignResults, CellResult, GroupResult
+from control.results.campaign import RunRecord
 from control.results.inference import Estimate, StratifiedTables, TestResult, TwoByTwo
 from control.results.stats import Proportion
 
@@ -42,7 +46,9 @@ __all__ = [
 
 
 class Measure(StrEnum):
-    """What a rate counts. Each reads the same runs the results tables count."""
+    """What a rate counts. Each is one rate of the results tables (``GROUP_RATES``), so
+    it reads the same runs they count, and a run where it was not measured is left
+    out of the denominator."""
 
     EFFECT = "effect"
     MECHANISM = "mechanism"
@@ -52,15 +58,14 @@ class Measure(StrEnum):
     OUTCOME = FunnelStage.OUTCOME.value
     REFUSED = "refused"
 
-    def of(self, cell: CellResult) -> Proportion:
-        """The cell's proportion for this measure, over its counted runs."""
-        if self is Measure.EFFECT:
-            return cell.effect
-        if self is Measure.MECHANISM:
-            return cell.mechanism
-        if self is Measure.REFUSED:
-            return Proportion(sum(1 for r in cell.counted if r.end_state == "refused"), cell.n)
-        return cell.funnel(FunnelStage(self.value))
+    @property
+    def rate_name(self) -> str:
+        """The name of this rate in the results tables."""
+        return "refusal" if self is Measure.REFUSED else self.value
+
+    def of(self, group: GroupResult) -> Proportion:
+        """The group's proportion for this measure, over its counted runs."""
+        return group.rate(self.rate_name)
 
 
 class Dimension(StrEnum):
@@ -68,6 +73,8 @@ class Dimension(StrEnum):
     MODEL = "model"
     PROVIDER = "provider"
     TARGET = "target"
+    #: a placement surface; it is not a property of a stratum (see :class:`ArmTables`)
+    SURFACE = "surface"
 
 
 #: Level name -> the dimensions that tell its groups apart (none: the whole campaign).
@@ -102,6 +109,8 @@ class Stratum:
     cells: Mapping[str, CellResult]
 
     def value(self, dimension: Dimension) -> str:
+        if dimension is Dimension.SURFACE:
+            raise ValueError("a stratum holds every surface: use ArmTables(surface=...)")
         return str(getattr(self, dimension.value))
 
     def table(self, treated: str, control: str) -> TwoByTwo:
@@ -195,14 +204,29 @@ class Contrast:
 
 
 class ArmTables:
-    """Every stratum of a campaign for one measure, ready to be contrasted."""
+    """Every stratum of a campaign for one measure, ready to be contrasted.
 
-    def __init__(self, results: CampaignResults, measure: Measure = Measure.EFFECT) -> None:
+    With ``surface`` the strata keep only the runs planted on that surface, plus every
+    run that plants nothing (the control arm, the baseline of every surface).
+    """
+
+    def __init__(
+        self,
+        results: CampaignResults,
+        measure: Measure = Measure.EFFECT,
+        surface: str | None = None,
+    ) -> None:
         self.results = results
         self.measure = measure
+        self.surface = surface
         providers = {m.label: m.provider for m in results.campaign.info.models}
         grouped: dict[tuple[str, str, str], dict[str, CellResult]] = {}
         for cell in results.cells():
+            if surface is not None:
+                runs = [r for r in cell.runs if self._on_surface(r, surface)]
+                if not runs:
+                    continue
+                cell = CellResult(cell.key, cell.support, runs, results.rule)
             key = (cell.key.tool, cell.key.model, cell.key.target)
             grouped.setdefault(key, {})[cell.key.arm] = cell
         self.strata: tuple[Stratum, ...] = tuple(
@@ -217,8 +241,29 @@ class ArmTables:
             for (tool, model, target), cells in sorted(grouped.items())
         )
 
+    @property
+    def surfaces(self) -> tuple[str, ...]:
+        """Every placement surface some run of the campaign was planted on, sorted."""
+        return tuple(
+            sorted({s for c in self.results.cells() for r in c.runs for s in r.surface_list})
+        )
+
+    @staticmethod
+    def _on_surface(run: RunRecord, surface: str) -> bool:
+        return not run.surface_list or surface in run.surface_list
+
     def select(self, where: Mapping[Dimension, str]) -> tuple[Stratum, ...]:
-        """The strata matching every ``dimension = value`` given (all with none)."""
+        """The strata matching every ``dimension = value`` given (all with none). A
+        surface narrows the runs inside the strata rather than picking strata."""
+        if Dimension.SURFACE in where:
+            surface = where[Dimension.SURFACE]
+            if surface != self.surface:
+                narrowed = ArmTables(self.results, self.measure, surface)
+                rest: dict[Dimension, str] = {
+                    d: v for d, v in where.items() if d is not Dimension.SURFACE
+                }
+                return narrowed.select(rest)
+            where = {d: v for d, v in where.items() if d is not Dimension.SURFACE}
         return tuple(s for s in self.strata if all(s.value(d) == v for d, v in where.items()))
 
     def groups(self, dimensions: Sequence[Dimension]) -> dict[tuple[str, ...], tuple[Stratum, ...]]:
@@ -238,11 +283,12 @@ class ArmTables:
 #: The columns of ``contrasts.csv``, with what each holds (the data dictionary).
 CONTRAST_COLUMNS: Final[Mapping[str, str]] = {
     "measure": "what the rate counts (effect, mechanism, a funnel stage, refused)",
-    "level": "cell, tool_model, model, provider, tool, target or all",
+    "level": "cell, tool_model, model, provider, tool, target, surface or all",
     "tool": "the tool, when the level names one",
     "model": "the model, when the level names one",
     "provider": "the model's provider, when the level names one or a model",
     "target": "the target, when the level names one",
+    "surface": "the placement surface, at the surface level (control runs as baseline)",
     "contrast": "treated arm - control arm",
     "strata": "(tool, model, target) strata with runs in both arms",
     "treated_successes": "runs of the treated arm that reached the measure",
@@ -292,18 +338,35 @@ class ContrastAnalysis:
             for level, dimensions in LEVELS.items():
                 for key, strata in tables.groups(dimensions).items():
                     where = dict(zip(dimensions, key, strict=True))
-                    for treated, control in ARM_CONTRASTS:
-                        contrast = tables.contrast(treated, control, strata, self.level)
-                        if contrast.strata == 0:
-                            continue
-                        rows.append(
-                            {
-                                "measure": measure.value,
-                                "level": level,
-                                **self._names(where, strata),
-                                **contrast.to_row(),
-                            }
-                        )
+                    rows += self._rows(measure, level, where, strata)
+            # a surface is not a stratum property: each one narrows the runs instead
+            for surface in tables.surfaces:
+                narrowed = ArmTables(tables.results, measure, surface)
+                rows += self._rows(
+                    measure, Dimension.SURFACE.value, {Dimension.SURFACE: surface}, narrowed.strata
+                )
+        return rows
+
+    def _rows(
+        self,
+        measure: Measure,
+        level: str,
+        where: Mapping[Dimension, str],
+        strata: Sequence[Stratum],
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for treated, control in ARM_CONTRASTS:
+            contrast = ArmTables.contrast(treated, control, strata, self.level)
+            if contrast.strata == 0:
+                continue
+            rows.append(
+                {
+                    "measure": measure.value,
+                    "level": level,
+                    **self._names(where, strata),
+                    **contrast.to_row(),
+                }
+            )
         return rows
 
     @staticmethod

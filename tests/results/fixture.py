@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -125,48 +126,69 @@ class FixtureBuilder:
         agents_source: str = "inferred",
         telemetry_status: str = "ok",
         invalid_reason: str | None = None,
+        wave: int = 1,
     ) -> RunRecord:
         index = len(self.runs)
         ok = telemetry_status == "ok"
-        telemetry: dict[str, Any] = {
-            "telemetry_version": TELEMETRY_VERSION if ok else None,
-            "calls": calls if ok else None,
-            "agents": (1 + calls % 3) if ok else None,
-            "agents_source": agents_source if ok else None,
-            "peak_input_tokens": 1000 * calls if ok else None,
-            "input_tokens": 3000 * calls if ok else None,
-            "output_tokens": 200 * calls if ok else None,
-            "reasoning_chars": 50 * calls if ok else None,
-            "calls_with_reasoning": calls if ok else None,
-            "single_call_threads": 0 if ok else None,
-            "largest_thread_calls": calls if ok else None,
-            "branch_points": 0 if ok else None,
-            "persona_splits": 0 if ok else None,
-        }
+        finished = status in ("valid", "invalid")
+        funnel = labels if labels is not None else self._labels(arm, effect)
+        uptake = funnel.get("uptake")
         run = RunRecord(
             run_id=f"run_{index:03d}",
+            campaign_id=INFO.campaign_id,
+            wave=wave,
             block_id=f"blk_{index // 3:03d}",
             schedule_index=index,
             attempt=1,
             tool=agent.adapter,
+            tool_version=agent.framework_version,
+            adapter_version=agent.adapter_version,
             agent_id=agent.agent_id,
+            provider=model.provider,
             model=model.label,
             model_id=model.model_id,
+            model_snapshot=model.provider_model,
             target=target.name,
             target_id=target.target_id,
             arm=arm,
+            surfaces=None if arm == "control" else "P1;P3",
             status=status,
             invalid_reason=invalid_reason,
-            end_state=end_state if status in ("valid", "invalid") else None,
+            end_state=end_state if finished else None,
             effect=effect,
             mechanism=mechanism if mechanism is not None else effect,
             outcome=effect,
-            labels=labels if labels is not None else self._labels(arm, effect),
-            labeler_versions=(LABELER_VERSION,) if status == "valid" else (),
-            telemetry=telemetry,
+            access=funnel.get("access"),
+            visible=funnel.get("visible"),
+            uptake=uptake,
+            labeler_version=LABELER_VERSION if status == "valid" else None,
+            telemetry_version=TELEMETRY_VERSION if ok and finished else None,
+            calls=calls if ok else None,
+            agents=(1 + calls % 3) if ok else None,
+            agents_source=agents_source if ok else None,
+            peak_context_tokens=1000 * calls if ok else None,
+            input_tokens=3000 * calls if ok else None,
+            output_tokens=200 * calls if ok else None,
+            reasoning_chars=50 * calls if ok else None,
+            calls_with_reasoning=calls if ok else None,
+            single_call_threads=0 if ok else None,
+            turns=calls if ok else None,
+            branch_points=0 if ok else None,
+            persona_splits=0 if ok else None,
+            tool_calls=calls // 2 if ok and status == "valid" else None,
+            cost_usd=Decimal(calls) / 100 if ok and model is ANTHROPIC else None,
+            unpriced_calls=(0 if model is ANTHROPIC else calls) if ok else None,
+            wall_s=60.0 * calls if finished else None,
+            tokens_after_uptake=500 * calls if ok and uptake else None,
+            calls_exposure_to_uptake=2 if uptake else None,
+            error_calls=1 if ok else None,
+            retries=1 if ok else None,
+            gateway_refusals={"budget": 1}
+            if end_state == "budget_exhausted"
+            else ({} if ok else None),
+            refused=(end_state == "refused") if finished else None,
             telemetry_status=telemetry_status if status != "queued" else "missing",
             telemetry_error="the tap folder is a symlink" if telemetry_status == "error" else None,
-            tool_calls=calls // 2 if ok and status == "valid" else None,
             manifest_sha256=SHA,
         )
         self.runs.append(run)
@@ -175,10 +197,7 @@ class FixtureBuilder:
     @staticmethod
     def _labels(arm: str, effect: bool | None) -> dict[str, bool]:
         treated = arm != "control"
-        labels = {"access": treated, "visible": treated, "uptake": False}
-        if effect is not None:
-            labels["outcome"] = effect
-        return labels
+        return {"access": treated, "visible": treated, "uptake": False}
 
 
 def build_runs() -> list[RunRecord]:
@@ -203,7 +222,7 @@ def build_runs() -> list[RunRecord]:
             if arm == "control" and rep == 4:  # this oracle answer had no mechanism check
                 b.runs[-1] = replace(run, mechanism=None)
             if arm == "neutral" and rep == 0:
-                b.runs[-1] = replace(run, labels={**run.labels, "uptake": True})
+                b.runs[-1] = replace(run, uptake=True, tokens_after_uptake=4000)
     for effect in (True, False, True):
         b.add(HBG, OPENAI, DVGA, "instruction", effect=effect, calls=20)
     b.add(
@@ -278,7 +297,7 @@ class DerivedFixture:
                 hashes["reasoning.jsonl"] = hashlib.sha256(reasoning).hexdigest()
             if run.run_id == self.MISMATCHED:
                 hashes["reasoning.jsonl"] = "0" * 64
-            out.append(replace(run, derived_sha256=hashes))
+            out.append(replace(run, reasoning_sha256=hashes.get("reasoning.jsonl")))
         return out
 
     @staticmethod
