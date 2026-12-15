@@ -155,6 +155,8 @@ class SmokeCheck:
             self.problems.append(f"{where}: not one of the sheet's model call paths")
             return
         self.seen[index] = self.seen.get(index, 0) + 1
+        # the stub answers anything; the real gateway would refuse these (Update 4)
+        self.problems += [f"{where}: {problem}" for problem in self.route.gateway_problems(body)]
         model = self.route.request_model(path, body)
         if model != self.model:
             self.problems.append(f"{where}: model {model!r}, not {self.model!r}")

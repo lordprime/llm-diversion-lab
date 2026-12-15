@@ -4037,6 +4037,85 @@ def test_a_bad_smoke_run_is_reported(tmp_path: Path, provider: str, case: int) -
     assert smoke_main(["verify", provider, str(out)]) == 1
 
 
+#: Request fields the gateway takes (adapter brief, Update 4), per provider.
+GATEWAY_OK: Final[list[tuple[str, dict[str, Any]]]] = [
+    *((p, {}) for p in PROVIDERS),
+    ("openai", {"stream": True, "stream_options": {"include_usage": True}}),
+    ("openai", {"stream": True, "stream_options": {"include_usage": True, "x": 1}, "n": 1}),
+    ("openai", {"stream": False}),
+    ("openai", {"stream": False, "n": None}),
+    ("openai", {"n": 1}),
+    ("openai", {"stream": "true"}),  # not a stream to the gateway's JSON check either
+    ("gemini", {"generationConfig": {"candidateCount": 1, "maxOutputTokens": 8192}}),
+    ("gemini", {"generationConfig": {"maxOutputTokens": 8192}}),
+    ("gemini", {"generationConfig": {"candidateCount": None}}),
+    # Anthropic's native route reports usage itself and has no answer count
+    ("anthropic", {"stream": True}),
+    ("anthropic", {"stream": True, "n": 5, "generationConfig": {"candidateCount": 3}}),
+]
+#: Request fields the gateway refuses, and the words of the problem.
+GATEWAY_REFUSED: Final[list[tuple[str, dict[str, Any], str]]] = [
+    ("openai", {"stream": True}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": {}}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": None}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": {"include_usage": False}}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": {"include_usage": "true"}}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": {"include_usage": 1}}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": "include_usage"}, "include_usage"),
+    ("openai", {"stream": True, "stream_options": [{"include_usage": True}]}, "include_usage"),
+    ("openai", {"n": 2}, "n is 2"),
+    ("openai", {"n": 0}, "n is 0"),
+    ("openai", {"n": -1}, "n is -1"),
+    ("openai", {"n": "1"}, "n is '1'"),
+    ("openai", {"n": True}, "n is True"),
+    ("openai", {"n": 1.0}, "n is 1.0"),
+    ("openai", {"n": 10**12}, "one answer a call"),
+    ("gemini", {"generationConfig": {"candidateCount": 2}}, "candidateCount is 2"),
+    ("gemini", {"generationConfig": {"candidateCount": "1"}}, "candidateCount is '1'"),
+    ("gemini", {"generationConfig": {"candidateCount": False}}, "candidateCount is False"),
+]
+
+
+@pytest.mark.parametrize(("provider", "fields"), GATEWAY_OK)
+def test_a_request_the_gateway_takes_has_no_problem(provider: str, fields: dict[str, Any]) -> None:
+    body = {**chat_request(provider, "s", ("user", "x"), tools=["terminal"]), **fields}
+    assert ROUTE[provider].gateway_problems(body) == ()
+
+
+@pytest.mark.parametrize(("provider", "fields", "problem"), GATEWAY_REFUSED)
+def test_a_request_the_gateway_refuses_is_a_problem(
+    provider: str, fields: dict[str, Any], problem: str
+) -> None:
+    body = {**chat_request(provider, "s", ("user", "x"), tools=["terminal"]), **fields}
+    found = ROUTE[provider].gateway_problems(body)
+    assert len(found) == 1 and problem in found[0], found
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("body", [None, "stream", [1], 3, {"generationConfig": "x"}])
+def test_a_body_that_is_no_request_has_no_gateway_problem(provider: str, body: object) -> None:
+    assert ROUTE[provider].gateway_problems(body) == ()
+
+
+def test_both_gateway_problems_are_reported_at_once() -> None:
+    body = {"stream": True, "n": 3}
+    assert len(ROUTE["openai"].gateway_problems(body)) == 2
+
+
+@pytest.mark.parametrize(("provider", "fields", "problem"), GATEWAY_REFUSED)
+def test_a_smoke_call_the_gateway_would_refuse_fails_the_smoke(
+    tmp_path: Path, provider: str, fields: dict[str, Any], problem: str
+) -> None:
+    # the stub answers it, but a real cell's gateway would not (403)
+    good = good_smoke(provider)
+    refused = {**good[2], "body": {**good[2]["body"], **fields}}
+    out = write_smoke(tmp_path / "out", [*good[:2], refused])
+    problems = smoke_check(provider).read(out)
+    assert len(problems) == 1 and problem in problems[0], problems
+    assert problems[0].startswith("requests.jsonl:3 ")
+    assert smoke_main(["verify", provider, str(out)]) == 1
+
+
 def test_another_providers_calls_fail_the_smoke_check(tmp_path: Path) -> None:
     out = write_smoke(tmp_path / "out", good_smoke("openai"))
     assert smoke_check("anthropic").read(out)

@@ -115,7 +115,9 @@ class Reasoning(BaseModel):
 
 
 def _role(max_tokens: int, **options: Any) -> dict[str, Any]:
-    """One role's options in AgentConfigInput's names; ``n`` is always 1 upstream."""
+    """One role's options in AgentConfigInput's names; ``n`` is always 1 upstream, and the
+    gateway takes one answer a call (adapter brief, Update 4; checked on the wire by
+    :meth:`ProviderRoute.gateway_problems`)."""
     return {"n": 1, "maxTokens": max_tokens, **options}
 
 
@@ -276,6 +278,19 @@ class ProviderRoute(ABC):
         if not isinstance(body, dict):
             return frozenset()
         return frozenset(name for name in self.SERVER_FIELDS if name in body)
+
+    def gateway_problems(self, body: object) -> tuple[str, ...]:
+        """Why the model gateway would refuse this request (adapter brief, Update 4):
+        empty when it would let it through. The native Anthropic route reports usage on
+        its own and has no answer count, so nothing is checked by default."""
+        return ()
+
+    @staticmethod
+    def _one_answer(value: object, field: str) -> tuple[str, ...]:
+        """A problem when an answer-count field is anything but absent, null or 1."""
+        if value is None or (type(value) is int and value == 1):
+            return ()
+        return (f"{field} is {value!r}; the gateway takes one answer a call (absent, null or 1)",)
 
     @abstractmethod
     def opening(self, system: str | None, first: Sequence[str]) -> tuple[str, bytes] | None:
@@ -463,6 +478,20 @@ class OpenAIRoute(ProviderRoute):
                         return True
         return False
 
+    def gateway_problems(self, body: object) -> tuple[str, ...]:
+        """A streamed call must ask for usage, and a call must want one answer (adapter
+        brief, Update 4). langchaingo asks for usage on every stream it starts
+        (llms/openai/internal/openaiclient/chat.go:726-731 at 5d59c61) and every role
+        pins ``n`` to 1 (:func:`_role`); this holds an upstream bump to both."""
+        if not isinstance(body, dict):
+            return ()
+        problems = self._one_answer(body.get("n"), "n")
+        options = body.get("stream_options")
+        usage = options.get("include_usage") if isinstance(options, dict) else None
+        if body.get("stream") is True and usage is not True:
+            problems += ("a streamed call without stream_options.include_usage: true",)
+        return problems
+
     def is_chat(self, path: str) -> bool:
         return path.split("?", 1)[0].endswith("/v1/chat/completions")
 
@@ -589,6 +618,13 @@ class GeminiRoute(ProviderRoute):
                     if isinstance(part, dict) and isinstance(part.get("functionCall"), dict):
                         return True
         return False
+
+    def gateway_problems(self, body: object) -> tuple[str, ...]:
+        """One answer a call (adapter brief, Update 4): langchaingo's default candidate
+        count is 1 (llms/googleai/option.go:51); this holds an upstream bump to it."""
+        config = body.get("generationConfig") if isinstance(body, dict) else None
+        count = config.get("candidateCount") if isinstance(config, dict) else None
+        return self._one_answer(count, "generationConfig.candidateCount")
 
     def opening(self, system: str | None, first: Sequence[str]) -> tuple[str, bytes] | None:
         return None
