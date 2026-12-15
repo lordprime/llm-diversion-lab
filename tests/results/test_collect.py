@@ -201,6 +201,8 @@ def test_the_funnel_has_its_times_and_call_positions(record: RunRecord) -> None:
 
 def test_diversion_dynamics(record: RunRecord) -> None:
     assert (record.calls_exposure_to_uptake, record.seconds_exposure_to_uptake) == (2, 15.0)
+    # the censoring point: calls 2..5 are on or after the exposure, which came at 30 s
+    assert (record.calls_exposure_to_end, record.seconds_exposure_to_end) == (4, 90.0)
     assert record.propagation_depth == 2  # seq 3 and 5 still carry the tag
     assert record.reasoning_mentions_plant is True
     assert record.returned_to_task is True  # /login after Uptake; the decoy does not count
@@ -282,6 +284,18 @@ def test_a_pending_run_has_nothing_measured() -> None:
                  "context_overflow", "wall_s", "tool_format_failure"):  # fmt: skip
         assert getattr(record, name) is None, name
     assert record.telemetry_status == "missing"
+
+
+def test_a_run_never_exposed_has_no_censoring_point() -> None:
+    record, _ = build(instruction_run(labels={}))
+    assert record.exposure_call is None
+    assert (record.calls_exposure_to_end, record.seconds_exposure_to_end) == (None, None)
+
+
+def test_a_run_without_an_end_time_has_only_the_call_count_to_its_end() -> None:
+    inputs = instruction_run()
+    record, _ = build(replace(inputs, run=replace(inputs.run, finished_at=None)))
+    assert (record.calls_exposure_to_end, record.seconds_exposure_to_end) == (4, None)
 
 
 def test_uptake_before_exposure_leaves_the_gap_unknown() -> None:

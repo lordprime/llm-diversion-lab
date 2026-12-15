@@ -460,9 +460,8 @@ def _cmd_results_refresh(args: argparse.Namespace, settings: LabSettings) -> int
         _json(data)
     else:
         _out(f"stored {report.runs_written} run(s) and {report.cells_written} cell(s) again")
-        if args.check:
-            if not differences:
-                _out("the stored results equal a full recompute")
+        if args.check and not differences:
+            _out("the stored results equal a full recompute")
         for line in differences:
             sys.stderr.write(f"labctl results: {line}\n")
     if differences:

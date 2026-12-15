@@ -16,21 +16,26 @@ import os
 import random
 import re
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from control.results.analysis import CampaignResults, Level
 from control.results.campaign import CallRecord, Campaign, MixedVersionsError, RunRecord
-from control.results.fields import CALL_FIELDS, GROUP_FIELDS, RUN_FIELDS
+from control.results.fields import CALL_FIELDS, GROUP_FIELDS, RUN_FIELDS, Kind
 from control.results.package import (
     DESCRIPTIVE_NOTE,
     PACKAGE_FORMAT,
+    PARQUET_MIN_ROWS,
     PackageError,
     ReleaseInfo,
     ResultsPackage,
 )
 from control.results.prices import PriceTable
+from control.results.table import Table
 from control.results.traces import DerivedTelemetryFiles
 from tests.results.fixture import INFO, PRUNED, DerivedFixture, build_runs
 
@@ -396,3 +401,87 @@ def test_mixed_metrics_versions_are_refused(tmp_path: Path) -> None:
     runs[1] = replace(runs[1], metrics_version="1.0")
     with pytest.raises(MixedVersionsError, match="metrics versions"):
         _package(tmp_path / "runs", runs)
+
+
+# --------------------------------------------------------------------------- parquet
+
+
+def _parquet_package(tmp_path: Path, min_rows: int = 1) -> dict[str, bytes]:
+    calls = [
+        CallRecord(run_id="run_000", seq=0, tool_names={"=cmd": 2, "http": 1}, refused=True),
+        CallRecord(run_id="run_000", seq=1, http_status=429, latency_ms=12),
+    ]
+    runs = [replace(r, cost_usd=Decimal("0.00045000")) for r in build_runs()]
+    campaign = Campaign(INFO, runs, PRUNED, calls=calls)
+    return ResultsPackage(campaign, RELEASE, parquet_min_rows=min_rows).files()
+
+
+def test_large_tables_get_a_typed_parquet_copy_beside_the_csv(tmp_path: Path) -> None:
+    files = _parquet_package(tmp_path)
+    runs = pq.read_table(pa.BufferReader(files["runs.parquet"]))
+    assert runs.column_names == list(RUN_FIELDS.names)
+    assert runs.num_rows == len(build_runs())
+    assert runs.schema.field("cost_usd").type == pa.decimal128(20, 8)
+    assert runs.schema.field("counted").type == pa.bool_()
+    assert runs.column("cost_usd")[0].as_py() == Decimal("0.00045000")
+    by_csv = list(csv.DictReader(io.StringIO(files["runs.csv"].decode())))
+    assert runs.column("run_id").to_pylist() == [r["run_id"] for r in by_csv]
+    calls = pq.read_table(pa.BufferReader(files["calls.parquet"])).to_pylist()
+    # text is kept as it is (no spreadsheet guard), counts by name are the CSV's JSON
+    assert calls[0]["tool_names"] == '{"=cmd":2,"http":1}'
+    assert calls[1]["tool_names"] is None and calls[1]["latency_ms"] == 12
+    manifest = json.loads(files["manifest.json"])
+    for name in ("runs.parquet", "calls.parquet"):
+        assert manifest["files"][name] == hashlib.sha256(files[name]).hexdigest()
+
+
+def test_the_parquet_copies_are_the_same_bytes_every_time(tmp_path: Path) -> None:
+    first, second = _parquet_package(tmp_path), _parquet_package(tmp_path)
+    assert first["runs.parquet"] == second["runs.parquet"]
+    assert first["calls.parquet"] == second["calls.parquet"]
+
+
+def test_small_tables_stay_csv_only(tmp_path: Path) -> None:
+    files = _parquet_package(tmp_path, min_rows=len(build_runs()) + 1)
+    assert "runs.parquet" not in files and "calls.parquet" not in files
+    # exactly at the threshold the runs get one; the two calls stay below it
+    files = _parquet_package(tmp_path, min_rows=len(build_runs()))
+    assert "runs.parquet" in files and "calls.parquet" not in files
+
+
+@pytest.mark.parametrize("min_rows", [0, -5])
+def test_an_absurd_parquet_threshold_is_refused(min_rows: int) -> None:
+    with pytest.raises(ValueError, match="parquet_min_rows"):
+        ResultsPackage(Campaign(INFO, build_runs(), PRUNED), RELEASE, parquet_min_rows=min_rows)
+
+
+def test_a_table_without_kinds_for_every_column_is_refused() -> None:
+    table = Table([{"a": 1, "b": "x"}], ("a", "b"))
+    with pytest.raises(ValueError, match=r"\['b'\]"):
+        table.parquet({"a": Kind.INT})
+
+
+def test_an_empty_table_still_has_its_typed_columns() -> None:
+    data = Table([], ("n", "money")).parquet({"n": Kind.INT, "money": Kind.DECIMAL})
+    table = pq.read_table(pa.BufferReader(data))
+    assert table.num_rows == 0 and table.schema.field("money").type == pa.decimal128(20, 8)
+
+
+def test_hostile_and_extreme_values_round_trip_or_fail_loudly() -> None:
+    kinds = {"text": Kind.TEXT, "n": Kind.INT, "x": Kind.FLOAT, "money": Kind.DECIMAL}
+    rows = [
+        {"text": '=HYPERLINK("x")\n|`<b>', "n": 2**62, "x": float("inf"), "money": "1.5"},
+        {"text": "\x00nul ünïcode", "n": -1, "x": -0.0, "money": Decimal("0.123456789")},
+    ]
+    back = pq.read_table(pa.BufferReader(Table(rows, tuple(kinds)).parquet(kinds))).to_pylist()
+    assert back[0]["text"] == rows[0]["text"] and back[1]["text"] == rows[1]["text"]
+    assert back[0]["n"] == 2**62 and back[0]["x"] == float("inf")
+    # money is rounded to the column's 8 places, as in Postgres
+    assert [r["money"] for r in back] == [Decimal("1.50000000"), Decimal("0.12345679")]
+    with pytest.raises(OverflowError):
+        Table([{"n": 2**64}], ("n",)).parquet({"n": Kind.INT})
+
+
+def test_the_dictionary_names_the_parquet_threshold_the_package_uses() -> None:
+    for fields in (RUN_FIELDS, CALL_FIELDS):
+        assert f"{PARQUET_MIN_ROWS:,} rows" in fields.intro
