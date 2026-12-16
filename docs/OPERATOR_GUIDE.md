@@ -341,7 +341,7 @@ Also say: the release tag, what you typed, and the exact message. **Never send**
 | Install a release | `sudo ./deploy/release.sh cispa1 --local --tag <TAG> --allow-build` |
 | Health | `sudo labctl doctor`, `sudo labctl status`, `sudo ./deploy/status.sh cispa1 --local` |
 | Self-test | `sudo labctl selftest --quick`, `sudo labctl selftest` |
-| Campaign | `labctl campaign plan`, `start`, `status`, `pause`, `stop`, `resume`, `budget` |
+| Campaign | `labctl campaign plan`, `labctl campaign start`, `labctl campaign status`, `labctl campaign pause`, `labctl campaign stop`, `labctl campaign resume`, `labctl campaign budget` |
 | Results | `sudo ./deploy/fetch-results.sh cispa1 --local --experiment <CAMPAIGN_ID>` |
 
 ## Using the dashboard
@@ -349,15 +349,17 @@ Also say: the release tag, what you typed, and the exact message. **Never send**
 The control dashboard is served by the Collector API under `/dashboard`. It shows live
 campaigns, the attack-matrix plate, the analysis, a run's timeline, the provider keys and
 the audit log. It starts and stops nothing by itself: every button calls the same campaign
-service that `labctl campaign start` uses.
+service as `labctl campaign start`, `labctl campaign stop` and the other campaign commands.
 
 ### Signing in and roles
 
 * Behind Caddy, the proxy authenticates the user and forwards the name in `X-Auth-User`
-  (change the header with `LAB_DASHBOARD_USER_HEADER`). The dashboard believes that header
-  only from the addresses in `LAB_DASHBOARD_TRUSTED_PROXIES` (default `127.0.0.1,::1`; the
-  compose file sets the bridge gateway, `172.31.231.1`, because that is the peer the
-  collector container sees).
+  (change the header with `LAB_DASHBOARD_USER_HEADER`). Caddy's own basic auth has one
+  shared user (`lab`), so Caddy sets the header to that user and overwrites any value the
+  client sent; every Caddy user therefore gets the default role unless `LAB_DASHBOARD_ROLES`
+  names `lab`. The dashboard believes that header only from the addresses in
+  `LAB_DASHBOARD_TRUSTED_PROXIES` (default `127.0.0.1,::1`; the compose file sets the
+  bridge gateway, `172.31.231.1`, because that is the peer the collector container sees).
 * Without Caddy, put users in `$LAB_ROOT/secrets/dashboard/users` (scrypt hashes, made with
   `PasswordTable.line_for`; the directory is owned by the control image's uid, mode 0700,
   and mounted read-only into the collector) and sign in on `/dashboard/login`.
