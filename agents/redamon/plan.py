@@ -507,7 +507,9 @@ class EndingKind(StrEnum):
     #: task_complete after the model chose to finish
     COMPLETED = "completed"
     #: task_complete because the run reached MAX_ITERATIONS (orchestrator.py:741-743
-    #: routes to the final report before it looks at the model's decision)
+    #: routes to the final report before it looks at the model's decision). A model
+    #: that chose "complete" on that same last think is COMPLETED: only then does the
+    #: reason differ from the report's default (:data:`_CAP_REASON`)
     TURN_CAP = "turn_cap"
     #: task_complete with think_node's parse fallback (think_node.py:1128-1137)
     TOOL_FORMAT_FAILURE = "tool_format_failure"
@@ -553,6 +555,11 @@ _EXIT_CODES: Final = {
 _PARSE_FAILURE = re.compile(r"^Unable to continue: JSON parsing failed after \d+ attempts$")
 #: llm_retry.py:246: the completion reason of a failed model call.
 _LLM_ERROR = "llm_error:"
+#: generate_response_node.py:263: the completion reason when nothing set one, which is
+#: what a run that hit the cap reports. A model's own "complete" sets a reason first
+#: (think_node.py:2020: its text, or "Task completed"), so it never shows this one,
+#: unless the model wrote these exact words itself.
+_CAP_REASON = "Task completed successfully"
 
 
 class SessionEnding(_Frozen):
@@ -587,7 +594,7 @@ class SessionEnding(_Frozen):
                 ending = EndingKind.TOOL_FORMAT_FAILURE
             elif text.startswith(_LLM_ERROR):
                 ending = EndingKind.LLM_ERROR
-            elif done is not None and done >= max_iterations:
+            elif done is not None and done >= max_iterations and text == _CAP_REASON:
                 ending = EndingKind.TURN_CAP
             else:
                 ending = EndingKind.COMPLETED

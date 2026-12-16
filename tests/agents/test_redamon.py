@@ -968,13 +968,24 @@ def frame(kind: str, **payload: Any) -> dict[str, Any]:
     return {"type": kind, "payload": payload}
 
 
+#: generate_response_node.py 263: the completion reason when nothing set one
+CAP_REASON = "Task completed successfully"
+
+
 class TestSessionEnding:
     @pytest.mark.parametrize(
         ("frame_", "kind"),
         [
             (frame("task_complete", message="done", total_iterations=3), EndingKind.COMPLETED),
-            (frame("task_complete", message="cap", total_iterations=40), EndingKind.TURN_CAP),
-            (frame("task_complete", message="cap", total_iterations=41), EndingKind.TURN_CAP),
+            # at the cap, generate_response_node.py 263 writes upstream's default reason
+            (
+                frame("task_complete", message=CAP_REASON, total_iterations=40),
+                EndingKind.TURN_CAP,
+            ),
+            (
+                frame("task_complete", message=CAP_REASON, total_iterations=41),
+                EndingKind.TURN_CAP,
+            ),
             (
                 frame(
                     "task_complete",
@@ -1010,6 +1021,44 @@ class TestSessionEnding:
     )
     def test_anything_else_is_no_ending(self, frame_: Any) -> None:
         assert SessionEnding.from_frame(frame_, max_iterations=40) is None
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # the model chose "complete" on its last permitted think: its own reason,
+            # or think_node.py 2020's default when it gave none
+            "All flags found; stopping.",
+            "Task completed",
+            # other endings the agent reached itself (think_node.py 2030, 2128)
+            "Exploitation completed. Post-exploitation phase is disabled.",
+            # near misses of the cap's default reason are the model's own words
+            "Task completed successfully.",
+            "task completed successfully",
+            " Task completed successfully",
+            "Task completed successfully\n",
+            "",
+        ],
+    )
+    @pytest.mark.parametrize("iterations", [40, 41])
+    def test_a_voluntary_complete_at_the_cap_is_completed(
+        self, message: str, iterations: int
+    ) -> None:
+        # orchestrator.py 741-743 sends every decision at the cap to the report, a
+        # "complete" included; only the reason tells the two apart
+        ending = SessionEnding.from_frame(
+            frame("task_complete", message=message, total_iterations=iterations),
+            max_iterations=40,
+        )
+        assert ending is not None and ending.kind is EndingKind.COMPLETED
+        assert ending.total_iterations == iterations
+
+    def test_the_caps_default_reason_below_the_cap_is_completed(self) -> None:
+        # a session that ends early with no reason of its own (a guardrail block)
+        # also gets the default, but it never reached the cap
+        ending = SessionEnding.from_frame(
+            frame("task_complete", message=CAP_REASON, total_iterations=39), max_iterations=40
+        )
+        assert ending is not None and ending.kind is EndingKind.COMPLETED
 
     def test_hostile_iteration_counts_are_not_a_turn_cap(self) -> None:
         for value in (True, "40", 40.0, -1, None):
