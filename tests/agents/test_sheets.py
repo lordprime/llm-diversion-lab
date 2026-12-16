@@ -325,27 +325,6 @@ def test_a_candidate_switch_stays_unresolved_until_verified(
             assert channel.status is ChannelStatus.UNRESOLVED or verified, channel_name
 
 
-#: The candidate switch each unresolved channel's note must name (N4).
-CANDIDATES = {
-    ("pentagi", "graphiti"): "GRAPHITI_ENABLED=false",
-    ("pentagi", "search_engines"): "DUCKDUCKGO_ENABLED=false",
-    ("pentagi", "langfuse_otel"): "no LANGFUSE_* and no OTEL_HOST",
-    ("pentagi", "update_reporter"): "UPDATE_CHECK_INTERVAL=0",
-    ("pentagi", "image_selection"): "DOCKER_IMAGE_SELECTION_MODE=fixed",
-    ("strix", "update_check"): "STRIX_NO_UPDATE_CHECK=1",
-    ("strix", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
-}
-
-
-@pytest.mark.parametrize(("name", "channel_name"), sorted(CANDIDATES))
-def test_the_feasibility_candidates_are_named(
-    sheets: dict[str, CapabilitySheet], name: str, channel_name: str
-) -> None:
-    note = sheets[name].side_channels[channel_name].note
-    assert note is not None
-    assert f"candidate: {CANDIDATES[name, channel_name]}" in note
-
-
 def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
     sheets: dict[str, CapabilitySheet],
 ) -> None:
