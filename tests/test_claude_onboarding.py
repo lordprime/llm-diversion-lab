@@ -74,7 +74,6 @@ NEW_DOCS = (
 # has promised but nobody has written yet, and branch names that look like paths. Each
 # entry says why; remove it once the file lands.
 EXPECTED_ABSENT = {
-    "docs/OPERATOR_GUIDE.md": "planned by M2 Task 7a, not written yet",
     "docs/claude-onboarding": "a branch name, given as an example",
 }
 
