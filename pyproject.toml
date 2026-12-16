@@ -5,6 +5,8 @@ description = "LLM Diversion Lab: harness for a security-research study"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    # Server-rendered dashboard pages (control.api.dashboard); already pinned in uv.lock.
+    "jinja2>=3.1",
     "uvicorn",
     "sqlalchemy>=2",
     "alembic",

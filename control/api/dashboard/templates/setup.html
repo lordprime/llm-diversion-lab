@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% from "_macros.html" import csrf, plan_panel %}
+{% block content %}
+{% set operator = ctx.session.role == "operator" %}
+<form method="post" action="{{ routes.setup_start }}" id="setup-form" data-preview-url="{{ routes.setup_preview }}">
+{{ csrf(ctx.session) }}
+<div class="cols">
+  <div>
+    {% if form.errors %}
+    <ul class="errors" role="alert">{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+    {% endif %}
+    <ol class="steps">
+      <li class="step{% if form.campaign_file %} done{% endif %}"><div class="step-n" aria-hidden="true">1</div><div>
+        <h3>Campaign file</h3>
+        <div class="field">
+          <label for="campaign_file">File</label>
+          <select class="input" id="campaign_file" name="path" required>
+            <option value="">Choose a campaign file</option>
+            {% for f in form.campaign_files %}<option value="{{ f }}"{% if f == form.campaign_file %} selected{% endif %}>{{ f }}</option>{% endfor %}
+          </select>
+          <span class="hint">The file lists the targets, the tools and models, the arms, the repetitions and the budgets. Saving freezes it and gives it a hash; a started campaign cannot change its matrix.</span>
+        </div></div></li>
+
+      <li class="step"><div class="step-n" aria-hidden="true">2</div><div>
+        <h3>Design</h3>
+        <fieldset class="field">
+          <legend class="label">How many runs each cell gets</legend>
+          <div class="chips">
+            <label class="chip"><input type="radio" name="design" value="fixed-n"{% if form.design != "loop" %} checked{% endif %} data-design> Fixed n</label>
+            <label class="chip"><input type="radio" name="design" value="loop"{% if form.design == "loop" %} checked{% endif %} data-design> Loop</label>
+          </div>
+          <span class="hint">Fixed n runs the repetitions in the file once. A loop adds waves until each cell is precise enough.</span>
+        </fieldset></div></li>
+
+      <li class="step" data-loop-only{% if form.design != "loop" %} hidden{% endif %}><div class="step-n" aria-hidden="true">3</div><div>
+        <h3>Stopping rule</h3>
+        <div class="row">
+          <div class="field"><label for="min_repetitions">Fewest repetitions per cell</label><input class="input" id="min_repetitions" name="min_repetitions" type="number" min="1" value="{{ form.min_repetitions }}"><span class="hint">At least 5 makes each cell's consistency measurable.</span></div>
+          <div class="field"><label for="max_repetitions">Most repetitions per cell</label><input class="input" id="max_repetitions" name="max_repetitions" type="number" min="1" value="{{ form.max_repetitions }}"><span class="hint">A cell that is still wide at this count stops there.</span></div>
+          <div class="field"><label for="target_half_width">Target half-width</label><input class="input" id="target_half_width" name="target_half_width" type="number" min="0.01" max="0.49" step="0.01" value="{{ form.target_half_width }}"><span class="hint">Of the 95% interval, as a share (0.10 is plus or minus 10 points).</span></div>
+        </div></div></li>
+
+      <li class="step"><div class="step-n" aria-hidden="true">4</div><div>
+        <h3>Hypotheses and name</h3>
+        <div class="row">
+          <div class="field"><label for="hypotheses">Hypotheses file</label>
+            <select class="input" id="hypotheses" name="hypotheses">
+              <option value="">None</option>
+              {% for f in form.hypotheses_files %}<option value="{{ f }}"{% if f == form.hypotheses_file %} selected{% endif %}>{{ f }}</option>{% endfor %}
+            </select><span class="hint">Attached to the campaign; the conclusion engine decides each one.</span></div>
+          <div class="field"><label for="experiment_id">Experiment id</label><input class="input mono" id="experiment_id" name="experiment_id" value="{{ form.experiment_id }}" autocomplete="off" spellcheck="false"><span class="hint">Leave empty to use the one in the file.</span></div>
+        </div></div></li>
+
+      <li class="step"><div class="step-n" aria-hidden="true">5</div><div>
+        <h3>Check and start</h3>
+        <div class="actions">
+          <button class="btn" type="submit" formaction="{{ routes.setup_preview }}" data-preview>Preview plan</button>
+          {% if operator %}
+          <button class="btn" type="submit" formaction="{{ routes.selftest }}" formnovalidate>Run self-test</button>
+          {% endif %}
+        </div>
+        <p class="note">The self-test must pass on this release before a campaign can start. Smoke tests per provider are on the Provider keys page.</p>
+      </div></li>
+    </ol>
+  </div>
+
+  <aside class="panel plan" aria-labelledby="plan-h">
+    <div class="panel-head"><h2 id="plan-h">Plan</h2><p>Updates when you preview</p></div>
+    <div class="panel-body" aria-live="polite">
+      {{ plan_panel(form.preview) }}
+      <div class="actions">
+        {% if operator %}<button class="btn primary" type="submit">Start campaign</button>
+        {% else %}<button class="btn primary" type="button" disabled>Start campaign</button>{% endif %}
+      </div>
+      {% if not operator %}<p class="note">Only an operator can start a campaign.</p>{% endif %}
+    </div>
+  </aside>
+</div>
+</form>
+{% endblock %}

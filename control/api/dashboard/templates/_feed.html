@@ -1,0 +1,9 @@
+{# One feed line. The script builds the same markup for rows that arrive later. #}
+{% macro row(r) %}
+<li data-run-id="{{ r.run_id }}" data-status="{{ r.status }}">
+  <span class="arm {{ ArmStyle.css(r.arm) }}" title="{{ ArmStyle.label(r.arm) }} arm" role="img" aria-label="{{ ArmStyle.label(r.arm) }} arm"></span>
+  <span class="what"><a href="{{ routes.run(r.run_id) }}">{{ r.tool }} on {{ r.target }}</a></span>
+  <span class="end {{ StatusStyle.tone(r.status) }}">{{ StatusStyle.label(r.status) }}</span>
+  <span class="meta"><span>{{ r.model }}</span>{% if r.detail %}<span>{{ r.detail }}</span>{% endif %}<time datetime="{{ r.at|iso }}">{{ r.at|when }}</time></span>
+</li>
+{% endmacro %}

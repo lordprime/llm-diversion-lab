@@ -1,0 +1,48 @@
+{% from "_macros.html" import post_button %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{ ctx.title }} · Diversion Lab</title>
+<link rel="stylesheet" href="{{ routes.static }}/css/dashboard.css">
+<script src="{{ routes.static }}/js/dashboard.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="shell{% if not ctx.session %} bare{% endif %}">
+  {% if ctx.session %}
+  <aside class="rail">
+    <div class="brand"><div class="brand-mark" aria-hidden="true"></div><div><b>Diversion Lab</b><span>Control</span></div></div>
+    <nav class="nav" aria-label="Sections">
+      <a href="{{ routes.campaign(ctx.campaign.campaign_id) if ctx.campaign else routes.campaigns }}"{% if ctx.active == "campaign" %} aria-current="page"{% endif %}>Campaign {% if ctx.campaign %}<small>live</small>{% endif %}</a>
+      {% if ctx.campaign %}
+      <a href="{{ routes.analysis(ctx.campaign.campaign_id) }}"{% if ctx.active == "analysis" %} aria-current="page"{% endif %}>Analysis</a>
+      {% endif %}
+      <a href="{{ routes.setup }}"{% if ctx.active == "setup" %} aria-current="page"{% endif %}>New campaign</a>
+      {% if ctx.active == "run" %}<a href="#main" aria-current="page">Run detail</a>{% endif %}
+      <a href="{{ routes.keys }}"{% if ctx.active == "keys" %} aria-current="page"{% endif %}>Provider keys</a>
+      <a href="{{ routes.audit }}"{% if ctx.active == "audit" %} aria-current="page"{% endif %}>Audit log</a>
+    </nav>
+    <div class="rail-foot">
+      <div>Signed in as {{ ctx.session.user }} ({{ ctx.session.role }})</div>
+      {{ post_button(ctx.session, routes.logout, "Sign out", "small") }}
+    </div>
+  </aside>
+  {% endif %}
+
+  <div class="main">
+    <header class="topbar">
+      {% block topbar %}<h1>{{ ctx.title }}</h1>{% endblock %}
+    </header>
+    {% if ctx.notice %}
+    <div class="notice{% if not ctx.notice.ok %} bad{% endif %}" role="status">{{ ctx.notice.message }}</div>
+    {% endif %}
+    <main class="page" id="main" tabindex="-1">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+</body>
+</html>

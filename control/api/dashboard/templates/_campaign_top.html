@@ -1,0 +1,25 @@
+{# The top bar of a campaign page: name, state, meters and the operator's controls. #}
+{% from "_macros.html" import post_button %}
+{% set c = ctx.campaign %}
+<h1>{{ c.name }}</h1>
+<span class="state {{ c.state }}" role="status" data-live="state">{{ state_label(c.state) }}</span>
+<div class="meters">
+  <div class="meter">
+    <div class="meter-line"><span>Runs</span><span><b data-live="runs_done">{{ c.runs_done|count }}</b> of <span data-live="runs_total">{{ c.runs_total|count }}</span></span></div>
+    <progress max="100" value="{{ share(c.runs_done, c.runs_total) }}" aria-label="Runs finished" data-live="runs_bar"></progress>
+  </div>
+  <div class="meter">
+    <div class="meter-line"><span>Spend</span>
+      <span><b data-live="spend">{{ c.spend_usd|usd }}</b>{% if c.budget_usd is not none %} of {{ c.budget_usd|usd }}{% else %} (no cap){% endif %}</span></div>
+    {% if c.budget_usd is not none and c.spend_usd is not none %}
+    <progress max="100" value="{{ share(c.spend_usd, c.budget_usd) }}" aria-label="Budget used"></progress>
+    {% endif %}
+  </div>
+</div>
+{% if ctx.session.role == "operator" %}
+<div class="actions">
+  {% if c.state == "running" %}{{ post_button(ctx.session, routes.action(c.campaign_id, "pause"), "Pause") }}{% endif %}
+  {% if c.state == "paused" %}{{ post_button(ctx.session, routes.action(c.campaign_id, "resume"), "Resume", "primary") }}{% endif %}
+  {% if c.state in ("running", "paused") %}{{ post_button(ctx.session, routes.action(c.campaign_id, "stop"), "Stop", "danger", "Stop this campaign? Runs in progress are ended.") }}{% endif %}
+</div>
+{% endif %}
