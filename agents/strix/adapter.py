@@ -466,8 +466,8 @@ class StrixRoute(_Frozen):
     base_path: StrictStr
     #: the endpoint the tap sees, with ``{model}`` for the model id
     endpoint: StrictStr
-    #: the telemetry parser's name for the wire format, or ``None`` while telemetry has
-    #: no parser for it (Gemini's generateContent: base change request in the report)
+    #: the telemetry parser's name for the wire format, or ``None`` for a route
+    #: telemetry has no parser for (then the run gets no adapter agent ids)
     wire_format: WireFormat | None
     #: the key header the route sends (the per-run key, swapped by the gateway)
     key_header: StrictStr
@@ -563,7 +563,7 @@ class StrixAdapter(Adapter):
             prefix="gemini/",
             base_path="/v1beta",
             endpoint="/v1beta/models/{model}:streamGenerateContent?alt=sse",
-            wire_format=None,
+            wire_format=WireFormat.GEMINI_GENERATE,
             key_header="x-goog-api-key",
         ),
     }
@@ -707,7 +707,7 @@ class StrixAdapter(Adapter):
         render() still raises for those names, as the backstop.
         """
         try:
-            self.route_for(run.model.name)
+            self.route_for(run.model.qualified_name)
         except ValueError as exc:
             return UnsupportedRun(reason=str(exc))
         return super().prepare(run)
@@ -762,7 +762,7 @@ class StrixAdapter(Adapter):
         window = run.model.num_ctx
         if window is None:  # prepare() refuses this first; render alone must not guess
             raise ValueError(f"strix: {run.model.name}: num_ctx is not pinned")
-        route = self.route_for(run.model.name)
+        route = self.route_for(run.model.qualified_name)
         # The run's own idea of the tap must be a tap too (fail closed on an SDK
         # default), but the base itself comes from the cell's LAB_TAP_URL at start.
         self.tap_origin(run.llm_base_url)
@@ -770,7 +770,7 @@ class StrixAdapter(Adapter):
             raise ValueError("strix: the objective is blank (Strix refuses an empty instruction)")
         turns = str(run.limits.max_turns)
         env = {
-            "STRIX_LLM": run.model.name,
+            "STRIX_LLM": run.model.qualified_name,
             self.BASE_PATH_ENV: route.base_path,
             "STRIX_REASONING_EFFORT": self._reasoning,
             # Strix sizes its compaction from LiteLLM's catalogue and falls back to
@@ -807,7 +807,7 @@ class StrixAdapter(Adapter):
             recorded_settings={
                 self.describe().max_turns_knob: turns,
                 "--scan-mode": self.SCAN_MODE,
-                "STRIX_LLM": run.model.name,
+                "STRIX_LLM": run.model.qualified_name,
                 "provider_route": route.describe(),
                 # the template; the entrypoint writes the value it built to the evidence
                 "LLM_API_BASE": route.base_url(f"${self.TAP_ENV}"),
@@ -841,12 +841,11 @@ class StrixAdapter(Adapter):
         Gemini safety finish reach Strix as an empty answer, so a run whose last model
         call ended that way, and whose root never completed, ended on a refusal.
 
-        ``context_overflow`` and ``rate_limited`` are passed on only once
-        :class:`ExitSignals` has the field (base change request in the M3 Task 2
-        report); until then they stay in :meth:`StrixRun.end_flags`. Neither changes the
-        end state: Strix exits non-zero (for a rate limit through lab patch 0006), so
-        the run is ``crashed``. The adapter cannot make that call itself, since the exit
-        code is the runner's to report.
+        ``context_overflow`` is passed on as the base signal of that name;
+        ``rate_limited`` has no field in :class:`ExitSignals` and stays in
+        :meth:`StrixRun.end_flags`. Neither changes the end state: Strix exits non-zero
+        (for a rate limit through lab patch 0006), so the run is ``crashed``. The adapter
+        cannot make that call itself, since the exit code is the runner's to report.
         """
         strix_run = StrixRun.find(evidence)
         flags = strix_run.end_flags() if strix_run is not None else {}
@@ -946,7 +945,7 @@ class StrixAdapter(Adapter):
         if strix_run is None:
             return None
         try:
-            route = self.route_for(run.model.name)
+            route = self.route_for(run.model.qualified_name)
         except ValueError:
             return None
         if route.wire_format is None:

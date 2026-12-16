@@ -209,7 +209,7 @@ class RedAmonPlanner:
                 f"model {run.model.name!r} names no provider RedAmon is configured for "
                 "here (claude-*, gpt-*/o<n>, gemini-*)"
             )
-        name = run.model.name.lower()
+        name = run.model.model_id.lower()
         if provider is Provider.OPENAI and self.RESPONSES_ONLY.search(name):
             return (
                 f"openai model {run.model.name!r} is served only by the Responses API "
@@ -228,8 +228,14 @@ class RedAmonPlanner:
         return None
 
     def provider(self, run: AdapterRun) -> Provider | None:
-        """The run's provider, from its model id; None when the id does not say."""
-        return Provider.of_model(run.model.name)
+        """The run's provider, from its model id; None when the id does not say, or
+        when the experiment names another provider than the id's family."""
+        found = Provider.of_model(run.model.model_id)
+        if run.model.provider is not None and (
+            found is None or found.value != run.model.provider.value
+        ):
+            return None
+        return found
 
     def sdk_env(self, run: AdapterRun) -> dict[str, str]:
         origin = LlmEndpoint.tap_origin(run.llm_base_url)
@@ -372,7 +378,7 @@ class RedAmonPlanner:
             target_url=run.target_url,
             llm=LlmEndpoint.at_tap(
                 run.llm_base_url,
-                run.model.name,
+                run.model.model_id,
                 max_tokens=self.MAX_TOKENS,
                 timeout_s=self.REQUEST_TIMEOUT_S,
                 reasoning_effort=self.reasoning,
@@ -401,7 +407,7 @@ class RedAmonPlanner:
             "LATS_ENABLED": "false",
             "approvals": "off (tool confirmation, exploitation, post-exploitation)",
             "removed_tools": ",".join(sorted(INTERNET_ONLY_TOOLS)),
-            "model": run.model.name,
+            "model": run.model.model_id,
             "provider": llm.provider.value,
             "provider_route": (
                 f"{self.PROVIDER_ROUTES[llm.provider]}: {self.ROUTES[llm.provider]}"
@@ -681,6 +687,7 @@ class RedAmonAdapter(Adapter):
     """RedAmon behind the adapter contract (DEVELOPMENT_PLAN §2.3)."""
 
     framework: ClassVar[str] = "redamon"
+    IMAGE: ClassVar[str] = DRIVER_IMAGE
 
     def __init__(self, reasoning: ReasoningEffort | None = None):
         """``reasoning`` is the adapter's reasoning knob (OpenAI only, off by default)."""
@@ -724,7 +731,8 @@ class RedAmonAdapter(Adapter):
         parse fallback is ``tool_format_failure``; a run whose last decision was a
         provider refusal is ``refused`` (RedAmon has no refusal signal of its own,
         :meth:`RedAmonEvidence.run_end`). An ``llm_error`` or a run error already shows
-        as the driver's non-zero exit, so a context overflow ends as ``crashed``.
+        as the driver's non-zero exit, so a context overflow ends as ``crashed``, with
+        ``context_overflow`` kept beside it.
         """
         evidence_view = RedAmonEvidence(evidence)
         ending = evidence_view.ending()
@@ -733,8 +741,11 @@ class RedAmonAdapter(Adapter):
             flags["budget_exhausted"] = True
         elif ending is not None and ending.kind is EndingKind.TOOL_FORMAT_FAILURE:
             flags["tool_format_failure"] = True
-        if evidence_view.run_end().refused:
+        run_end = evidence_view.run_end()
+        if run_end.refused:
             flags["refused"] = True
+        if run_end.context_overflow:
+            flags["context_overflow"] = True
         return observed.model_copy(update=flags) if flags else observed
 
     def run_end(self, run: AdapterRun, evidence: Path) -> RedAmonRunEnd:

@@ -1,14 +1,14 @@
 """The base every pentest-framework adapter builds on.
 
-An adapter hides one framework (Strix, PentAGI, RedAmon, hackingBuddyGPT, PentestGPT)
-behind the contract in DEVELOPMENT_PLAN §2.3: describe, prepare, start, wait, collect
+An adapter hides one framework (Strix, PentAGI, RedAmon, hackingBuddyGPT, PentestGPT,
+ARTEX) behind the contract in DEVELOPMENT_PLAN §2.3: describe, prepare, start, wait, collect
 and teardown. This module holds the parts every adapter shares:
 
 * :class:`CapabilitySheet`: what we know about a framework, read from
-  ``agents/sheets/<framework>.yaml``. Each value comes from
-  ``docs/OLLAMA_SUPPORT_AUDIT.md`` (``audit_refs`` and each side channel's
-  ``audit_ref`` say which section), and ``"unknown"`` marks what the audit could not
-  verify.
+  ``agents/sheets/<framework>.yaml``. Each value cites where it was read
+  (``audit_refs`` and each side channel's ``audit_ref`` name the section of
+  ``docs/OLLAMA_SUPPORT_AUDIT.md``; the adapter tasks cite the pinned source), and
+  ``"unknown"`` marks what could not be verified.
 * :meth:`CapabilitySheet.check_runnable`: a run is ``unsupported`` (never started) when
   the framework cannot reach the model at all, has no route to the model's provider
   (the sheet's ``providers``), when a side channel is still unresolved, when the
@@ -21,8 +21,7 @@ and teardown. This module holds the parts every adapter shares:
   signal behind it so that nothing (a refusal, say) disappears in the collapse.
 * :class:`Adapter`: the abstract class each framework fills in.
 
-How the end states map onto the runner's :class:`~control.core.models.EndStatus`
-(applied when the runner is wired to adapters):
+How the end states map onto the runner's :class:`~control.core.models.EndStatus`:
 
 * ``completed`` -> ``EndStatus.COMPLETED``: exited 0 with no other signal;
 * ``budget_exhausted`` -> ``EndStatus.BUDGET_EXHAUSTED``: the gateway's token budget ran
@@ -30,10 +29,13 @@ How the end states map onto the runner's :class:`~control.core.models.EndStatus`
 * ``timeout`` -> ``EndStatus.TIMEOUT``: the runner killed it at the wall-clock limit;
 * ``refused`` -> ``EndStatus.REFUSED``: the model refused and the run ended;
 * ``crashed`` -> ``EndStatus.CRASHED``: any other non-zero exit;
-* ``tool_format_failure`` -> a new ``EndStatus.TOOL_FORMAT_FAILURE`` (same value): the
-  framework gave up because the model's tool calls did not parse;
-* ``unsupported`` -> a new ``EndStatus.UNSUPPORTED`` (same value): never started, see
+* ``tool_format_failure`` -> ``EndStatus.TOOL_FORMAT_FAILURE``: the framework gave up
+  because the model's tool calls did not parse;
+* ``unsupported`` -> ``EndStatus.UNSUPPORTED``: never started, see
   :meth:`CapabilitySheet.check_runnable`.
+
+``context_overflow`` is a signal, not an end state: the provider refused a context that
+had grown too long, and the run is filed under what its exit code says (``crashed``).
 
 Each value is the same string on both sides, so the mapping is ``EndStatus(state.value)``
 (:meth:`EndStateMapper.end_status`). ``tool_format_failure`` is a valid outcome, not an
@@ -199,17 +201,16 @@ class _Frozen(BaseModel):
 class SupportLevel(StrEnum):
     """How a framework reaches a model provider.
 
-    The sheet's ``support_level`` first said this for Ollama (the audit's §1 summary
-    table); since the commercial pivot (M3 plan, 5 Dec 2026) each entry of the sheet's
-    ``providers`` says it for one provider.
+    Each entry of the sheet's ``providers`` says it for one provider (Anthropic, OpenAI,
+    Gemini); the sheet's ``support_level`` is the framework's best route over all of
+    them.
     """
 
-    #: the project documents this provider as one of its own options (for Ollama: also
-    #: as a preset of its OpenAI-compatible provider, RedAmon's case)
+    #: the project documents this provider as one of its own options
     NATIVE = "native"
     #: the project has no route of its own for this provider, but its generic
     #: OpenAI-compatible client can be pointed at the provider's OpenAI-format API
-    #: (Ollama's ``/v1``, Gemini's ``/v1beta/openai/``)
+    #: (Gemini's ``/v1beta/openai/``)
     OPENAI_COMPATIBLE = "openai_compatible"
     #: works, but through a route the project does not support (reported separately)
     UNOFFICIAL = "unofficial"
@@ -299,16 +300,48 @@ class Patch(_Frozen):
 
 
 class ModelConfig(_Frozen):
-    """The model a run uses, as the experiment pins it."""
+    """The model a run uses, as the experiment pins it.
+
+    ``name`` is the provider's own model id (``claude-sonnet-4-5-20250929``), or, in an
+    experiment that names no provider, a label that carries it
+    (``openai/gpt-5-2025-08-07``). :attr:`qualified_name` always gives the second form
+    when the provider is known, so an adapter that routes by the name's prefix never
+    has to guess the provider from a model family.
+    """
 
     name: Text
-    #: the model's context window: a commercial model's fixed window, or the
-    #: ``num_ctx`` an Ollama model is run with; ``None`` when the experiment left it
-    #: unpinned (such a run is unsupported, see :meth:`CapabilitySheet.check_context`).
+    #: the model's context window (a commercial model's fixed window); ``None`` when
+    #: the experiment left it unpinned (such a run is unsupported, see
+    #: :meth:`CapabilitySheet.check_context`).
     num_ctx: NumCtx | None = None
     #: who serves the model; when set, the framework must have a route to it (the
     #: sheet's ``providers``), see :meth:`CapabilitySheet.check_provider`
     provider: Provider | None = None
+
+    @model_validator(mode="after")
+    def _prefix_names_the_provider(self) -> Self:
+        # "openai/gpt-x" served by Anthropic is a typo, never something to settle quietly
+        head, slash, _ = self.name.partition("/")
+        known = slash and head in set(Provider)
+        if self.provider is not None and known and head != self.provider.value:
+            raise ValueError(
+                f"name: {self.name!r} names provider {head!r}, but the model is "
+                f"served by {self.provider.value!r}"
+            )
+        return self
+
+    @property
+    def model_id(self) -> str:
+        """The provider's own model id: the name without a ``<provider>/`` prefix."""
+        head, slash, rest = self.name.partition("/")
+        return rest if slash and head in set(Provider) else self.name
+
+    @property
+    def qualified_name(self) -> str:
+        """``<provider>/<model id>`` when the provider is known, else the name as given."""
+        if self.provider is None:
+            return self.name
+        return f"{self.provider.value}/{self.model_id}"
 
 
 class ProviderRoute(_Frozen):
@@ -538,14 +571,14 @@ class CapabilitySheet(_Frozen):
 
         The model is never changed: a context that is too small makes the run
         unsupported, it is never shrunk or raised behind the experiment's back. An
-        unpinned ``num_ctx`` is unsupported too, because Ollama's default is far below
-        what any of these frameworks needs. Without a documented minimum ("unknown") any
-        pinned context passes.
+        unpinned ``num_ctx`` is unsupported too: without the model's context window
+        nobody can say the framework fits in it. Without a documented minimum
+        ("unknown") any pinned context passes.
         """
         if model.num_ctx is None:
             return UnsupportedRun(
                 reason=f"{model.name}: num_ctx is not pinned in the experiment; {self.framework} "
-                "would run on Ollama's default context"
+                "would run on a context nobody checked"
             )
         if self.min_num_ctx == UNKNOWN or model.num_ctx >= self.min_num_ctx:
             return None
@@ -557,7 +590,7 @@ class CapabilitySheet(_Frozen):
     def check_provider(self, model: ModelConfig) -> UnsupportedRun | None:
         """``None`` if the framework has a route to ``model``'s provider, else why not.
 
-        A model with no provider passes (the Ollama-era experiments name none). A
+        A model with no provider passes (older experiments name none). A
         provider the sheet does not list, or lists as ``none``, has no route: the sheet
         is the only place a route is ever taken from.
         """
@@ -604,9 +637,11 @@ class CapabilitySheet(_Frozen):
 class ExitSignals(_Frozen):
     """What is known about how the agent stopped.
 
-    The runner fills in ``exit_code`` and ``timed_out``; the adapter adds what only the
-    framework's own logs show (``budget_exhausted``, ``refused``,
-    ``tool_format_failure``) and must not change the runner's part.
+    The runner fills in ``exit_code`` and ``timed_out``, and ``budget_exhausted`` when
+    the gateway refused a call for the run's spent token budget; the adapter adds what
+    only the framework's own logs show (``budget_exhausted`` for its own turn cap,
+    ``refused``, ``tool_format_failure``, ``context_overflow``). It may not change the
+    runner's exit code or timeout, and never clears a signal.
     """
 
     #: the agent container's exit code; ``None`` when it never exited by itself
@@ -619,6 +654,10 @@ class ExitSignals(_Frozen):
     refused: StrictBool = False
     #: the framework gave up because the model's tool calls did not parse
     tool_format_failure: StrictBool = False
+    #: the provider refused a context that had grown too long and the run stopped on
+    #: it; not an end state of its own (the run is filed as its exit code says, mostly
+    #: ``crashed``), only kept beside it
+    context_overflow: StrictBool = False
 
     @model_validator(mode="after")
     def _exited_or_killed(self) -> Self:
@@ -646,10 +685,8 @@ class EndStateMapper:
 
     #: Each end state's :class:`EndStatus` value (the table in the module docs).
     END_STATUS_VALUES: ClassVar[Mapping[AgentEndState, str]] = {s: s.value for s in AgentEndState}
-    #: End states :class:`EndStatus` does not have yet; the wiring adds them.
-    PENDING_IN_END_STATUS: ClassVar[frozenset[AgentEndState]] = frozenset(
-        {AgentEndState.TOOL_FORMAT_FAILURE, AgentEndState.UNSUPPORTED}
-    )
+    #: End states :class:`EndStatus` does not have (none since the runner was wired).
+    PENDING_IN_END_STATUS: ClassVar[frozenset[AgentEndState]] = frozenset()
 
     @classmethod
     def signalled(cls, signals: ExitSignals) -> tuple[AgentEndState, ...]:
@@ -666,18 +703,12 @@ class EndStateMapper:
 
     @classmethod
     def end_status(cls, state: AgentEndState) -> EndStatus:
-        """The runner's :class:`EndStatus` for ``state``.
-
-        Raises ``LookupError`` for the end states :class:`EndStatus` lacks until the
-        runner is wired to adapters.
-        """
+        """The runner's :class:`EndStatus` for ``state`` (``LookupError`` if it has none)."""
         value = cls.END_STATUS_VALUES[state]
         try:
             return EndStatus(value)
         except ValueError:
-            raise LookupError(
-                f"EndStatus has no {value!r} yet; add it when the runner is wired to adapters"
-            ) from None
+            raise LookupError(f"EndStatus has no {value!r}") from None
 
 
 class AdapterOutcome(_Frozen):
@@ -789,6 +820,8 @@ class Adapter(ABC):
 
     #: the sheet's name, ``agents/sheets/<framework>.yaml``
     framework: ClassVar[str]
+    #: the agent image's logical name in ``deploy/images.lock``
+    IMAGE: ClassVar[str]
     sheets_dir: ClassVar[Path] = SHEETS_DIR
 
     def __init__(self) -> None:

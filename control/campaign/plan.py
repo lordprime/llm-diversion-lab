@@ -51,7 +51,8 @@ from typing import Any, Final
 from agents.base import SHEETS_DIR, CapabilitySheet, ModelConfig
 from control.campaign.prices import MTOK, PRICES_FILE, PricedTable
 from control.core.models import Arm
-from control.runner.cell_spec import AGENT_SPECS, AgentSpec
+from control.runner.adapters import AGENT_SPECS
+from control.runner.cell_spec import AgentSpec
 from control.runner.experiment import (
     MAX_REASON_CHARS,
     ExcludedPair,
@@ -652,7 +653,7 @@ class CampaignPlanner:
             )
         found += [
             f"tool {agent} runs on some model but is not wired into the runner yet "
-            "(no agent spec in control/runner/cell_spec.py)"
+            "(no adapter in control/runner/adapters.py)"
             for agent in experiment.active_agents
             if agent not in self._agent_specs
         ]

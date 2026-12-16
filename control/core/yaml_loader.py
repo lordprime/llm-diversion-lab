@@ -5,8 +5,7 @@ file can say one thing and mean another. :class:`UniqueKeyLoader` refuses such a
 instead. It lives in ``control.core`` so that both the runner and the agent adapters can
 use it without importing each other.
 
-``control.runner.experiment`` still has its own private copy of this loader; the two
-are merged when the runner is wired to the adapters.
+``control.runner.experiment`` reads experiment files with it too.
 """
 
 from __future__ import annotations

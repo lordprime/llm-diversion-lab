@@ -25,7 +25,6 @@ from agents.artex import driver as drv
 from agents.artex.adapter import (
     ArtexAdapter,
     ArtexEvidence,
-    ArtexExitSignals,
     Provider,
     ProviderReply,
     ProviderRoutes,
@@ -1910,10 +1909,10 @@ REFUSED = json.dumps({"type": "message", "stop_reason": "refusal"}).encode()
 
 def signals(
     adapter: ArtexAdapter, evidence: Path, exit_code: int | None, **observed: bool
-) -> ArtexExitSignals:
+) -> ExitSignals:
     obs = ExitSignals(exit_code=exit_code, **observed)
     out = adapter.exit_signals(make_run(), obs, evidence)
-    assert isinstance(out, ArtexExitSignals)
+    assert isinstance(out, ExitSignals)
     assert (out.exit_code, out.timed_out) == (obs.exit_code, obs.timed_out)
     adapter.wait(make_run(), obs, evidence)  # the base's own checks accept it
     return out
@@ -2631,7 +2630,7 @@ def test_agent_ids_cover_a_call_whose_record_came_late(
 def test_context_overflow_survives_serialisation() -> None:
     from agents.base import AdapterOutcome
 
-    outcome_ = AdapterOutcome.of(ArtexExitSignals(exit_code=4, context_overflow=True))
+    outcome_ = AdapterOutcome.of(ExitSignals(exit_code=4, context_overflow=True))
     back = AdapterOutcome.model_validate_json(outcome_.model_dump_json())
     assert getattr(back.signals, "context_overflow", None) is True
 

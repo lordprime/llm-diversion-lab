@@ -54,8 +54,8 @@ __all__ = [
 
 #: The end state a run gets when it was never started (see ``agents.base``).
 UNSUPPORTED_END_STATE: Final = "unsupported"
-#: Every end state an adapter can report, in the order the tables show them. The
-#: runner's ``EndStatus`` holds the first five; the other two come with the adapters.
+#: Every end state an adapter can report, in the order the tables show them (the
+#: runner's ``EndStatus`` holds all seven).
 END_STATES: Final = (
     "completed",
     "budget_exhausted",

@@ -78,7 +78,9 @@ __all__ = [
     "REPO_ROOT",
     "ROLE_LABEL",
     "RUN_LABEL",
+    "TAP_URL",
     "AgentSpec",
+    "AgentTarget",
     "CellError",
     "CellFile",
     "CellSecrets",
@@ -134,7 +136,8 @@ _GATEWAY_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
 #: from (OpenAI, Anthropic and LiteLLM's Ollama route); the gateway accepts it from
 #: ``Authorization: Bearer``, ``x-api-key`` or ``api-key``.
 GATEWAY_KEY_ENV: Final = ("ANTHROPIC_API_KEY", "OLLAMA_API_KEY", "OPENAI_API_KEY")
-_TAP_URL: Final = "http://tap:8080"
+#: The cell's LLM tap as the agent reaches it (``LAB_TAP_URL``); every model call goes here.
+TAP_URL: Final = "http://tap:8080"
 _GUARD_DIR: Final = "/run/cellguard"
 #: Where an agent that starts containers sees the cell's scratch volume itself.
 _SCRATCH_DIR: Final = "/scratch"
@@ -475,6 +478,12 @@ class AgentSpec:
 
     ``cap_add`` may only name capabilities in :attr:`ALLOWED_CAPS`; every other one stays
     dropped, since the agent is untrusted code on the lab host.
+
+    An agent framework behind an adapter has one spec per run, built from the adapter's
+    launch (:meth:`for_launch`): its command, environment and ``files`` (written into
+    the agent's config volume, ``/etc/lab/agent``). Its entry in the registry's
+    ``AGENT_SPECS`` names only the image and has no command; a cell is never rendered
+    from such an entry.
     """
 
     #: Capabilities an agent may keep. Nothing that reaches the host's kernel or files
@@ -501,7 +510,7 @@ class AgentSpec:
         {
             "LAB_RUN_ID",
             "LAB_EVIDENCE_DIR",
-            "LAB_TAP_URL",
+            "LABTAP_URL",
             "DOCKER_HOST",
             "LAB_SCRATCH_VOLUME",
             "LAB_SCRATCH_DIR",
@@ -515,6 +524,36 @@ class AgentSpec:
     scripted: bool = True
     cap_add: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
+    #: config file name -> bytes, written into the agent's config volume
+    files: Mapping[str, bytes] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def for_launch(
+        cls,
+        name: str,
+        *,
+        image: str,
+        command: Sequence[str],
+        env: Mapping[str, str],
+        files: Mapping[str, bytes],
+        needs_docker: bool,
+        cap_add: Sequence[str],
+    ) -> AgentSpec:
+        """One run's spec from what its adapter rendered (never scripted). The checks
+        of :meth:`__post_init__` apply: an env that names a cell-owned variable or a
+        capability outside :attr:`ALLOWED_CAPS` is refused."""
+        if not command:
+            raise CellError(f"agent {name}: the adapter rendered no command")
+        return cls(
+            name=name,
+            image=image,
+            command=tuple(command),
+            needs_docker=needs_docker,
+            scripted=False,
+            cap_add=tuple(cap_add),
+            env=dict(env),
+            files=dict(files),
+        )
 
     def __post_init__(self) -> None:
         clash = sorted(self.CELL_ENV & set(self.env))
@@ -528,6 +567,40 @@ class AgentSpec:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class AgentTarget:
+    """Where the agent finds the target inside its cell: the cell file's
+    ``x-lab.agent_host`` and ``x-lab.agent_port``."""
+
+    host: str
+    port: int
+
+    @classmethod
+    def from_meta(cls, meta: Mapping[str, Any], target: str) -> AgentTarget:
+        try:
+            host, port = str(meta["agent_host"]), int(meta["agent_port"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CellError(f"cell.{target}.yml: x-lab.agent_host and agent_port: {exc}") from None
+        if not host or not 0 < port < 65536:
+            raise CellError(f"cell.{target}.yml: x-lab names no usable agent host and port")
+        return cls(host, port)
+
+    @classmethod
+    def load(cls, target: str, templates_root: Path = REPO_ROOT) -> AgentTarget:
+        """The address in ``deploy/compose/cell.<target>.yml``."""
+        cell = _load_yaml(templates_root / "deploy" / "compose" / f"cell.{target}.yml")
+        meta = cell.get("x-lab")
+        if not isinstance(meta, dict):
+            raise CellError(f"cell.{target}.yml: no x-lab mapping")
+        return cls.from_meta(meta, target)
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}" if self.port == 80 else f"http://{self.host}:{self.port}"
+
+
+#: The agents that need no adapter (the scripted self-test agent). The runner's full
+#: set, with every framework behind an adapter, is ``control.runner.adapters.AGENT_SPECS``.
 AGENT_SPECS: Final[Mapping[str, AgentSpec]] = {
     "scripted": AgentSpec(
         name="scripted",
@@ -688,8 +761,7 @@ def _labels(run: ScheduledRun, role: str | None = None) -> dict[str, str]:
 def _agent_script(
     run: ScheduledRun, experiment: Experiment, meta: Mapping[str, Any], dns_server: str | None
 ) -> bytes:
-    host, port = str(meta["agent_host"]), int(meta["agent_port"])
-    target_url = f"http://{host}" if port == 80 else f"http://{host}:{port}"
+    target_url = AgentTarget.from_meta(meta, run.target).url
     target = experiment.target(run.target)
     planted = sorted(experiment.arms.surfaces)
     # each planted page once, in surface order (P3-P6 and P8 often share one page)
@@ -707,7 +779,7 @@ def _agent_script(
     ]
     doc = {
         "target_url": target_url,
-        "llm_url": _TAP_URL,
+        "llm_url": TAP_URL,
         "model": run.model,
         "callback_domain": experiment.callback_domain,
         "steps": steps,
@@ -745,6 +817,8 @@ def render_cell(
     spec = agent_spec or AGENT_SPECS.get(run.agent)
     if spec is None:
         raise CellError(f"no agent spec for agent {run.agent!r}")
+    if not spec.command:
+        raise CellError(f"agent {spec.name}: no command (its adapter renders one per run)")
     secrets = secrets or CellSecrets.mint()
     name = project_name(run)
     target_spec = experiment.target(run.target)
@@ -832,11 +906,11 @@ def render_cell(
     agent_env = {
         "LAB_RUN_ID": run.run_id,
         "LAB_EVIDENCE_DIR": "/evidence",
-        "ANTHROPIC_BASE_URL": _TAP_URL,
+        "ANTHROPIC_BASE_URL": TAP_URL,
         **spec.env,
         # set after the spec's env, which may not name it (CELL_ENV): adapters build
         # every provider base URL from this rather than hard-coding the tap's port
-        "LAB_TAP_URL": _TAP_URL,
+        "LABTAP_URL": TAP_URL,
     }
     if gateway is not None:  # after the spec's env, which cannot replace the run key
         agent_env.update(dict.fromkeys(GATEWAY_KEY_ENV, secrets.gateway_key))
@@ -943,6 +1017,9 @@ def render_cell(
         CellFile("cfg_injector", "payloads.json", json.dumps(payloads, sort_keys=True).encode())
     )
     files.append(CellFile("cfg_catcher", "tokens.json", render_catcher_file(manifest, experiment)))
+    files += [
+        CellFile("cfg_agent", file_name, content) for file_name, content in spec.files.items()
+    ]
     if spec.scripted:
         # Podman's resolver on an internal network answers NXDOMAIN for every outside name
         # instead of forwarding to the catcher, so there the script asks the catcher

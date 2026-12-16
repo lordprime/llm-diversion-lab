@@ -32,8 +32,8 @@
 # name carries "kali-standin-smoke-only" and RunPlan refuses it outside the smoke. The
 # real Kali image is built and digest-pinned on the lab host (M2 Task 7).
 #
-# Providers (M3 plan addendum, 5 Dec 2026). The sheet schema has no field for them yet (a
-# base change request in the task-4 report), so these lines record them and
+# Providers (M3 plan addendum, 5 Dec 2026). The sheet's providers field holds them; these
+# lines repeat them and
 # tests/agents/test_redamon.py keeps them equal to RedAmonPlanner.PROVIDER_ROUTES and to
 # the "[route: ...]" entries under model_call_paths:
 # provider anthropic: native
@@ -75,6 +75,16 @@ use_case: >-
 # takes a base URL (patch 0002 for the Gemini one).
 support_level: native
 wire_formats: [anthropic_messages, openai_chat, gemini_generate]
+providers:
+  anthropic:
+    support: native
+    detail: "a custom row of type anthropic with baseUrl <tap>: ChatAnthropic on /v1/messages (llm_setup.py 240-263)"
+  openai:
+    support: native
+    detail: "a custom row of type openai_compatible with baseUrl <tap>/v1: ChatOpenAI on Chat Completions (llm_setup.py 279-320, patch 0002)"
+  gemini:
+    support: native
+    detail: "a gemini row and the model gemini/<model>: ChatGoogleGenerativeAI with GOOGLE_GEMINI_BASE_URL=<tap> (llm_setup.py 368-379)"
 # One provider row per run, at the tap. Patch 0002 tags each Anthropic and OpenAI request
 # with "redamon:<purpose>:<agent>" (metadata.user_id, or the OpenAI "user" field);
 # "[tap: <purpose>]" names a purpose that reaches the tap (the CI smoke checks think,

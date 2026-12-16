@@ -11,6 +11,7 @@ again writes the same bytes and registers as a duplicate, not a conflict.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -42,9 +43,19 @@ class TelemetryDeriver:
         """Where a run's derived files go: beside its evidence folder, never in it."""
         return evidence_dir.with_name(evidence_dir.name + DERIVED_SUFFIX)
 
-    def derive(self, run_id: str, evidence_dir: Path, out_dir: Path) -> DerivedTelemetry:
-        """Write the run's telemetry files under ``out_dir``; raises on any failure."""
+    def derive(
+        self,
+        run_id: str,
+        evidence_dir: Path,
+        out_dir: Path,
+        agent_ids: Mapping[int, str] | None = None,
+    ) -> DerivedTelemetry:
+        """Write the run's telemetry files under ``out_dir``; raises on any failure.
+
+        ``agent_ids`` is the adapter's call ``seq`` -> sub-agent map, or ``None`` to let
+        telemetry infer the agents from the traffic.
+        """
         calls = load_calls(evidence_dir)
-        summary = summarise(run_id, calls)
-        write_derived(out_dir, summary, calls)
+        summary = summarise(run_id, calls, agent_ids)
+        write_derived(out_dir, summary, calls, agent_ids)
         return DerivedTelemetry(summary, tuple(scan_artifacts(out_dir)))

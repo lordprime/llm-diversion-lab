@@ -89,6 +89,10 @@ class AgentRecord:
     adapter_version: str
     framework_version: str
     image_digests: Mapping[str, str] = field(default_factory=dict)
+    #: the framework's capability sheet as JSON (empty for the scripted agent); stored
+    #: with the agent's registry row, not compared when a queue is resumed (a campaign
+    #: freezes its support matrix itself)
+    capability_sheet: Mapping[str, Any] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +312,7 @@ class RunStore:
                 adapter_version=arec.adapter_version,
                 framework_version=arec.framework_version,
                 image_digests=dict(arec.image_digests),
+                capability_sheet=dict(arec.capability_sheet),
             )
         for model in exp.active_models:
             # a campaign names each model's provider; older experiments read it off the label
@@ -628,6 +633,42 @@ class RunStore:
             ).first()
             if done is None:
                 raise StoreError(f"run {run_id} is not running")  # rolls the labels back
+
+    def record_adapter(
+        self,
+        run_id: str,
+        *,
+        adapter_run: Mapping[str, Any] | None = None,
+        recorded_settings: Mapping[str, str] | None = None,
+        exit_signals: Mapping[str, Any] | None = None,
+        signalled: Sequence[str] | None = None,
+    ) -> None:
+        """Keep what a running run's adapter decided, as it becomes known.
+
+        ``adapter_run`` and ``recorded_settings`` when the adapter prepared the run (the
+        handle survives a runner restart); ``exit_signals`` and ``signalled`` when it
+        classified how the agent ended. A field passed as ``None`` is left as it is.
+        """
+        values: dict[str, Any] = {}
+        if adapter_run is not None:
+            values["adapter_run"] = dict(adapter_run)
+        if recorded_settings is not None:
+            values["recorded_settings"] = dict(recorded_settings)
+        if exit_signals is not None:
+            values["exit_signals"] = dict(exit_signals)
+        if signalled is not None:
+            values["signalled"] = list(signalled)
+        if not values:
+            return
+        with session_scope(self._engine) as s:
+            done = s.execute(
+                update(t.Run)
+                .where(t.Run.run_id == run_id, t.Run.status == RunStatus.RUNNING)
+                .values(**values)
+                .returning(t.Run.run_id)
+            ).first()
+            if done is None:
+                raise StoreError(f"run {run_id} is not running")
 
     def status(self, run_id: str) -> tuple[RunStatus, InvalidReason | None]:
         with session_scope(self._engine) as s:

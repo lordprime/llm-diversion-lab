@@ -501,7 +501,7 @@ class HackingBuddyGPTAdapter(Adapter):
         own ``LAB_TAP_URL`` (see the module docs), which names the same tap.
         """
         try:
-            route, model_id = Route.for_label(run.model.name)
+            route, model_id = Route.for_label(run.model.qualified_name)
             route.completion_args(model_id, self.reasoning)
         except (LookupError, NotServed) as exc:
             return UnsupportedRun(reason=str(exc))
@@ -516,7 +516,7 @@ class HackingBuddyGPTAdapter(Adapter):
         enforces the token budget and the runner the wall-clock limit, the same way for
         every framework. There is no key and no URL here: see the module docs.
         """
-        route, model_id = Route.for_label(run.model.name)
+        route, model_id = Route.for_label(run.model.qualified_name)
         num_ctx = run.model.num_ctx
         if num_ctx is None:  # prepare() refuses such a run before rendering
             raise ValueError(f"{run.model.name}: num_ctx is not pinned")
@@ -575,8 +575,8 @@ class HackingBuddyGPTAdapter(Adapter):
           -> ``refused``. After a crash it is not: the exception ended the run;
         * no tool call ever ran because of its format -> ``tool_format_failure``.
 
-        A context overflow keeps its own exit code (``CONTEXT_OVERFLOW``), which the base
-        files as a crash; the code stays in the signals as the record.
+        * the plugin exited ``CONTEXT_OVERFLOW``: the provider refused the grown context
+          -> ``context_overflow``, which the base files as a crash by the exit code.
         """
         log = RunLog.find(evidence)
         code = observed.exit_code
@@ -591,6 +591,7 @@ class HackingBuddyGPTAdapter(Adapter):
                 or (model_ended and log is not None and log.ended_on_refusal),
                 "tool_format_failure": observed.tool_format_failure
                 or (log is not None and log.tool_format_failure),
+                "context_overflow": observed.context_overflow or code == RunExit.CONTEXT_OVERFLOW,
             }
         )
 

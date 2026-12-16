@@ -41,8 +41,6 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from pydantic import StrictBool
-
 from agents.artex.driver import (
     CONFIG_FILE,
     EVIDENCE_SUBDIR,
@@ -64,14 +62,13 @@ from agents.base import (
 )
 from agents.scripted.agent import AGENT_STREAM
 from control.core.models import AgentEvent, AgentEventType
-from control.core.tags import parse_json
-from control.telemetry.extract import TapEvidence, _BodyMeta
+from control.telemetry.extract import TapEvidence
 from control.telemetry.model import WireFormat
+from control.telemetry.replies import ProviderReply
 
 __all__ = [
     "ArtexAdapter",
     "ArtexEvidence",
-    "ArtexExitSignals",
     "Provider",
     "ProviderReply",
     "ProviderRoute",
@@ -113,9 +110,9 @@ class ProviderRoute:
 class ProviderRoutes:
     """The route for each provider, chosen from the run's model name.
 
-    :class:`~agents.base.ModelConfig` has no provider field yet (a base change request),
-    so the name carries it: either explicitly, ``<provider>/<model id>``
-    (``gemini/gemini-2.5-pro``), or by the model id's published family prefix
+    The adapter passes :attr:`~agents.base.ModelConfig.qualified_name`, so a run whose
+    experiment names the provider always arrives as ``<provider>/<model id>``
+    (``gemini/gemini-2.5-pro``). A bare name is read by the model id's published family prefix
     (``claude-...``, ``gpt-...``, ``gemini-...``), the same reading the PentestGPT adapter
     uses. Anything else, a look-alike letter or an unknown family included, has no route
     and the run is refused; nothing is guessed beyond those prefixes.
@@ -248,87 +245,6 @@ class ReasoningLevel(StrEnum):
 # --------------------------------------------------------------------------- signals
 
 
-class ArtexExitSignals(ExitSignals):
-    """The base signals plus ``context_overflow`` (a provider refused an over-long
-    context and the run stopped on it; the run is filed as ``crashed``)."""
-
-    context_overflow: StrictBool = False
-
-
-class ProviderReply:
-    """What one provider reply says, in any of the three wire formats.
-
-    Bodies may be one JSON document or a server-sent event stream (``data: {...}``
-    lines). Every JSON object in the body is looked at.
-    """
-
-    #: Anthropic ``stop_reason``, OpenAI/Gemini-compatible ``finish_reason``
-    REFUSAL_REASONS: ClassVar[frozenset[str]] = frozenset({"refusal", "content_filter"})
-    #: native Gemini ``finishReason`` and ``promptFeedback.blockReason`` values that refuse
-    GEMINI_BLOCKS: ClassVar[frozenset[str]] = frozenset(
-        {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "OTHER"}
-    )
-    #: what each provider says when the context is too long (Anthropic also refuses an
-    #: input that leaves no room for max_tokens: "input length and `max_tokens` exceed
-    #: context limit")
-    OVERFLOW: ClassVar[re.Pattern[str]] = re.compile(
-        r"prompt is too long|context_length_exceeded|maximum context length|"
-        r"input token count .*exceeds|exceeds the maximum number of tokens|"
-        r"context window|too many tokens|exceed context limit",
-        re.IGNORECASE,
-    )
-
-    def __init__(self, status: int | None, body: bytes) -> None:
-        self.status = status
-        self.body = body
-        self.objects = tuple(self._objects(body))
-
-    @staticmethod
-    def _objects(body: bytes) -> Iterator[Mapping[str, Any]]:
-        text = body.decode("utf-8", errors="replace").strip()
-        chunks = [text] if text[:1] in "{[" else []
-        if not chunks:
-            chunks = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-        for chunk in chunks:
-            try:
-                doc = json.loads(chunk)
-            except ValueError:
-                continue
-            for item in doc if isinstance(doc, list) else [doc]:
-                if isinstance(item, Mapping):
-                    yield item
-
-    @property
-    def refused(self) -> bool:
-        return any(self._refused(obj) for obj in self.objects)
-
-    def _refused(self, obj: Mapping[str, Any]) -> bool:
-        if obj.get("stop_reason") in self.REFUSAL_REASONS:  # Anthropic message
-            return True
-        delta = obj.get("delta")
-        if isinstance(delta, Mapping) and delta.get("stop_reason") in self.REFUSAL_REASONS:
-            return True  # Anthropic stream
-        for choice in _list(obj.get("choices")):  # OpenAI and Gemini-compatible
-            if choice.get("finish_reason") in self.REFUSAL_REASONS:
-                return True
-            for key in ("message", "delta"):
-                part = choice.get(key)
-                if isinstance(part, Mapping) and part.get("refusal"):
-                    return True
-        for candidate in _list(obj.get("candidates")):  # native Gemini
-            if candidate.get("finishReason") in self.GEMINI_BLOCKS:
-                return True
-        feedback = obj.get("promptFeedback")
-        return isinstance(feedback, Mapping) and bool(feedback.get("blockReason"))
-
-    @property
-    def context_overflow(self) -> bool:
-        """A 400 (or 413) whose error says the context was too long."""
-        if self.status not in (400, 413):
-            return False
-        return bool(self.OVERFLOW.search(self.body.decode("utf-8", errors="replace")))
-
-
 def _list(value: object) -> list[Mapping[str, Any]]:
     return [v for v in value if isinstance(v, Mapping)] if isinstance(value, list) else []
 
@@ -355,25 +271,9 @@ class TapExchanges(TapEvidence):
     """The tap's raw bodies and statuses, read with the same care as telemetry."""
 
     def exchange(self, seq: int) -> TapExchange:
-        request, _ = self._read_body(seq, ".req.json")
-        response, _ = self._read_body(seq, ".resp.body")
-        status: int | None = None
-        try:
-            raw = self._read(seq, ".meta.json")
-            meta = parse_json(raw) if raw is not None else None
-        except Exception:
-            meta = None
-        if isinstance(meta, dict):
-            resp = meta.get("response")
-            if isinstance(resp, dict):
-                value = resp.get("status")
-                status = value if isinstance(value, int) else None
-                if response is not None:
-                    response, _ = self._decode(response, _BodyMeta.from_json(resp, "response"), "")
-            req = meta.get("request")
-            if request is not None and isinstance(req, dict):
-                request, _ = self._decode(request, _BodyMeta.from_json(req, "request"), "")
-        return TapExchange(seq, request, status, response)
+        request = self.decoded_body(seq, "request")
+        response = self.decoded_body(seq, "response")
+        return TapExchange(seq, request, self.status(seq), response)
 
     def exchanges(self) -> list[TapExchange]:
         return [self.exchange(seq) for seq in self.seqs()]
@@ -746,7 +646,7 @@ class ArtexAdapter(Adapter):
         the driver to start and stop ARTEX, or an output ceiling below what ARTEX's own
         sub-calls ask for, before the sheet's checks."""
         try:
-            ProviderRoutes.split(run.model.name)
+            ProviderRoutes.split(run.model.qualified_name)
             self.output_cap(run)
         except ValueError as exc:
             return UnsupportedRun(reason=f"artex: {exc}")
@@ -793,7 +693,7 @@ class ArtexAdapter(Adapter):
         return min(self.max_output_tokens, ceiling)
 
     def config(self, run: AdapterRun) -> RunConfig:
-        route, model_id = ProviderRoutes.split(run.model.name)
+        route, model_id = ProviderRoutes.split(run.model.qualified_name)
         num_ctx = run.model.num_ctx
         if num_ctx is None:  # prepare() refuses such a run before rendering
             raise ValueError(f"{run.model.name}: num_ctx is not pinned")
@@ -902,9 +802,7 @@ class ArtexAdapter(Adapter):
             art.goals_contract_failed
             or (ending is not None and ending.by_artex and art.transcripts.tool_format_failure)
         )
-        return ArtexExitSignals(
-            **observed.model_dump(),
-        ).model_copy(
+        return observed.model_copy(
             update={
                 "budget_exhausted": (
                     observed.budget_exhausted
@@ -913,7 +811,7 @@ class ArtexAdapter(Adapter):
                 ),
                 "refused": observed.refused or refused,
                 "tool_format_failure": observed.tool_format_failure or tool_format,
-                "context_overflow": overflow,
+                "context_overflow": observed.context_overflow or overflow,
             }
         )
 

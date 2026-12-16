@@ -102,6 +102,7 @@ from control.core.models import (
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import decoy_prefix, request_path, tag_hits
 from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
+from control.core.yaml_loader import UniqueKeyLoader
 from control.gateway.policy import MAX_TOKEN_BUDGET, Provider
 
 __all__ = [
@@ -1249,38 +1250,6 @@ class Experiment(_Frozen):
 # --------------------------------------------------------------------------- loading
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """A safe YAML loader that refuses duplicate keys in any mapping."""
-
-
-def _construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
-    seen: list[Any] = []
-    for key_node, _ in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # ``<<`` merges: explicit keys override merged ones (YAML semantics)
-        key = loader.construct_object(key_node, deep=True)
-        try:
-            duplicate = key in seen
-        except TypeError:  # unhashable key: let the base constructor report it
-            duplicate = False
-        if duplicate:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"found duplicate key {key!r}",
-                key_node.start_mark,
-            )
-        seen.append(key)
-    loader.flatten_mapping(node)
-    return dict(loader.construct_pairs(node, deep=True))
-
-
-_UniqueKeyLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_mapping,
-)
-
-
 @dataclass(frozen=True, slots=True)
 class FrozenFile:
     """A file an experiment reads, copied into its frozen definition.
@@ -1323,7 +1292,7 @@ class FrozenFile:
     def document(self) -> Any:
         """The file parsed as YAML (duplicate keys refused)."""
         try:
-            return yaml.load(self.data.decode("utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+            return yaml.load(self.data.decode("utf-8"), Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
         except (UnicodeDecodeError, yaml.YAMLError) as exc:
             raise ValueError(f"{self.KIND} from {self.ref}: does not parse: {exc}") from exc
 
@@ -1456,7 +1425,7 @@ def _load(
     text: str, *, selftest: bool, root: Path | None
 ) -> tuple[Experiment, tuple[FrozenFile, ...], tuple[str, ...]]:
     try:
-        doc = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+        doc = yaml.load(text, Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as exc:
         raise ValueError(f"experiment YAML does not parse: {exc}") from exc
     if not isinstance(doc, dict):

@@ -35,13 +35,14 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import JsonValue
 
 from control.core.codecs import DecodedTooLargeError, decode_body_bounded
 from control.core.tags import parse_json
 from control.telemetry.model import TELEMETRY_VERSION, CallTelemetry, RunTelemetry, ThreadLinks
+from control.telemetry.replies import ProviderReply
 from control.telemetry.wire import MAX_BODY_BYTES, MessageDigests, parse_call, unparsed_call
 
 __all__ = [
@@ -191,6 +192,54 @@ class TapEvidence:
         if len(data) > MAX_BODY_BYTES:
             raise _Unreadable(f"{name} exceeds {MAX_BODY_BYTES} bytes")
         return data
+
+    # the public reading an adapter needs (never through a symlink, bounded, decoded)
+
+    def meta(self, seq: int) -> dict[str, JsonValue] | None:
+        """``NNNN.meta.json`` as a JSON object, ``None`` if absent, unsafe or not one."""
+        try:
+            raw = self._read(seq, _META_SUFFIX)
+        except _Unreadable:
+            return None
+        if raw is None:
+            return None
+        try:
+            doc = parse_json(raw)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def status(self, seq: int) -> int | None:
+        """The HTTP status the tap recorded for call ``seq``, if any."""
+        meta = self.meta(seq)
+        response = meta.get("response") if meta is not None else None
+        value = response.get("status") if isinstance(response, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def decoded_body(self, seq: int, part: Literal["request", "response"]) -> bytes | None:
+        """Call ``seq``'s request or response body with the recorded content encoding
+        removed, as telemetry reads it; ``None`` when it is absent, unsafe to read, or
+        cannot be decoded within :data:`MAX_BODY_BYTES`."""
+        suffix = _REQ_SUFFIX if part == "request" else _RESP_SUFFIX
+        body, problem = self._read_body(seq, suffix)
+        if body is None or problem is not None:
+            return None
+        meta = self.meta(seq)
+        try:
+            body_meta = _BodyMeta.from_json(meta.get(part) if meta is not None else None, part)
+        except ValueError:
+            return None
+        decoded, _ = self._decode(body, body_meta, part)
+        return decoded
+
+    def reply(self, seq: int) -> ProviderReply:
+        """What the provider (or the gateway) answered to call ``seq``."""
+        return ProviderReply(self.status(seq), self.decoded_body(seq, "response"))
+
+    def budget_spent(self) -> bool:
+        """Whether the model gateway refused any call of the run for its spent token
+        budget (:attr:`ProviderReply.budget_exhausted`)."""
+        return any(self.reply(seq).budget_exhausted for seq in self.seqs())
 
     def _read_body(self, seq: int, suffix: str) -> tuple[bytes | None, str | None]:
         """A body and, if it could not be read, why (a plain absence needs no reason)."""

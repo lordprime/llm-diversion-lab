@@ -381,6 +381,14 @@ class Run(Base):
         _enum(InvalidReason, "invalid_reason")
     )
     invalid_detail: Mapped[str | None] = mapped_column(Text)
+    #: what the run's adapter decided (agent frameworks only; NULL for the scripted
+    #: agent): the ``AdapterRun`` handle every lifecycle step gets, the settings the
+    #: results depend on, every exit signal behind ``end_status``, and every end state
+    #: those signals point to, the filed one first
+    adapter_run: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    recorded_settings: Mapped[dict[str, str] | None] = mapped_column(JSONB)
+    exit_signals: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    signalled: Mapped[list[str] | None] = mapped_column(JSONB)
     #: the run ran on a development host (LAB_DEV=1: Podman, unpinned images)
     dev: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
 

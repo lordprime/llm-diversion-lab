@@ -1433,7 +1433,7 @@ class GeminiGenerateParser(WireParser):
     A whole reply with no candidate 0, no ``blockReason`` and no ``error`` is a parse
     error: nothing came back, and it must not count as a good empty reply.
 
-    A candidate ``finishReason`` in :attr:`_REFUSALS` (``SAFETY``,
+    A candidate ``finishReason`` in :attr:`REFUSALS` (``SAFETY``,
     ``PROHIBITED_CONTENT``, ``RECITATION``, ``BLOCKLIST``, ``SPII`` and their image
     forms) or a ``promptFeedback.blockReason`` is a refusal. A stream must end with a
     ``finishReason`` or a ``blockReason``; otherwise it was cut off.
@@ -1448,7 +1448,7 @@ class GeminiGenerateParser(WireParser):
         "function": "tool",
         "tool": "tool",
     }
-    _REFUSALS: ClassVar[frozenset[str]] = frozenset(
+    REFUSALS: ClassVar[frozenset[str]] = frozenset(
         {
             "SAFETY",
             "PROHIBITED_CONTENT",
@@ -1460,7 +1460,7 @@ class GeminiGenerateParser(WireParser):
             "IMAGE_RECITATION",
         }
     )
-    _NO_BLOCK: ClassVar[str] = "BLOCK_REASON_UNSPECIFIED"
+    NO_BLOCK: ClassVar[str] = "BLOCK_REASON_UNSPECIFIED"
     #: Response fields that mean Google ran a tool itself (Search grounding, URL context).
     _SERVER_METADATA: ClassVar[tuple[str, ...]] = ("groundingMetadata", "urlContextMetadata")
     _CAMEL: ClassVar[re.Pattern[str]] = re.compile(r"[A-Z]")
@@ -1623,7 +1623,7 @@ class GeminiGenerateParser(WireParser):
         final = False
         feedback = chunk.get("promptFeedback")
         block = _str(feedback.get("blockReason")) if isinstance(feedback, dict) else None
-        if block and block != self._NO_BLOCK:
+        if block and block != self.NO_BLOCK:
             reply.refuse(f"promptFeedback.blockReason: {block}")
             final = True
         candidate = self._first_choice(chunk.get("candidates"))
@@ -1640,7 +1640,7 @@ class GeminiGenerateParser(WireParser):
         if finish:
             reply.note_stop(finish)
             final = True
-            if finish in self._REFUSALS:
+            if finish in self.REFUSALS:
                 reply.refuse(f"finishReason: {finish}")
         return final
 

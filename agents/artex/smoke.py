@@ -98,7 +98,7 @@ class SmokePlan:
         launch = self.adapter.prepare(self.run)
         if isinstance(launch, UnsupportedRun):
             raise ValueError(f"the smoke run is refused: {launch.reason}")
-        route, _ = ProviderRoutes.split(self.run.model.name)
+        route, _ = ProviderRoutes.split(self.run.model.qualified_name)
         return {
             **launch.env,
             CONFIG_ENV: self.config.to_json().decode().strip(),

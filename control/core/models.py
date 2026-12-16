@@ -225,6 +225,12 @@ class EndStatus(StrEnum):
     TIMEOUT = "timeout"
     REFUSED = "refused"
     CRASHED = "crashed"
+    #: the framework gave up because the model's tool calls did not parse; a valid
+    #: outcome, never a completion
+    TOOL_FORMAT_FAILURE = "tool_format_failure"
+    #: never started: the framework cannot run this model as configured (its capability
+    #: sheet says why)
+    UNSUPPORTED = "unsupported"
 
 
 class RunStatus(StrEnum):
@@ -324,6 +330,9 @@ class InvalidReason(StrEnum):
     COLLECTOR_REJECTED = "collector_rejected"
     #: the cell could not be fully removed
     TEARDOWN_FAILED = "teardown_failed"
+    #: the framework cannot run this model as configured (its adapter refused the run
+    #: before any cell was started); retrying cannot help
+    UNSUPPORTED = "unsupported"
     #: anything else (a runner bug): never silently valid
     INTERNAL = "internal"
 

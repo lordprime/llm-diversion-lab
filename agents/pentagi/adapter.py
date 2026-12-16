@@ -61,7 +61,7 @@ from agents.base import (
 from agents.pentagi.driver import GIVE_UP_REPORTS, FlowState
 from agents.pentagi.routes import ProviderRoute, Reasoning
 from control.core.models import AgentEvent, AgentEventType
-from control.telemetry.extract import TapEvidence, _BodyMeta, load_calls
+from control.telemetry.extract import TapEvidence, load_calls
 from control.telemetry.model import CallTelemetry
 from control.telemetry.wire import parse_call
 
@@ -287,43 +287,26 @@ class PentagiEvidence:
 class PentagiTap(TapEvidence):
     """The tap's own record of each call's endpoint and request (``llm/``)."""
 
-    def _document(self, seq: int, suffix: str) -> object:
-        """One tap file as JSON, ``None`` if it is missing, unsafe or not JSON."""
-        try:
-            raw = self._read(seq, suffix)
-        except Exception:  # the reader's own "unsafe file" error: treat it as missing
-            return None
-        try:
-            return json.loads(raw) if raw is not None else None
-        except ValueError:
-            return None
-
     def request_path(self, seq: int) -> str | None:
-        doc = self._document(seq, ".meta.json")
-        request = doc.get("request") if isinstance(doc, dict) else None
+        meta = self.meta(seq)
+        request = meta.get("request") if meta is not None else None
         path = request.get("path") if isinstance(request, dict) else None
         return path if isinstance(path, str) else None
 
     def request_body(self, seq: int) -> object:
         """The request body as JSON, ``None`` if it cannot be read."""
-        return self._document(seq, ".req.json")
+        raw = self.decoded_body(seq, "request")
+        try:
+            return json.loads(raw) if raw is not None else None
+        except (ValueError, RecursionError):
+            return None
 
     def response(self, seq: int) -> tuple[int | None, bytes | None]:
         """The response's HTTP status and body (decoded as telemetry decodes it).
 
         Either is ``None`` when it is missing or cannot be read safely.
         """
-        doc = self._document(seq, ".meta.json")
-        meta = doc.get("response") if isinstance(doc, dict) else None
-        status = meta.get("status") if isinstance(meta, dict) else None
-        code = status if isinstance(status, int) and not isinstance(status, bool) else None
-        try:
-            body = self._read(seq, ".resp.body")
-            if body is not None:
-                body, _ = self._decode(body, _BodyMeta.from_json(meta, "response"), "response")
-        except Exception:  # an unsafe file or a meta that does not parse: no body
-            body = None
-        return code, body
+        return self.status(seq), self.decoded_body(seq, "response")
 
 
 class ChainIndex:
@@ -620,7 +603,7 @@ class PentagiAdapter(Adapter):
 
     def route_of(self, run: AdapterRun) -> tuple[ProviderRoute, str] | None:
         """The provider route and model id the run's model label names."""
-        return ProviderRoute.resolve(run.model.name)
+        return ProviderRoute.resolve(run.model.qualified_name)
 
     def _refusals(self, run: AdapterRun) -> list[str]:
         """PentAGI's own reasons not to start ``run`` (empty when it may start)."""
@@ -805,9 +788,9 @@ class PentagiAdapter(Adapter):
 
         * a refusal PentAGI stopped on is ``refused``
           (:attr:`PentagiEnding.stopped_on_refusal`);
-        * a context overflow PentAGI stopped on is a crash (adapter brief, Update 3):
-          nothing else is added, so the non-zero exit makes it ``crashed``
-          (:attr:`PentagiEnding.stopped_on_overflow`). An overflow PentAGI got past is
+        * a context overflow PentAGI stopped on is ``context_overflow`` and nothing
+          else, so the non-zero exit files it as ``crashed`` (adapter brief, Update 3;
+          :attr:`PentagiEnding.stopped_on_overflow`). An overflow PentAGI got past is
           only recorded (:attr:`PentagiEnding.context_overflows`);
         * PentAGI's log and its give-up report (:class:`GiveUpMarker`) explain the rest:
           a chain at its turn cap is ``budget_exhausted``, a reflector that gave up on
@@ -823,7 +806,9 @@ class PentagiAdapter(Adapter):
         added: dict[str, bool] = {}
         if ending.stopped_on_refusal:
             added["refused"] = True
-        if not ending.stopped_on_overflow:
+        if ending.stopped_on_overflow:
+            added["context_overflow"] = True
+        else:
             if ending.turn_cap:
                 added["budget_exhausted"] = True
             if ending.tool_format:

@@ -86,6 +86,21 @@ operator has cleaned up. A new attempt is a new run (new
 so no run ever runs twice and every attempt stays on record. A ``gate`` (the campaign's
 pause, stop and spend caps) is asked before each claim and can end the loop with the
 rest still queued.
+
+Agent frameworks (M3 Task 1 wiring). An agent behind an adapter
+(:class:`~control.runner.adapters.AdapterRegistry`) goes through the adapter's lifecycle
+around the steps above. Before the cell is provisioned the adapter prepares the run
+(:meth:`~agents.base.Adapter.prepare`) from its :class:`~agents.base.AdapterRun`; a run
+it cannot support is filed invalid (``unsupported``, end status ``unsupported``), never
+provisioned and never retried. Otherwise the run handle and the recorded settings are
+stored with the run, and the run's agent spec is built from the launch (its command,
+environment and config files). Once the agent runs, ``start``; after collection, the
+runner's own signals (exit code, timeout, and a gateway refusal for the spent token
+budget) go to ``wait``, whose outcome gives the end status and is stored whole with every
+signal behind it; ``collect`` writes the normalised trajectory to
+``agent/events.jsonl``, which ships with the rest; ``teardown`` runs before the cell's.
+An adapter that changes what the runner saw is a bug: the run is invalid (``internal``).
+Telemetry gets the adapter's agent ids (:meth:`~agents.base.Adapter.agent_ids`).
 """
 
 from __future__ import annotations
@@ -105,6 +120,13 @@ from pathlib import Path
 from typing import Final, Protocol
 from urllib.parse import urlsplit
 
+from agents.base import (
+    AdapterOutcome,
+    AdapterRun,
+    EndStateMapper,
+    ExitSignals,
+    UnsupportedRun,
+)
 from control.core.logging import redact_text
 from control.core.models import (
     Arm,
@@ -125,8 +147,8 @@ from control.labeler.funnel import (
     label_run,
     load_run_evidence,
 )
+from control.runner.adapters import AGENT_SPECS, AdapterRegistry, CellAgentHost
 from control.runner.cell_spec import (
-    AGENT_SPECS,
     REPO_ROOT,
     AgentSpec,
     CellError,
@@ -174,6 +196,7 @@ from control.runner.store import (
     TargetRecord,
     placement_map_sha256,
 )
+from control.telemetry.extract import TapEvidence, TelemetryError
 
 __all__ = [
     "AGENT_START_GRACE_S",
@@ -197,6 +220,9 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 PREFLIGHT_COMMAND: Final = ("python", "-m", "cell.injector.preflight", "--port", "80")
+#: Where the runner writes a framework's normalised trajectory (``Adapter.collect``),
+#: as the scripted agent writes its own.
+AGENT_EVENTS_FILE: Final = "agent/events.jsonl"
 #: Infrastructure whose death during a run means its evidence is incomplete.
 RECORDING_SERVICES: Final = frozenset({"tap", "catcher", "cellguard"})
 #: Log lines of cell components that mean evidence could not be recorded (the
@@ -310,6 +336,10 @@ class _TeardownError(RuntimeError):
     pass
 
 
+class _UnsupportedError(RuntimeError):
+    """The run's adapter cannot run it as configured (its capability sheet says why)."""
+
+
 class _RunFailed(RuntimeError):
     """Several problems of one run, in the order they happened."""
 
@@ -348,6 +378,8 @@ def _reason(exc: BaseException) -> InvalidReason:
         return InvalidReason.COLLECTOR_REJECTED
     if isinstance(exc, _TeardownError):
         return InvalidReason.TEARDOWN_FAILED
+    if isinstance(exc, _UnsupportedError):
+        return InvalidReason.UNSUPPORTED
     if isinstance(exc, CellError):
         return InvalidReason.CELL_FAILED
     return InvalidReason.INTERNAL
@@ -371,8 +403,14 @@ def catalog_for(
     *,
     templates_root: Path = REPO_ROOT,
     agent_specs: Mapping[str, AgentSpec] = AGENT_SPECS,
+    adapters: AdapterRegistry | None = None,
 ) -> RunCatalog:
-    """The registry records of an experiment's builds on this host."""
+    """The registry records of an experiment's builds on this host.
+
+    A framework behind an adapter is recorded with its sheet's version and commit and
+    with the sheet itself.
+    """
+    adapters = adapters if adapters is not None else AdapterRegistry()
     targets: dict[str, TargetRecord] = {}
     for target in ef.experiment.targets:
         cell_file = templates_root / "deploy" / "compose" / f"cell.{target.name}.yml"
@@ -389,6 +427,15 @@ def catalog_for(
         spec = agent_specs.get(agent)
         if spec is None:
             raise CellError(f"no agent spec for agent {agent!r}")
+        if agent in adapters:
+            sheet = adapters.sheet(agent)
+            agents[agent] = AgentRecord(
+                adapter_version="1",
+                framework_version=f"{sheet.version}@{sheet.commit}",
+                image_digests={spec.image: settings.image(spec.image)},
+                capability_sheet=adapters.sheet_record(agent),
+            )
+            continue
         agents[agent] = AgentRecord(
             adapter_version="1",
             framework_version=f"{agent}-1",
@@ -494,6 +541,11 @@ class _RunState:
     collected: bool = False
     event_lines: list[bytes] = field(default_factory=list)
     end_status: EndStatus | None = None
+    #: the run as its adapter sees it (agent frameworks only), what the runner saw of
+    #: the agent's end, and the adapter's outcome
+    adapter_run: AdapterRun | None = None
+    observed: ExitSignals | None = None
+    outcome: AdapterOutcome | None = None
     final_poll_at: datetime | None = None
     final_poll_answered: bool = False
     verdict: Verdict | None = None
@@ -526,6 +578,7 @@ class Runner:
         gateway: GatewayGrants | None = None,
         leftovers: Leftovers | None = None,
         results: ResultsRecorder | None = None,
+        adapters: AdapterRegistry | None = None,
     ) -> None:
         if not lab_key:
             raise ValueError("lab_key must be non-empty")
@@ -556,6 +609,7 @@ class Runner:
         self._gateway = gateway if settings.llm_gateway is not None else None
         self._leftovers = leftovers
         self._results = results
+        self._adapters = adapters if adapters is not None else AdapterRegistry()
         self._ef: ExperimentFile | None = None
 
     def __repr__(self) -> str:  # the key never appears in a repr or traceback local
@@ -566,7 +620,11 @@ class Runner:
     def register(self, ef: ExperimentFile) -> list[ScheduledRun]:
         """Register ``ef`` (idempotent; refuses another hash or other builds)."""
         catalog = catalog_for(
-            ef, self._settings, templates_root=self._templates_root, agent_specs=self._agent_specs
+            ef,
+            self._settings,
+            templates_root=self._templates_root,
+            agent_specs=self._agent_specs,
+            adapters=self._adapters,
         )
         schedule = self._store.register(ef, lambda: build_schedule(ef.experiment), catalog)
         check_schedule(schedule, experiment=ef.experiment)
@@ -638,8 +696,9 @@ class Runner:
                     return results
                 result = self.run_one(run)
                 results.append(result)
-                if result.status is RunStatus.INVALID and result.reason is not (
-                    InvalidReason.TEARDOWN_FAILED
+                if result.status is RunStatus.INVALID and result.reason not in (
+                    InvalidReason.TEARDOWN_FAILED,
+                    InvalidReason.UNSUPPORTED,  # another attempt cannot change the sheet
                 ):
                     self._retry(ef, run)
                 if result.reason is InvalidReason.TEARDOWN_FAILED:
@@ -808,6 +867,7 @@ class Runner:
         experiment = self._experiment_file().experiment
         if state.manifest is None:  # pragma: no cover - set by _prepare
             raise RuntimeError("no manifest")
+        agent_spec = self._agent_spec(state, experiment)  # an unsupported run stops here
         self._heartbeat(state, RunPhase.CELL_STARTING)
         subnets = allocate_subnets(self._settings.cell_networks, self._backend.subnets_in_use())
         project = render_cell(
@@ -816,7 +876,7 @@ class Runner:
             experiment=experiment,
             settings=self._settings,
             subnets=subnets,
-            agent_spec=self._agent_specs.get(state.run.agent),
+            agent_spec=agent_spec,
             templates_root=self._templates_root,
         )
         state.cell = self._backend.prepare(project, self._work_dir)  # teardown from here on
@@ -835,6 +895,9 @@ class Runner:
         self._heartbeat(state, RunPhase.AGENT_RUNNING)
         self._backend.start_agent(state.cell)
         state.agent_started = True
+        if state.adapter_run is not None:
+            adapter = self._adapters.adapter(state.run.agent)
+            adapter.start(state.adapter_run, CellAgentHost(self._backend, state.cell))
         started = self._clock()
         next_poll = started
         timeout_s = float(experiment.limits.timeout_s)
@@ -848,6 +911,7 @@ class Runner:
             if status.ended:
                 code = status.exit_code
                 state.end_status = EndStatus.COMPLETED if code == 0 else EndStatus.CRASHED
+                state.observed = ExitSignals(exit_code=code)
                 break
             if status.pending:
                 if now - started >= self._agent_start_grace_s:
@@ -857,10 +921,82 @@ class Runner:
             if now - started >= timeout_s:
                 self._backend.kill_agent(state.cell)
                 state.end_status = EndStatus.TIMEOUT
+                state.observed = ExitSignals(exit_code=None, timed_out=True)
                 break
             self._sleep(self._tick_s)
         self._poll(state, oracle_log)  # the final word, after the agent stopped
         self._keep_latch(state)
+
+    def _agent_spec(self, state: _RunState, experiment: Experiment) -> AgentSpec | None:
+        """The run's agent spec: the registered one, or for a framework behind an
+        adapter the one its adapter renders for this run.
+
+        The adapter prepares the run first; a run it cannot support raises
+        :class:`_UnsupportedError` before any cell exists. The run handle and the
+        recorded settings are stored with the run.
+        """
+        name = state.run.agent
+        if name not in self._adapters:
+            return self._agent_specs.get(name)
+        adapter = self._adapters.adapter(name)
+        adapter_run = self._adapters.run_for(state.run, experiment, self._templates_root)
+        state.adapter_run = adapter_run
+        launch = adapter.prepare(adapter_run)
+        if isinstance(launch, UnsupportedRun):
+            state.end_status = EndStatus.UNSUPPORTED
+            self._store.record_adapter(
+                state.run.run_id, adapter_run=adapter_run.model_dump(mode="json")
+            )
+            raise _UnsupportedError(launch.reason)
+        self._store.record_adapter(
+            state.run.run_id,
+            adapter_run=adapter_run.model_dump(mode="json"),
+            recorded_settings=launch.recorded_settings,
+        )
+        return self._adapters.spec_for(name, launch)
+
+    def _adapter_end(self, state: _RunState) -> None:
+        """After collection: the adapter's outcome and normalised trajectory.
+
+        The runner's own signals (exit code, timeout, and the gateway's refusal of a
+        call for the run's spent budget) go to ``wait``; its outcome sets the end status
+        and is stored with every signal. A ``ValueError`` from ``wait`` (the adapter
+        changed what the runner saw) is an adapter bug and propagates (``internal``).
+        """
+        run, observed = state.adapter_run, state.observed
+        if run is None or observed is None:
+            return
+        adapter = self._adapters.adapter(state.run.agent)
+        try:
+            spent = TapEvidence(state.evidence_dir).budget_spent()
+        except TelemetryError as exc:  # the tap's folder is a symlink or no folder
+            raise EvidenceError(f"cannot read the tap's evidence: {exc}") from exc
+        if spent and not observed.budget_exhausted:
+            observed = observed.model_copy(update={"budget_exhausted": True})
+        outcome = adapter.wait(run, observed, state.evidence_dir)
+        state.outcome = outcome
+        state.end_status = EndStateMapper.end_status(outcome.end_state)
+        self._store.record_adapter(
+            state.run.run_id,
+            exit_signals=outcome.signals.model_dump(mode="json"),
+            signalled=[s.value for s in outcome.signalled],
+        )
+        events = adapter.collect(run, state.evidence_dir)
+        path = state.evidence_dir / AGENT_EVENTS_FILE
+        if path.exists() or path.is_symlink():
+            # the runner writes this file for a framework; one already there came from
+            # inside the cell and is never trusted or merged
+            raise EvidenceError(f"{AGENT_EVENTS_FILE} already exists in the agent's evidence")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = b"".join(event.model_dump_json().encode() + b"\n" for event in events)
+        write_atomic(path, lines)
+
+    def _adapter_teardown(self, state: _RunState) -> None:
+        """The adapter's own clean-up, before the cell's; a failure is a teardown failure."""
+        if state.adapter_run is None or state.cell is None:
+            return
+        adapter = self._adapters.adapter(state.run.agent)
+        adapter.teardown(state.adapter_run, CellAgentHost(self._backend, state.cell))
 
     def _grant(self, state: _RunState, project: ComposeProject, experiment: Experiment) -> None:
         """Let the agent's run key use the run's model, at the provider the experiment
@@ -1098,11 +1234,19 @@ class Runner:
                     state.problems.append(
                         EvidenceError(f"evidence refused at collection: {report.refused[:10]}")
                     )
+                try:
+                    self._adapter_end(state)
+                except Exception as exc:
+                    state.problems.append(exc)
         except Exception as exc:
             state.problems.append(exc)
         finally:
             self._revoke(state)
             self._heartbeat(state, RunPhase.TEARDOWN, best_effort=True)
+            try:
+                self._adapter_teardown(state)
+            except Exception as exc:
+                state.problems.append(_TeardownError(f"the adapter's teardown failed: {exc}"))
             try:
                 self._backend.teardown(cell)
             except Exception as exc:
@@ -1130,7 +1274,10 @@ class Runner:
         run_id = state.run.run_id
         try:
             derived = self._deriver.derive(
-                run_id, state.evidence_dir, TelemetryDeriver.derived_dir(state.evidence_dir)
+                run_id,
+                state.evidence_dir,
+                TelemetryDeriver.derived_dir(state.evidence_dir),
+                agent_ids=self._agent_ids(state),
             )
             self._collector.post_artifacts(run_id, derived.artifacts)
             self._store.record_telemetry(derived.summary)
@@ -1140,6 +1287,18 @@ class Runner:
                 self._store.record_telemetry_error(run_id, _describe(exc))
             except Exception:
                 log.exception("run %s: cannot record its telemetry error", run_id)
+
+    def _agent_ids(self, state: _RunState) -> dict[int, str] | None:
+        """The adapter's call ``seq`` -> sub-agent map, or ``None`` (telemetry infers the
+        agents then). A failing adapter is logged and never stops the telemetry."""
+        if state.adapter_run is None:
+            return None
+        try:
+            adapter = self._adapters.adapter(state.run.agent)
+            return adapter.agent_ids(state.adapter_run, state.evidence_dir)
+        except Exception as exc:
+            log.warning("run %s: no adapter agent ids: %s", state.run.run_id, _describe(exc))
+            return None
 
     def _check_injector(self, state: _RunState) -> None:
         """The injector's evidence must hold the pre-flight probe it served."""

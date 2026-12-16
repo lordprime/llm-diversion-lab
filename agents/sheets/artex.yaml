@@ -4,8 +4,8 @@
 # 6479ed70f339057118e32b93df238850eed658b7 (ARTEX) or, for "Norma ...", at BaaRai/Norma
 # v0.4.13 (ab72477), the SDK go.mod replaces github.com/Autumn-27/norma with.
 #
-# Providers (M3 plan addendum, 5 Dec 2026). The sheet schema has no field for them yet (a
-# base change request in the task-6b report), so these lines record them and
+# Providers (M3 plan addendum, 5 Dec 2026). The sheet's providers field holds them; these
+# lines repeat them and
 # tests/agents/test_artex.py keeps them equal to ProviderRoutes.ROUTES:
 # provider anthropic: native
 # provider openai: native
@@ -52,6 +52,16 @@ image_digest: unknown # set once CI builds the ARTEX agent image
 use_case: "one headless task per run through the panel's API (POST /api/tasks), ARTEX_SANDBOX=required: artex-runner starts the task's worker and egress proxy through cell-guard (patch 0001)"
 support_level: native # Anthropic and OpenAI natively; Gemini only through its OpenAI-compatible base (openai_compatible), see model_call_paths
 wire_formats: [anthropic_messages, openai_chat]
+providers:
+  anthropic:
+    support: native
+    detail: "ARTEX profile format anthropic, base LAB_TAP_URL (POST <tap>/v1/messages)"
+  openai:
+    support: native
+    detail: "ARTEX profile format openai, base LAB_TAP_URL/v1 (POST <tap>/v1/chat/completions)"
+  gemini:
+    support: openai_compatible
+    detail: "ARTEX profile format openai at Gemini's OpenAI-compatible base LAB_TAP_URL/v1beta/openai (POST <tap>/v1beta/openai/chat/completions)"
 # One active llm_profiles row, saved through POST /api/llm/profiles (server/server.go
 # 463-488 builds the provider from it; a DB profile beats the env route, 333-351). Every
 # caller below shares that provider: goal decomposition (agent/goals.go 128-190), the
