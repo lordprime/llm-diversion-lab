@@ -1,0 +1,25 @@
+Lab patch for Strix 685bbc8 (v1.7.1), applied at image build.
+
+Why: before a scan the CLI looks the sandbox image up and pulls it when missing
+(strix/interface/environment.py 191-215). In a cell the Docker socket is cell-guard,
+which refuses image inspection and pulls, so the lookup alone ends the run. The lab
+pins the image by digest (STRIX_IMAGE) and has it on the host already, so a pinned
+image is neither inspected nor pulled. An unpinned image keeps the upstream path.
+
+diff --git a/strix/interface/environment.py b/strix/interface/environment.py
+index 522067d..1afe963 100644
+--- a/strix/interface/environment.py
++++ b/strix/interface/environment.py
+@@ -196,6 +196,12 @@ def pull_docker_image() -> None:
+ 
+     image = load_settings().runtime.image
+ 
++    # Lab patch: the sandbox image is pinned by digest and already on the host. The
++    # cell's Docker proxy refuses image inspection and pulls, so neither is tried.
++    if "@sha256:" in image:
++        logger.debug("Docker image pinned by digest, not inspected: %s", image)
++        return
++
+     if image_exists(client, image):
+         logger.debug("Docker image already present locally: %s", image)
+         return

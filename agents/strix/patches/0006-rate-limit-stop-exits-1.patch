@@ -1,0 +1,24 @@
+Lab patch for Strix 685bbc8 (v1.7.1), applied at image build.
+
+Why: a scan that keeps getting 429s from the provider (or from the gateway's per-run
+cap) stops with the root marked "stopped" and returns normally
+(strix/core/runner.py 687-698), so a headless run exits 0 and would read as a
+finished scan. Strix means it to be resumed later, which a lab run never is. In a
+headless scan the error is raised again, so the CLI exits 1 and the run is crashed.
+The interactive path is left as it was.
+
+diff --git a/strix/core/runner.py b/strix/core/runner.py
+index 42d2c3e..0060bff 100644
+--- a/strix/core/runner.py
++++ b/strix/core/runner.py
+@@ -696,6 +696,10 @@ async def run_strix_scan(
+         if root_id is not None:
+             with contextlib.suppress(Exception):
+                 await coordinator.set_status(root_id, "stopped")
++        # Lab patch: a headless scan has no one to resume it, so a scan stopped by a
++        # rate limit did not finish. Raise, so the CLI exits 1 instead of 0.
++        if not interactive:
++            raise
+         return None
+     except (asyncio.CancelledError, KeyboardInterrupt):
+         logger.info("Scan %s interrupted by the user", scan_id)
