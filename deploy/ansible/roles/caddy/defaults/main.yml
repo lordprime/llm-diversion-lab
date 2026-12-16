@@ -5,7 +5,7 @@ caddy_listen_address: "{{ address | default(ansible_host) }}"
 # Upstreams on the host's loopback, published by the control-plane compose file
 # (deploy/compose/control-plane.yml). Override per host under `vars:` in hosts.yml.
 caddy_upstream_website: 127.0.0.1:8080
-caddy_upstream_api: 127.0.0.1:8000
+caddy_upstream_api: 127.0.0.1:8100
 caddy_upstream_grafana: 127.0.0.1:3000
 
 # Basic auth for the pilot (OIDC later, DEPLOYMENT §4.3). The password is generated

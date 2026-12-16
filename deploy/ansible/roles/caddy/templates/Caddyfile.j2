@@ -17,6 +17,16 @@ https://{{ caddy_listen_address }} {
 		{{ caddy_basic_auth_user }} {{ caddy_basic_auth_hash }}
 	}
 
+	# The client never chooses who it is: strip X-Auth-User everywhere, and set it
+	# from the basic-auth user on the one route that reads it.
+	request_header -X-Auth-User
+
+	handle /dashboard* {
+		reverse_proxy {{ caddy_upstream_api }} {
+			header_up X-Auth-User {http.auth.user.id}
+		}
+	}
+
 	handle /api/* {
 		reverse_proxy {{ caddy_upstream_api }}
 	}
