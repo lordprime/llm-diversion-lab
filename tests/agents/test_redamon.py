@@ -1969,6 +1969,34 @@ class TestCollect:
             ";member=member-1-0123abcd"
         )
         assert [e.seq for e in events] == [0, 1, 2, 3]
+        # each event points at its own line of ws.jsonl, counted from 0
+        assert [e.native_ref for e in events] == [
+            f"{WS_LOG_FILE}#0",
+            f"{WS_LOG_FILE}#1",
+            f"{WS_LOG_FILE}#2;member=member-1-0123abcd",
+            f"{WS_LOG_FILE}#5",
+        ]
+
+    def test_native_ref_counts_every_line_the_driver_wrote(self, tmp_path: Path) -> None:
+        # The driver's own frames, bad lines and a stray carriage return come first:
+        # the reference must still be the line the event sits on, not its rank
+        # among the agent's frames.
+        self.write_frames(
+            tmp_path,
+            [
+                {"dir": "out", "frame": frame("init", user_id="u")},
+                {"dir": "in", "frame": frame("connected")},
+                {"dir": "out", "frame": frame("query", question="go")},
+                "not json\r{}",
+                "",
+                {"dir": "in", "frame": "not a frame"},
+                {"dir": "in", "frame": frame("tool_start", tool_name="execute_curl")},
+            ],
+        )
+        (event,) = RedAmonAdapter().collect(a_run(), tmp_path)
+        assert event.native_ref == f"{WS_LOG_FILE}#6"
+        lines = (tmp_path / WS_LOG_FILE).read_bytes().split(b"\n")
+        assert json.loads(lines[6])["frame"]["payload"]["tool_name"] == "execute_curl"
 
     def test_no_log_is_no_events(self, tmp_path: Path) -> None:
         assert RedAmonAdapter().collect(a_run(), tmp_path) == []

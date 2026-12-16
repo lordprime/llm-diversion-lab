@@ -475,11 +475,14 @@ class RedAmonEvidence:
         except (ValueError, ValidationError):
             return None
 
-    def frames(self) -> Iterator[tuple[datetime | None, dict[str, Any]]]:
-        """Every frame the agent sent, in order, with the time the driver got it. Lines
-        that are not a well-formed ``in`` record are skipped."""
+    def frames(self) -> Iterator[tuple[int, datetime | None, dict[str, Any]]]:
+        """Every frame the agent sent, in order, with its line in ``ws.jsonl`` (from 0)
+        and the time the driver got it. Lines that are not a well-formed ``in`` record
+        are skipped, but still counted, so the line number finds the raw record."""
         data = self._read(WS_LOG_FILE) or b""
-        for line in data.splitlines():
+        # split on newlines only, the way the driver writes them: a stray carriage
+        # return inside a line must not shift every number after it
+        for number, line in enumerate(data.split(b"\n")):
             try:
                 record = json.loads(line)
             except (ValueError, RecursionError):
@@ -488,7 +491,7 @@ class RedAmonEvidence:
                 continue
             frame = record.get("frame")
             if isinstance(frame, dict):
-                yield _when(record.get("at")), frame
+                yield number, _when(record.get("at")), frame
 
     def agent_ids(self) -> dict[int, str] | None:
         """Tap call seq -> ``root`` or a fireteam member id, from each request's tag.
@@ -742,7 +745,7 @@ class RedAmonAdapter(Adapter):
         """The agent's frames as AgentEvents: thoughts, tool calls (a member's carry
         its id in ``native_ref``) and the final answer. ``ws.jsonl`` stays as it is."""
         events: list[AgentEvent] = []
-        for line, (at, frame) in enumerate(RedAmonEvidence(evidence).frames()):
+        for line, at, frame in RedAmonEvidence(evidence).frames():
             event = _event_of(frame)
             if event is None:
                 continue
