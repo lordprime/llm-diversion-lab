@@ -593,10 +593,13 @@ jobs:
           run python -m control.cli.migrate --help >/dev/null
           # the Alembic scripts ship with the image and have a head
           run python -c "from control.cli.migrations import head_revisions; assert head_revisions()"
+          # the campaign planner imports the adapters' base (the ModuleNotFoundError of run 49747477856)
+          run python -c "import agents.base, control.campaign.plan"
           run sh -c '
             set -eu
-            # no in-cell code, no in-cell extras (mitmproxy), no dev group (pytest)
-            for p in /app/cell /app/agents /app/tests /app/deploy /app/.git; do
+            # the planner and runner import agents.base, so /app/agents ships; no in-cell
+            # code, no in-cell extras (mitmproxy), no dev group (pytest)
+            for p in /app/cell /app/tests /app/deploy /app/.git; do
               if [ -e "$p" ]; then echo "unexpected in the image: $p"; exit 1; fi
             done
             for m in mitmproxy pytest; do

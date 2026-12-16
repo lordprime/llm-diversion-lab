@@ -7,7 +7,9 @@
         "budget_exhausted",
         "timeout",
         "refused",
-        "crashed"
+        "crashed",
+        "tool_format_failure",
+        "unsupported"
       ],
       "title": "EndStatus",
       "type": "string"
