@@ -24,7 +24,7 @@
 framework: pentagi
 version: v2.2.0
 commit: b611fbe # the full SHA is in agents/pentagi/source.yaml
-image_digest: unknown # set once CI builds the PentAGI agent image
+image_digest: sha256:c859d72a4214c68a8b3b56b4c5bf937a7a86c2886e5ceda7c31932a265e7e911
 use_case: "one headless flow per run: the driver (agents/pentagi/driver.py) logs in to the local API, registers the run's provider with every role on the run's model, creates one flow on it and waits for its first task to finish or fail"
 support_level: native # all three providers through PentAGI's own native providers
 # One wire format per provider route: Gemini's native generateContent is gemini_generate.

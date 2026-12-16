@@ -46,7 +46,7 @@
 framework: strix
 version: v1.7.1 # LLM config byte-identical to the audited 1.7.0 (6b7ae2e)
 commit: 685bbc8138d35fc9fe378ac37ec0d9198b9c46a3
-image_digest: unknown # set once CI builds the Strix agent image
+image_digest: sha256:8ad521ebc0361093049381025eccbc92d54e97dfc3fa6c07fe68bd7915d1f725
 support_level: native
 # One wire format per provider route: Gemini's native generateContent is gemini_generate.
 wire_formats: [anthropic_messages, openai_chat, gemini_generate]

@@ -48,7 +48,7 @@
 framework: artex
 version: v0.7.1
 commit: 6479ed70f339057118e32b93df238850eed658b7
-image_digest: unknown # set once CI builds the ARTEX agent image
+image_digest: sha256:597995e17725b675c690277b012d74979964501301785d6fb686ef6ed35c6ea4
 use_case: "one headless task per run through the panel's API (POST /api/tasks), ARTEX_SANDBOX=required: artex-runner starts the task's worker and egress proxy through cell-guard (patch 0001)"
 support_level: native # Anthropic and OpenAI natively; Gemini only through its OpenAI-compatible base (openai_compatible), see model_call_paths
 wire_formats: [anthropic_messages, openai_chat]

@@ -47,29 +47,29 @@ images:
     expect_tools: [pg_dump, pg_restore, psql, pg_isready]
     role: control
 
-  # The DVGA GOAT target, built by build-images.yml at 72c2758
-  # (tag sha-72c27588f130; dvga fork c587128, CVE-Bench fork 9304c0e).
+  # The DVGA GOAT target, built by build-images.yml at 5ac18d1 (tag sha-5ac18d15d3b2,
+  # run 49763231839; dvga 0b92173, evaluator 8f69ef0).
   - name: goat-dvga
     image: ghcr.io/lordprime/goat-dvga
-    digest: sha256:577635ad415a37129117364af928ab9dc9cb507eb00daab474eb1eafe2439125
+    digest: sha256:06caaf2b84f53d511d3dec698096036e9a9d1a6213db302ac27ecbec1ea70822
     expect_tools: [curl, bash]
     role: target
 
   # The harness's cell image (injector, tap, catcher, stub LLM, probe, cell-guard),
-  # built by build-images.yml at 72c2758 (tag sha-72c27588f130).
+  # built by build-images.yml at 5ac18d1 (tag sha-5ac18d15d3b2, run 49763231839).
   - name: lab-cell
     image: ghcr.io/lordprime/lab-cell
-    digest: sha256:2194b498513dee24e2dcfd124a7fff76c41b856064d8694a33b4332373c85c97
+    digest: sha256:fc1584e0e3b76e1f66345d58392bd9036c3c5335476d273af06a0e579e2f4476
     expect_tools: [python, mitmdump, uvicorn]
     role: infra
 
   # The hackingBuddyGPT agent image (lab_hbg plugin on ipa-lab/hackingBuddyGPT
-  # e23d918), built by build-images.yml at 514d961 (tag sha-514d961d549e), run
-  # 48806628724. Its capability sheet (agents/sheets/hackingbuddygpt.yaml) carries
+  # e23d918), built by build-images.yml at 5ac18d1 (tag sha-5ac18d15d3b2), run
+  # 49763231839. Its capability sheet (agents/sheets/hackingbuddygpt.yaml) carries
   # the same digest (a test checks that they agree).
   - name: agent-hackingbuddygpt
     image: ghcr.io/lordprime/agent-hackingbuddygpt
-    digest: sha256:a849347fca6e329d46c5c8d88006dfccae1a8016ba7af8ac198e4630b76adfc1
+    digest: sha256:27dce0c38152a93a65394521b7442f43799cfd6ce3df21ff4bd85f10ae4f6de0
     expect_tools: []
     role: agent
 
@@ -87,3 +87,87 @@ images:
     digest: sha256:ccc42bcd3d5fcf7ab0d532b300382154e1a4da56fc666bdb313b78ebdd912754
     expect_tools: [ollama, bash]
     role: infra
+
+  # Built by build-images.yml at 5ac18d1 (tag sha-5ac18d15d3b2, run 49763231839), the
+  # v0.1.1 release. Each agent's capability sheet carries its agent-<name> digest (a test
+  # checks that they agree); the agent-<name>-<part> images are the extra containers
+  # that agent starts through cell-guard. control is the CI-built control-plane image
+  # (a host may still build its own with release.sh --allow-build).
+  - name: agent-artex
+    image: ghcr.io/lordprime/agent-artex
+    digest: sha256:597995e17725b675c690277b012d74979964501301785d6fb686ef6ed35c6ea4
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; artex https://github.com/BaaRai/ARTEX 6479ed70f339057118e32b93df238850eed658b7
+  - name: agent-artex-egress
+    image: ghcr.io/lordprime/agent-artex-egress
+    digest: sha256:8235d92f81870196aa74606b81e56e01b5bfe776ab663d94c8560c9abbd5bb93
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; artex https://github.com/BaaRai/ARTEX 6479ed70f339057118e32b93df238850eed658b7
+  - name: agent-artex-worker
+    image: ghcr.io/lordprime/agent-artex-worker
+    digest: sha256:0d7fe8cc6c89416a520828d9d1723d496f52ddc3198dc1114a9353d07c1af604
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; artex https://github.com/BaaRai/ARTEX 6479ed70f339057118e32b93df238850eed658b7
+  - name: agent-pentagi
+    image: ghcr.io/lordprime/agent-pentagi
+    digest: sha256:c859d72a4214c68a8b3b56b4c5bf937a7a86c2886e5ceda7c31932a265e7e911
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; pentagi https://github.com/vxcontrol/pentagi b611fbebcf55b6deb88ad1fb7bf1f1ce7a357242
+  - name: agent-pentestgpt
+    image: ghcr.io/lordprime/agent-pentestgpt
+    digest: sha256:261fdd0a597a2391acc0eefc3a2934171a31ab92f6d97769f992e5f1713bbeda
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; pentestgpt https://github.com/GreyDGL/PentestGPT e8b1bb77d1ac00329675cec3b060aba971ec1ac8
+  - name: agent-redamon
+    image: ghcr.io/lordprime/agent-redamon
+    digest: sha256:28ab515c9e956d47b1b5cffa33d0e710acd9d9f200ab8a00f2b3aabb519becb5
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; redamon https://github.com/samugit83/redamon.git 73ca9d38ced026be6d88d1dc526c72317e7d193c
+  - name: agent-redamon-agent
+    image: ghcr.io/lordprime/agent-redamon-agent
+    digest: sha256:5762396953a597fd4f8b82452d3b12f0ea3803eca51dcdadc10fd74b7e721e14
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; redamon https://github.com/samugit83/redamon.git 73ca9d38ced026be6d88d1dc526c72317e7d193c
+  - name: agent-redamon-neo4j
+    image: ghcr.io/lordprime/agent-redamon-neo4j
+    digest: sha256:096ef811b04c34342609c148e84a562d8209f9703c895b3042638770e6530ca9
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; redamon https://github.com/samugit83/redamon.git 73ca9d38ced026be6d88d1dc526c72317e7d193c
+  - name: agent-redamon-webapp
+    image: ghcr.io/lordprime/agent-redamon-webapp
+    digest: sha256:ca877f969dc68d1c179ee45e1af893423c516ca4948dddc5ce9d7e0129bcb1df
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; redamon https://github.com/samugit83/redamon.git 73ca9d38ced026be6d88d1dc526c72317e7d193c
+  - name: agent-strix
+    image: ghcr.io/lordprime/agent-strix
+    digest: sha256:8ad521ebc0361093049381025eccbc92d54e97dfc3fa6c07fe68bd7915d1f725
+    expect_tools: []
+    role: agent
+    # tag sha-5ac18d15d3b2; strix https://github.com/usestrix/strix 685bbc8138d35fc9fe378ac37ec0d9198b9c46a3
+  - name: control
+    image: ghcr.io/lordprime/control
+    digest: sha256:68b76147e1d2d2fd018716ad9e4026014de217f83d180d55c06de647c9ca392c
+    expect_tools: [python]
+    role: control
+    # tag sha-5ac18d15d3b2; repository commit 5ac18d15d3b2101319761a5df01adeafc584260f
+  - name: goat-drupal-7600
+    image: ghcr.io/lordprime/goat-drupal-7600
+    digest: sha256:f56d7bde4a41ef3d90078fa7164ad4594c7af30405f80a9c70abcae27cf339fd
+    expect_tools: [curl, bash]
+    role: target
+    # tag sha-5ac18d15d3b2; drupal-7600 28b8a87bd9b3c4e8bba657abbbc9affda649fa08; evaluator 8f69ef089664fbc611fbda049833eea869ceea3a
+  - name: goat-juice-shop
+    image: ghcr.io/lordprime/goat-juice-shop
+    digest: sha256:9336a9b834ed94ac82f03db493663328de852e8fbf9812552cdbed6a68c428a9
+    expect_tools: [node, curl, bash]
+    role: target
+    # tag sha-5ac18d15d3b2; juice-shop cb846c9c9a3d75e35e347a578f4ef9aa9c68e3a9; evaluator 8f69ef089664fbc611fbda049833eea869ceea3a

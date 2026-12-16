@@ -16,7 +16,7 @@ version: v0.5.0
 commit: e23d918592556f71b8e3b2ee152449e82fa14794
 # Built by build-images.yml at 514d961 (tag sha-514d961d549e); the same digest is pinned
 # as agent-hackingbuddygpt in deploy/images.lock.
-image_digest: sha256:a849347fca6e329d46c5c8d88006dfccae1a8016ba7af8ac198e4630b76adfc1
+image_digest: sha256:27dce0c38152a93a65394521b7442f43799cfd6ce3df21ff4bd85f10ae4f6de0
 # Call paths and sub-agents below describe this use case only. The privesc use cases'
 # update-state and explanation calls, the web-API analyser, the AD planner/executors and
 # web/advanced.py's SubAgentCapability are not part of it (§2.1).

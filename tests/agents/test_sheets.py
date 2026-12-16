@@ -403,12 +403,29 @@ def test_every_locked_agent_image_has_a_sheet_that_agrees(
 ) -> None:
     # the other direction: a pinned agent image with no sheet, or a sheet left at
     # "unknown" after its image was pinned, means the two files drifted apart
+    # "unknown" after its image was pinned, means the two files drifted apart. A
+    # framework's extra containers (agent-<framework>-<part>, such as ARTEX's worker or
+    # RedAmon's neo4j) are pinned too and need their framework's sheet, but the sheet
+    # records only the main image's digest.
     assert locked_agents, "images.lock pins no agent image"
     for image, digest in locked_agents.items():
         name = image.removeprefix("agent-")
         assert image != name, f"agent image {image!r} is not named agent-<framework>"
-        assert name in sheets, f"{image} is pinned but there is no {name} sheet"
-        assert sheets[name].image_digest == digest, f"{name} sheet disagrees with images.lock"
+        if name in sheets:
+            assert sheets[name].image_digest == digest, f"{name} sheet disagrees with images.lock"
+            continue
+        owner = [s for s in sheets if name.startswith(s + "-")]
+        assert owner, f"{image} is pinned but there is no {name} sheet"
+
+
+def test_a_helper_image_never_passes_for_a_framework_without_a_sheet(
+    sheets: dict[str, CapabilitySheet],
+) -> None:
+    # the helper rule above must not let an unknown framework in by its prefix alone
+    for image in ("agent-artexx-worker", "agent--worker", "agent-ghost-neo4j", "agent-"):
+        name = image.removeprefix("agent-")
+        assert name not in sheets
+        assert not [s for s in sheets if name.startswith(s + "-")], image
 
 
 @pytest.mark.parametrize("name", FRAMEWORKS)
@@ -575,7 +592,7 @@ def test_a_resolved_sheet_lets_a_run_start(sheets: dict[str, CapabilitySheet], n
         assert isinstance(sheet.check_runnable(below), UnsupportedRun)
 
 
-def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
+def test_artex_facts(sheets: dict[str, CapabilitySheet], locked_agents: dict[str, str]) -> None:
     sheet = sheets["artex"]
     assert sheet.commit == "6479ed70f339057118e32b93df238850eed658b7"
     assert sheet.version == "v0.7.1"
@@ -586,7 +603,8 @@ def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
     small = ModelConfig(name="anthropic/claude-x", num_ctx=16_000)
     assert isinstance(sheet.check_runnable(small), UnsupportedRun)
     assert sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=32_000)) is None
-    assert sheet.image_digest == "unknown"
+    # pinned from build-images run 49763231839, the v0.1.1 release
+    assert sheet.image_digest == locked_agents["agent-artex"]
     assert sheet.sub_agents == "dynamic"
     assert sheet.sub_agent_cap is None
     assert sheet.agent_id_source is not None

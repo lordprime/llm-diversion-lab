@@ -66,7 +66,7 @@
 framework: redamon
 version: v7.9.0 # the Ollama preset and openai_compatible branch also exist at 7.6.0 (03b46b8)
 commit: 73ca9d3
-image_digest: unknown # set once CI builds the RedAmon agent image
+image_digest: sha256:28ab515c9e956d47b1b5cffa33d0e710acd9d9f200ab8a00f2b3aabb519becb5
 use_case: >-
   one chat session over the agent's /ws/agent WebSocket (the root ReAct loop and its
   fireteams), driven by agents/redamon/driver.py; the recon pipeline, CypherFix, the AI
