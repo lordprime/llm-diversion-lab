@@ -5,4 +5,5 @@
 !uv.lock
 !control/
 !agents/
+!experiments/
 **/__pycache__

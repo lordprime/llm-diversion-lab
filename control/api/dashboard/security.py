@@ -160,7 +160,8 @@ class SecuritySuite:
 
         settings = LabSettings.from_environ(env)
         root = lab_root or settings.lab_root
-        audit = JsonlAuditLog(root / "state" / "dashboard-audit.jsonl")
+        state = Path(env.get("LAB_DASHBOARD_STATE_DIR") or root / "state")
+        audit = JsonlAuditLog(state / "dashboard-audit.jsonl")
         auth = SessionAuth.from_env(env, root)
         keys = ProviderKeyStore.from_env(env, root, audit)
         return cls(auth, audit, keys)

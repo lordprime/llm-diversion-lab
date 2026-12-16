@@ -1,0 +1,11 @@
+# {{ ansible_managed }} (role lab)
+# Starts lab-keys.service when the dashboard leaves a provider key request.
+[Unit]
+Description=Provider key requests from the dashboard
+
+[Path]
+DirectoryNotEmpty={{ lab_root }}/state/dashboard/keys
+Unit=lab-keys.service
+
+[Install]
+WantedBy=multi-user.target

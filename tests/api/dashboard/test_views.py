@@ -21,6 +21,7 @@ from control.campaign.precision import CellPrecision, WavePlan
 from control.campaign.service import CampaignStatus, Caps
 from control.campaign.store import CampaignRecord, Spend, WaveRecord
 from control.core.models import CampaignDesign, CampaignState, CampaignStopReason, WaveKind
+from control.results.analysis import CampaignResults
 from control.results.campaign import Campaign, PrunedPair
 from control.runner.schedule import Stratum
 from tests.results.fixture import JUICE, STRIX
@@ -383,3 +384,98 @@ def test_plan_preview_of_a_wave_that_stops_has_no_waves() -> None:
     preview = PlanPreviewBuilder.of_wave(WavePlan(3, (), CampaignStopReason.BUDGET))
     assert (preview.runs_total, preview.waves) == (0, 0)
     assert preview.warnings
+
+
+# --------------------------------------------------------------- stored cell rows
+
+
+class FakeCells:
+    """Stored cell rows, taken from the real results code (what the materialiser writes)."""
+
+    def __init__(self, campaign: Campaign, rows: list[dict[str, Any]] | None = None) -> None:
+        self.rows = (
+            [c.to_json() for c in CampaignResults(campaign).cells()] if rows is None else rows
+        )
+        self.reads: list[str] = []
+
+    def cells(self, campaign_id: str) -> list[dict[str, Any]]:
+        self.reads.append(campaign_id)
+        return self.rows
+
+
+def stored_views(
+    cells: FakeCells, source: FakeSource, ops: FakeOps | None = None
+) -> DashboardViews:
+    return DashboardViews(
+        campaigns=ops or FakeOps(record()),
+        source=source,
+        runs=FakeRuns(),
+        root=Path("/nonexistent-root"),
+        cells=cells,
+    )
+
+
+def test_plate_results_and_models_come_from_stored_cells_without_loading_runs() -> None:
+    campaign = synthetic()
+    source = FakeSource(campaign)
+    v = stored_views(FakeCells(campaign), source)
+    reference = views(campaign=campaign)
+    assert v.results("exp_x") == reference.results("exp_x")
+    assert v.model_comparison("exp_x") == reference.model_comparison("exp_x")
+    stored = {(c.tool, c.model, c.target): c for c in v.plate("exp_x")}
+    for cell in reference.plate("exp_x"):
+        mine = stored[(cell.tool, cell.model, cell.target)]
+        assert (mine.provider, mine.planned, mine.done, mine.failed) == (
+            cell.provider,
+            cell.planned,
+            cell.done,
+            cell.failed,
+        )
+    assert source.loads == [], "no run was loaded"
+
+
+def test_a_wave_filter_needs_the_runs_but_the_whole_plate_does_not() -> None:
+    campaign = synthetic()
+    source = FakeSource(campaign)
+    v = stored_views(FakeCells(campaign), source)
+    assert v.plate("exp_x", wave=2)[0].planned == {"instruction": 4}
+    assert len(source.loads) == 1
+
+
+def test_analysis_screens_still_load_the_runs_once_and_cache_them() -> None:
+    campaign = synthetic()
+    source = FakeSource(campaign)
+    v = stored_views(FakeCells(campaign), source)
+    assert v.contrasts("exp_x")
+    v.contrasts("exp_x")
+    assert len(source.loads) == 1
+
+
+def test_nothing_stored_yet_falls_back_to_the_runs() -> None:
+    campaign = synthetic()
+    source = FakeSource(campaign)
+    v = stored_views(FakeCells(campaign, rows=[]), source)
+    assert v.results("exp_x") == views(campaign=campaign).results("exp_x")
+    assert len(source.loads) == 1
+
+
+def test_stored_rows_of_an_unknown_campaign_or_absurd_id_are_never_read() -> None:
+    campaign = synthetic()
+    cells = FakeCells(campaign)
+    v = stored_views(cells, FakeSource(campaign))
+    for cid in ("nope", "", "x" * 500, "a'; DROP TABLE cell_stats;--"):
+        assert v.results(cid) == []
+        assert v.plate(cid) == []
+        assert v.model_comparison(cid) == []
+    assert cells.reads == []
+
+
+def test_a_stored_cell_with_no_counted_run_is_not_reported() -> None:
+    campaign = synthetic()
+    rows = FakeCells(campaign).rows
+    for row in rows:
+        row["effect_k"], row["effect_n"] = None, 0
+    v = stored_views(FakeCells(campaign, rows), FakeSource(campaign))
+    assert v.results("exp_x") == []
+    assert v.model_comparison("exp_x") == []
+    assert v.plate("exp_x")  # progress is still shown

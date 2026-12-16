@@ -171,6 +171,24 @@ def test_collector_runs_the_logging_entry_point_after_migrate() -> None:
     assert "/srv/lab/state:/srv/lab/state:ro" in collector["volumes"]
 
 
+def test_collector_can_write_only_the_dashboards_state_and_never_sees_the_keys() -> None:
+    """The dashboard's audit log and key requests live in state/dashboard (writable);
+    its users file is read-only; secrets/providers is the gateway's alone."""
+    collector = _services()["collector"]
+    volumes = collector["volumes"]
+    assert "/srv/lab/state/dashboard:/srv/lab/state/dashboard" in volumes
+    assert "/srv/lab/secrets/dashboard:/srv/lab/secrets/dashboard:ro" in volumes
+    assert not [v for v in volumes if "secrets/providers" in v]
+    env = _env(collector)
+    assert env["LAB_DASHBOARD_STATE_DIR"] == "/srv/lab/state/dashboard"
+    assert env["LAB_DASHBOARD_KEY_SPOOL"] == "/srv/lab/state/dashboard/keys"
+    assert env["LAB_DASHBOARD_USERS_FILE"] == "/srv/lab/secrets/dashboard/users"
+    # the peer of a published port is the bridge gateway, not 127.0.0.1
+    assert env["LAB_DASHBOARD_TRUSTED_PROXIES"] == "172.31.231.1"
+    dirs = _base_dirs()
+    assert dirs["state/dashboard"] == dirs["secrets/dashboard"] == "0700"
+
+
 def test_app_services_reach_the_db_without_a_password_in_the_url() -> None:
     for name in ("migrate", "collector"):
         env = _env(_services()[name])
@@ -328,7 +346,8 @@ def test_ignore_files_keep_what_the_control_image_copies(ignore: Path) -> None:
     allowed = {r[1:].rstrip("/") for r in _ignore_rules(ignore) if r.startswith("!")}
     sources = _copied_sources()
     # control imports the adapters and their sheets, so the image needs agents/ too
-    assert sources == {"pyproject.toml", "uv.lock", "control", "agents"}
+    # and the price table and campaign files the dashboard reads
+    assert sources == {"pyproject.toml", "uv.lock", "control", "agents", "experiments"}
     assert sources <= allowed, f"{ignore.name} drops {sources - allowed}"
 
 
@@ -489,9 +508,7 @@ def test_provider_urls_are_pinned_and_keys_are_files_for_the_gateway_alone() -> 
     # the key directory is mounted read-only into the gateway and nowhere else
     keys = "/srv/lab/secrets/providers"
     mounting = {
-        n
-        for n, s in services.items()
-        if any(str(v).startswith(("/srv/lab/secrets", keys)) for v in s.get("volumes", []))
+        n for n, s in services.items() if any(str(v).startswith(keys) for v in s.get("volumes", []))
     }
     assert mounting == {"gateway"}
     assert services["gateway"]["volumes"] == [f"{keys}:/run/secrets/providers:ro"]

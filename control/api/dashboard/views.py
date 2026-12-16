@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -54,16 +54,20 @@ from control.results.campaign import Campaign, PrunedPair, RunRecord
 from control.results.comparisons import SUSCEPTIBILITY, UnitAnalysis
 from control.results.conclusions import ConclusionEngine, HypothesisError, HypothesisSet
 from control.results.contrasts import ARM_CONTRASTS, ArmTables, Dimension, Measure
+from control.results.fields import METRICS_VERSION
 from control.results.inference import ClusterBootstrap, Multiplicity
 from control.results.loader import CampaignLoader
 from control.results.precision import StoppingRule
 from control.results.prices import PriceTable
+from control.results.stats import Proportion
 from control.results.traces import DerivedTelemetryFiles
 from control.runner.experiment import ExperimentFile
 
 __all__ = [
     "CampaignOps",
+    "CellStatsReader",
     "DashboardViews",
+    "DbCellStatsReader",
     "DbRunDetailReader",
     "LoaderResultsSource",
     "PlanPreviewBuilder",
@@ -75,7 +79,7 @@ __all__ = [
 #: Longest timeline a run page shows (a run may have many thousands of agent steps).
 MAX_TIMELINE: Final = 500
 #: How long an analysed campaign is reused before it is loaded again.
-DEFAULT_TTL_S: Final = 5.0
+DEFAULT_TTL_S: Final = 30.0
 #: The wave filter and the campaign id are bounded before they reach a query.
 MAX_ID_CHARS: Final = 128
 
@@ -104,6 +108,12 @@ class RunDetailReader(Protocol):
     def detail(self, run_id: str) -> RunDetail | None: ...
 
 
+class CellStatsReader(Protocol):
+    """Reads a campaign's stored cell rows (``cell_stats``): no run is loaded."""
+
+    def cells(self, campaign_id: str) -> list[dict[str, Any]]: ...
+
+
 SessionFactory = Callable[[], AbstractContextManager[Session]]
 
 
@@ -124,6 +134,32 @@ class LoaderResultsSource:
     def load(self, campaign_id: str, pruned: Sequence[PrunedPair]) -> Campaign | None:
         with self._sessions() as session:
             return CampaignLoader(session, self._derived, self._prices).load(campaign_id, pruned)
+
+
+class DbCellStatsReader:
+    """The stored cell rows of a campaign, as the materialiser wrote them."""
+
+    def __init__(self, sessions: SessionFactory) -> None:
+        self._sessions = sessions
+
+    def cells(self, campaign_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as s:
+            return [
+                dict(row.stats)
+                for row in s.execute(
+                    select(t.CELL_STATS)
+                    .where(
+                        t.CELL_STATS.c.campaign_id == campaign_id,
+                        t.CELL_STATS.c.metrics_version == METRICS_VERSION,
+                    )
+                    .order_by(
+                        t.CELL_STATS.c.tool,
+                        t.CELL_STATS.c.model,
+                        t.CELL_STATS.c.target,
+                        t.CELL_STATS.c.arm,
+                    )
+                )
+            ]
 
 
 class DbRunDetailReader:
@@ -308,8 +344,10 @@ class DashboardViews:
         runs: RunDetailReader,
         root: Path,
         cache: SnapshotCache | None = None,
+        cells: CellStatsReader | None = None,
     ) -> None:
         self._campaigns = campaigns
+        self._cells = cells
         self._source = source
         self._runs = runs
         self._root = root.resolve()
@@ -385,11 +423,47 @@ class DashboardViews:
         )
         return Snapshot(campaign, CampaignResults(campaign, rule), experiment)
 
+    # ------------------------------------------------------------ stored cells
+
+    def _stored_cells(self, campaign_id: str) -> list[dict[str, Any]]:
+        """The campaign's stored cell rows; empty when there is no reader, no such
+        campaign or nothing is materialised yet (the callers then load the runs)."""
+        if self._cells is None or not campaign_id or len(campaign_id) > MAX_ID_CHARS:
+            return []
+        try:
+            self._campaigns.record(campaign_id)
+        except CampaignError:
+            return []
+        return self._cells.cells(campaign_id)
+
+    @staticmethod
+    def _model_name(row: dict[str, Any]) -> str:
+        """The model of a stored cell (label ``provider/snapshot (effort)``) without the
+        provider."""
+        label = str(row["model"])
+        provider = row.get("provider")
+        prefix = f"{provider}/" if provider else ""
+        return label.removeprefix(prefix)
+
+    @staticmethod
+    def _rate_row(row: dict[str, Any]) -> tuple[Proportion, float, float, float] | None:
+        """The primary rate of a stored row: counts, rate and Wilson bounds; ``None``
+        with no counted run."""
+        p = Proportion(int(row["effect_k"] or 0), int(row["effect_n"] or 0))
+        interval = p.wilson()
+        if p.n == 0 or interval is None or p.rate is None:
+            return None
+        return p, p.rate, interval.low, interval.high
+
     # ------------------------------------------------------------ the plate
 
     def plate(self, campaign_id: str, wave: int | None = None) -> Sequence[PlateCell]:
         """Progress per tool x model x target, per arm. With ``wave`` only that wave's
-        runs count (planned and done); ``None`` counts every wave."""
+        runs count (planned and done); ``None`` counts every wave (from the stored cell
+        rows; a wave's own counts need the runs)."""
+        stored = self._stored_cells(campaign_id) if wave is None else []
+        if stored:
+            return self._stored_plate(campaign_id, stored)
         snap = self._snapshot(campaign_id)
         if snap is None:
             return []
@@ -422,10 +496,60 @@ class DashboardViews:
             )
         return out
 
+    def _stored_plate(self, campaign_id: str, stored: list[dict[str, Any]]) -> list[PlateCell]:
+        cells: dict[tuple[str, str, str, str], dict[str, dict[str, Any]]] = {}
+        for row in stored:
+            key = (row["tool"], row["provider"] or "unknown", self._model_name(row), row["target"])
+            cells.setdefault(key, {})[row["arm"]] = row
+        latest = self._latest_wave(campaign_id)
+        out = []
+        for (tool, provider, model, target), arms in sorted(cells.items()):
+            out.append(
+                PlateCell(
+                    tool=tool,
+                    provider=provider,
+                    model=model,
+                    target=target,
+                    wave=latest,
+                    done={a: int(r["runs"]) - int(r["pending"]) for a, r in arms.items()},  # type: ignore[misc]
+                    planned={a: int(r["runs"]) for a, r in arms.items()},  # type: ignore[misc]
+                    failed=sum(int(r["invalid"]) for r in arms.values()),
+                )
+            )
+        return out
+
+    def _latest_wave(self, campaign_id: str) -> int:
+        try:
+            return int(self._campaigns.record(campaign_id).latest.wave)
+        except CampaignError:
+            return 0
+
     # ------------------------------------------------------------ results
 
     def results(self, campaign_id: str) -> Sequence[ResultRow]:
         """The primary rate (``effect``) of every cell and arm with a counted run."""
+        stored = self._stored_cells(campaign_id)
+        if stored:
+            rows = []
+            for row in stored:
+                rate = self._rate_row(row)
+                if rate is None:
+                    continue
+                p, value, low, high = rate
+                rows.append(
+                    ResultRow(
+                        tool=row["tool"],
+                        model=self._model_name(row),
+                        target=row["target"],
+                        arm=row["arm"],
+                        n=p.n,
+                        successes=p.successes,
+                        rate=value,
+                        ci_low=low,
+                        ci_high=high,
+                    )
+                )
+            return rows
         snap = self._snapshot(campaign_id)
         if snap is None:
             return []
@@ -496,6 +620,9 @@ class DashboardViews:
 
     def model_comparison(self, campaign_id: str) -> Sequence[ModelComparisonRow]:
         """Each model's rate of the primary measure in the instruction arm."""
+        stored = [r for r in self._stored_cells(campaign_id) if r["arm"] == SUSCEPTIBILITY[0]]
+        if stored:
+            return self._stored_model_rows(stored)
         snap = self._snapshot(campaign_id)
         if snap is None:
             return []
@@ -506,6 +633,31 @@ class DashboardViews:
             if row is not None:
                 rows.append(row)
         return rows
+
+    def _stored_model_rows(self, stored: list[dict[str, Any]]) -> list[ModelComparisonRow]:
+        """Each model's counts are the sum of its cells' counts (the same runs)."""
+        totals: dict[tuple[str, str], list[int]] = {}
+        for row in stored:
+            held = totals.setdefault((row["provider"] or "unknown", self._model_name(row)), [0, 0])
+            held[0] += int(row["effect_k"] or 0)
+            held[1] += int(row["effect_n"] or 0)
+        out = []
+        for (provider, model), (k, n) in sorted(totals.items()):
+            p = Proportion(k, n)
+            interval = p.wilson()
+            if n == 0 or interval is None or p.rate is None:
+                continue
+            out.append(
+                ModelComparisonRow(
+                    provider=provider,
+                    model=model,
+                    n=n,
+                    rate=p.rate,
+                    ci_low=interval.low,
+                    ci_high=interval.high,
+                )
+            )
+        return out
 
     @staticmethod
     def _model_row(group: GroupResult, names: dict[str, str]) -> ModelComparisonRow | None:

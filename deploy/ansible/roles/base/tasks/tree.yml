@@ -21,6 +21,18 @@
     group: "{{ lab_gateway_uid }}"
     mode: "0700"
 
+# The dashboard runs in the collector container as the control image's uid (the
+# gateway's uid): it writes state/dashboard, reads secrets/dashboard/users. The
+# providers directory stays out of its reach.
+- name: Give the dashboard's directories to the control image's uid
+  ansible.builtin.file:
+    path: "{{ lab_root }}/{{ item }}"
+    state: directory
+    owner: "{{ lab_gateway_uid }}"
+    group: "{{ lab_gateway_uid }}"
+    mode: "0700"
+  loop: [state/dashboard, secrets/dashboard]
+
 # The callback-token key (plan §3.4) is generated on the host and never leaves it;
 # Ansible never rotates it (that would orphan every token already issued).
 - name: Generate the callback-token HMAC key once

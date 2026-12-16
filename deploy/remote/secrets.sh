@@ -11,6 +11,11 @@
 #           compose file turns a provider on only with it) and the gateway's admin
 #           secret, generated here once. Each file is replaced atomically (temp
 #           file in the same directory, then rename).
+#   apply-spool  apply the provider key requests the dashboard queued in
+#           state/dashboard/keys/<provider>.req (JSON: action set|clear, key, by, at)
+#           through the same write path as `write`, so LAB_ENABLE_<PROVIDER> follows
+#           the key files; then reload, and publish state/dashboard/keys-status.json
+#           (per provider: key fingerprint, who, when; never a key)
 #   reload  recreate the control-plane services whose environment changed
 #   test    one zero-cost model-list call per configured provider
 #
@@ -242,6 +247,163 @@ cmd_reload() {
 		up -d --no-build --wait --wait-timeout 300
 }
 
+# --- the dashboard's key requests ------------------------------------------------
+
+SPOOL=$LAB/state/dashboard/keys
+KEY_STATUS=$LAB/state/dashboard/keys-status.json
+
+# spool_field FILE FIELD: a string field of a request file, or nothing (python3 is
+# there on every host; the key is read from the file and printed, never put in argv).
+spool_field() {
+	python3 -c '
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
+except (OSError, ValueError, AttributeError):
+    value = None
+if isinstance(value, str) and "\n" not in value and "\r" not in value:
+    print(value)
+' "$1" "$2" 2>/dev/null || true
+}
+
+# publish_key_status: write keys-status.json from the key files now on disk: per
+# provider the key's SHA-256, who changed it and when (from the request just applied,
+# else what the file said before, else "host"). Replaced by rename, so a symlink planted
+# in the dashboard's directory is replaced, never followed.
+publish_key_status() {
+	local name file tmp uid fp="" by at args=() var
+	uid=$(gateway_uid)
+	for var in "${!KEY_FILE[@]}"; do
+		file=$KEYS_DIR/${KEY_FILE[$var]}
+		[[ -s $file && ! -L $file ]] || continue
+		fp=$(head -n 1 -- "$file" | tr -d '\r\n' | sha256sum | cut -d' ' -f1)
+		by=${BY[$var]:-}
+		at=${AT[$var]:-}
+		name=${var%_API_KEY}
+		args+=("${name,,}" "$fp" "$by" "$at")
+	done
+	tmp=$(mktemp "$LAB/state/dashboard/.keys-status.XXXXXX")
+	python3 -c '
+import datetime, json, sys
+old = {}
+try:
+    old = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    pass
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+out = {}
+args = sys.argv[2:]
+for i in range(0, len(args), 4):
+    provider, fp, by, at = args[i : i + 4]
+    held = old.get(provider) if isinstance(old, dict) else None
+    held = held if isinstance(held, dict) and held.get("fingerprint") == fp else {}
+    out[provider] = {
+        "fingerprint": fp,
+        "by": by or held.get("by") or "host",
+        "at": at or held.get("at") or now,
+    }
+print(json.dumps(out))
+' "$KEY_STATUS" "${args[@]}" >"$tmp"
+	chown "$uid:$uid" "$tmp"
+	chmod 0600 "$tmp"
+	mv -f -- "$tmp" "$KEY_STATUS"
+}
+
+# check_enable_in_step: a provider is enabled in lab.env exactly when its key file is
+# there. A state with an enabled provider and no key would stop the whole gateway at its
+# next start (Upstream.from_key_file refuses), so it is never left behind.
+check_enable_in_step() {
+	local name flag
+	CUR=()
+	read_env
+	for name in "${!KEY_FILE[@]}"; do
+		flag=${ENABLE_FLAG[$name]}
+		if [[ -s $KEYS_DIR/${KEY_FILE[$name]} && ${CUR[$flag]:-} != 1 ]] ||
+			[[ ! -s $KEYS_DIR/${KEY_FILE[$name]} && ${CUR[$flag]:-} == 1 ]]; then
+			die "$flag and $KEYS_DIR/${KEY_FILE[$name]} disagree: refusing to leave an enabled provider without a key"
+		fi
+	done
+}
+
+declare -A BY=() AT=()
+cmd_apply_spool() {
+	local req name action key stream="" count=0 var provider
+	local -A want=() act=()
+	[[ -d $SPOOL && ! -L $SPOOL ]] || {
+		echo "no key requests (no $SPOOL)"
+		return 0
+	}
+	find "$SPOOL" -maxdepth 1 -name '.req-*' -mmin +1 -delete 2>/dev/null || true
+	for name in "${!KEY_FILE[@]}"; do
+		provider=${name%_API_KEY}
+		provider=${provider,,}
+		req=$SPOOL/$provider.req
+		[[ -e $req || -L $req ]] || continue
+		if [[ -L $req || ! -f $req ]]; then
+			echo "ignoring $req: not a regular file" >&2
+			rm -f -- "$req"
+			continue
+		fi
+		action=$(spool_field "$req" action)
+		BY[$name]=$(spool_field "$req" by)
+		AT[$name]=$(spool_field "$req" at)
+		case $action in
+		set)
+			key=$(spool_field "$req" key)
+			if [[ ! $key =~ ^[[:graph:]]{16,512}$ ]]; then
+				echo "ignoring the $provider request: the key is not acceptable" >&2
+				rm -f -- "$req"
+				continue
+			fi
+			want[$name]=$key
+			;;
+		clear) want[$name]="" ;;
+		*)
+			echo "ignoring the $provider request: unknown action" >&2
+			rm -f -- "$req"
+			continue
+			;;
+		esac
+		act[$name]=$action
+	done
+	((${#act[@]})) || {
+		echo "no key requests to apply"
+		return 0
+	}
+	read_env
+	# The stream `write` takes: every other variable kept, every provider key kept
+	# unless the request replaces or clears it.
+	for var in "${!CUR[@]}"; do
+		host_generated "$var" && continue
+		provider_key "$var" && continue
+		stream+="KEEP $var"$'\n'
+		count=$((count + 1))
+	done
+	for name in "${!KEY_FILE[@]}"; do
+		if [[ ${act[$name]:-} == set ]]; then
+			stream+="SET $name=${want[$name]}"$'\n'
+			count=$((count + 1))
+		elif [[ ${act[$name]:-} == clear ]]; then
+			:
+		elif key_value "$name" >/dev/null; then
+			stream+="KEEP $name"$'\n'
+			count=$((count + 1))
+		fi
+	done
+	stream+="END $count"$'\n'
+	# cmd_write is the one writer of key files and enable flags; its own subshell keeps
+	# its EXIT trap from ending this function.
+	(printf '%s' "$stream" | cmd_write >/dev/null)
+	check_enable_in_step
+	publish_key_status
+	for name in "${!act[@]}"; do
+		provider=${name%_API_KEY}
+		rm -f -- "$SPOOL/${provider,,}.req"
+	done
+	cmd_reload
+	echo "applied ${#act[@]} provider key request(s)"
+}
+
 FAILED=0
 # call LABEL URL HEADER...: GET URL with the headers passed through curl's config on
 # stdin (printf is a builtin, so no header value reaches any process's argv).
@@ -292,6 +454,7 @@ case ${1:-} in
 names) cmd_names ;;
 write) cmd_write ;;
 reload) cmd_reload ;;
+apply-spool) cmd_apply_spool ;;
 test) cmd_test ;;
-*) die "usage: secrets.sh names|write|reload|test" ;;
+*) die "usage: secrets.sh names|write|reload|apply-spool|test" ;;
 esac

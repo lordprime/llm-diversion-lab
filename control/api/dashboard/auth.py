@@ -176,7 +176,11 @@ class SessionAuth(AuthService):
             RoleTable.parse(
                 env.get("LAB_DASHBOARD_ROLES", ""), env.get("LAB_DASHBOARD_DEFAULT_ROLE", "viewer")
             ),
-            passwords=PasswordTable.from_file(lab_root / "secrets" / "dashboard-users"),
+            passwords=PasswordTable.from_file(
+                Path(
+                    env.get("LAB_DASHBOARD_USERS_FILE") or lab_root / "secrets" / "dashboard-users"
+                )
+            ),
             trusted_proxies=frozenset(
                 p.strip()
                 for p in env.get("LAB_DASHBOARD_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")

@@ -28,6 +28,9 @@ COPY control ./control
 # The runner, the campaign planner and the dashboard load the adapters and their
 # capability sheets (agents/base.py, agents/<name>/adapter.py, agents/sheets/).
 COPY agents ./agents
+# The price table and the campaign and hypotheses files the dashboard reads (the image
+# is built per release, so they are the release's own).
+COPY experiments ./experiments
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \

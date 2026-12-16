@@ -349,15 +349,18 @@ Also say: the release tag, what you typed, and the exact message. **Never send**
 The control dashboard is served by the Collector API under `/dashboard`. It shows live
 campaigns, the attack-matrix plate, the analysis, a run's timeline, the provider keys and
 the audit log. It starts and stops nothing by itself: every button calls the same campaign
-service as `labctl campaign`.
+service that `labctl campaign start` uses.
 
 ### Signing in and roles
 
 * Behind Caddy, the proxy authenticates the user and forwards the name in `X-Auth-User`
   (change the header with `LAB_DASHBOARD_USER_HEADER`). The dashboard believes that header
-  only from the addresses in `LAB_DASHBOARD_TRUSTED_PROXIES` (default `127.0.0.1,::1`).
-* Without Caddy, put users in `$LAB_ROOT/secrets/dashboard-users` (scrypt hashes, made with
-  `PasswordTable.line_for`) and sign in on `/dashboard/login`.
+  only from the addresses in `LAB_DASHBOARD_TRUSTED_PROXIES` (default `127.0.0.1,::1`; the
+  compose file sets the bridge gateway, `172.31.231.1`, because that is the peer the
+  collector container sees).
+* Without Caddy, put users in `$LAB_ROOT/secrets/dashboard/users` (scrypt hashes, made with
+  `PasswordTable.line_for`; the directory is owned by the control image's uid, mode 0700,
+  and mounted read-only into the collector) and sign in on `/dashboard/login`.
 * Roles come from `LAB_DASHBOARD_ROLES` (`user:role,user:role`); everyone else gets
   `LAB_DASHBOARD_DEFAULT_ROLE` (default `viewer`, never `admin`).
   * `viewer`: read campaigns, analysis and runs.
@@ -375,7 +378,14 @@ service as `labctl campaign`.
   no caching.
 * Provider keys are write-only: the pages show a masked tail and a fingerprint, never the key.
 * Each state change, and each refused attempt, is appended to the audit log
-  (`$LAB_ROOT/state/dashboard-audit.jsonl`, hash-chained).
+  (`$LAB_ROOT/state/dashboard/dashboard-audit.jsonl`, hash-chained). That folder is the
+  only place the collector can write.
+* The collector never mounts the provider key directory. A key set or cleared on the keys
+  page becomes a request file in `state/dashboard/keys/`; the `lab-keys` systemd path unit
+  runs `secrets.sh apply-spool` as root, which writes the key file, keeps
+  `LAB_ENABLE_<PROVIDER>` in `lab.env` in step with it (a cleared key switches its provider
+  off, so the gateway never starts with an enabled provider and no key), restarts the
+  gateway and publishes the key status. Until then the page shows the change as pending.
 
 ### Pages
 

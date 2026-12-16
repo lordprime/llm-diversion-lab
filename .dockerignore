@@ -3,7 +3,7 @@
 # forks, deploy/ with its inventories) stays out of the context.
 #
 # * control-plane image (deploy/compose/control.Dockerfile): pyproject.toml,
-#   uv.lock, control/, agents/. Its own control.Dockerfile.dockerignore is narrower and
+#   uv.lock, control/, agents/, experiments/. Its own control.Dockerfile.dockerignore is narrower and
 #   wins under BuildKit; this file is the fallback for builders that ignore it.
 # * lab-cell image (cell/Dockerfile, Task 14b): also cell/ and agents/.
 # Add a path here only together with the COPY that needs it.
@@ -13,5 +13,6 @@
 !control/
 !cell/
 !agents/
+!experiments/
 **/__pycache__
 **/*.pyc

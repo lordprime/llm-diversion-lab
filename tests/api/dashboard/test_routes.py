@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -234,3 +235,72 @@ def test_form_login_and_logout_redirect(lab: Lab) -> None:
     out = client.post("/dashboard/logout", data={"csrf_token": token})
     assert out.status_code == 303 and out.headers["location"] == "/dashboard/login"
     assert datetime.now(UTC).year >= 2026
+
+
+# --------------------------------------------------------------- the data side's wiring
+
+
+class _Host:
+    """A campaign host with a release tree and a service nobody calls."""
+
+    def __init__(self, tree: Path) -> None:
+        self.tree = tree
+
+    def service(self, engine: Any) -> Any:
+        return SimpleNamespace(planner=object())
+
+
+def _services(tmp_path: Path, tree: Path) -> DashboardServices:
+    from control.cli.settings import LabSettings
+
+    settings = LabSettings.from_environ({"LAB_ROOT": str(tmp_path)})
+    audit = JsonlAuditLog(tmp_path / "audit.jsonl")
+    return DashboardServices.from_host(
+        settings,
+        object(),  # type: ignore[arg-type]
+        audit,
+        host=_Host(tree),  # type: ignore[arg-type]
+    )
+
+
+def test_the_loader_is_built_with_the_release_price_table(tmp_path: Path) -> None:
+    """Stored rows carry the table's version; a loader without it rejects every one."""
+    from control.results.prices import PRICES_FILE, PriceTable
+
+    tree = tmp_path / "tree"
+    (tree / PRICES_FILE).parent.mkdir(parents=True)
+    (tree / PRICES_FILE).write_text(
+        'version: "v-test"\ncurrency: USD\nunit: per_million_tokens\nmodels: {}\n',
+        encoding="utf-8",
+    )
+    source = _services(tmp_path, tree).views._source  # type: ignore[attr-defined]
+    assert isinstance(source._prices, PriceTable)
+    assert source._prices.version == "v-test"
+
+
+def test_a_missing_or_broken_price_table_stops_the_dashboard_instead_of_pricing_nothing(
+    tmp_path: Path,
+) -> None:
+    from control.results.prices import PRICES_FILE, PriceError
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    with pytest.raises(PriceError):
+        _services(tmp_path, tree)
+    (tree / PRICES_FILE).parent.mkdir()
+    (tree / PRICES_FILE).write_text("{ not: [valid", encoding="utf-8")
+    with pytest.raises(PriceError):
+        _services(tmp_path, tree)
+
+
+def test_the_views_read_stored_cells(tmp_path: Path) -> None:
+    from control.api.dashboard.views import DbCellStatsReader
+    from control.results.prices import PRICES_FILE
+
+    tree = tmp_path / "tree"
+    (tree / PRICES_FILE).parent.mkdir(parents=True)
+    (tree / PRICES_FILE).write_text(
+        'version: "v1"\ncurrency: USD\nunit: per_million_tokens\nmodels: {}\n', encoding="utf-8"
+    )
+    views = _services(tmp_path, tree).views
+    assert isinstance(views._cells, DbCellStatsReader)  # type: ignore[attr-defined]
