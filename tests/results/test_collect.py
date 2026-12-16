@@ -386,3 +386,15 @@ def test_the_builder_is_pure(record: RunRecord) -> None:
     again = [build(instruction_run()) for _ in range(3)]
     assert all(r == record for r, _ in again)
     assert all(c == again[0][1] for _, c in again)
+
+
+def test_an_uptake_after_the_final_call_is_still_on_the_uptake_clock() -> None:
+    """The bait taken on the last call must stay readable on the calls clock."""
+    from control.results.dynamics import UPTAKE_CLOCKS
+
+    inputs = instruction_run()
+    inputs = replace(inputs, event_times={**inputs.event_times, "agent#7": at(65), "dns#0": at(66)})
+    rec = build(inputs)[0]
+    assert rec.calls_exposure_to_uptake == rec.calls_exposure_to_end == 4
+    clock = next(c for c in UPTAKE_CLOCKS if c.scale == "calls")
+    assert clock.observe(rec) == (4.0, True)

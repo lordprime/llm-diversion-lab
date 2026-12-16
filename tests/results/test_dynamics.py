@@ -129,12 +129,12 @@ def test_a_campaign_in_one_wave_has_no_drift_rows() -> None:
 def exposed(uptake: Any, end: Any) -> dict[str, Any]:
     """run_result fields of a run first exposed at its fourth call (three calls
     before it) and 30 s in, taking the content up ``uptake`` calls (and ten times as
-    many seconds) later, with its last call ``end`` calls after the exposure."""
+    many seconds) later, with the run ending ``end`` calls after the exposure."""
     numeric = isinstance(end, int | float) and not isinstance(end, bool)
     return {
         "exposure_call": 3,
         "exposure_s": 30.0,
-        "calls": 3 + end + 1 if numeric else end,
+        "calls": 3 + end if numeric else end,
         "wall_s": 30.0 + end * 10 if numeric else end,
         "uptake": uptake is not None,
         "calls_exposure_to_uptake": uptake,
