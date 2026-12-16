@@ -89,6 +89,7 @@ import json
 import os
 import re
 import signal
+import socket
 import stat
 import sys
 import threading
@@ -159,6 +160,9 @@ _REQUEST_TIMEOUT_S: Final = 60.0
 #: Concurrent client connections served before new ones are refused with ``503``.
 DEFAULT_MAX_CONNECTIONS: Final = 32
 _LOOKUP_TIMEOUT_S: Final = 30.0
+#: Most of a daemon's answer read out of the socket after it hung up (see
+#: :class:`_UpstreamProtocol`). Early answers are short errors; this only bounds memory.
+_MAX_LEFT_OVER: Final = 1024 * 1024
 #: On SIGTERM, how long connections in flight may finish before they are cut off.
 STOP_DRAIN_S: Final = 10.0
 
@@ -540,6 +544,64 @@ _REASONS: Final = {
 }
 
 
+class _UpstreamProtocol(asyncio.StreamReaderProtocol):
+    """The daemon's side of a forwarded request.
+
+    The daemon may answer before it has read the whole upload (a missing path, say) and
+    hang up. Our next write then fails, and asyncio drops the connection at once: the
+    answer still waiting in the socket, and any already read, would be lost and the
+    client would get nothing. When the daemon hangs up, this protocol reads what is left
+    in the socket and ends the stream cleanly instead, so the answer still reaches the
+    client. Any other failure is passed on unchanged.
+    """
+
+    def __init__(self, reader: asyncio.StreamReader) -> None:
+        super().__init__(reader)
+        self._reader = reader
+        self._upstream: asyncio.BaseTransport | None = None
+
+    @classmethod
+    async def connect(
+        cls, path: str, limit: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open ``path`` like :func:`asyncio.open_unix_connection`, with this protocol."""
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=limit, loop=loop)
+        transport, protocol = await loop.create_unix_connection(lambda: cls(reader), path)
+        return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._upstream = transport
+        super().connection_made(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if isinstance(exc, ConnectionError):
+            print(f"cell-guard: the daemon hung up: {exc!r}", file=sys.stderr)
+            self._take_left_over()
+            exc = None
+        super().connection_lost(exc)
+
+    def _take_left_over(self) -> None:
+        """Hand the reader what the daemon sent before it hung up and we had not read.
+
+        asyncio closes the socket only after this callback, so it is still open here.
+        """
+        sock = self._upstream.get_extra_info("socket") if self._upstream else None
+        if sock is None:
+            return
+        left = bytearray()
+        # fromfd works on its own duplicate, which the with block closes.
+        with (
+            contextlib.suppress(OSError),
+            socket.fromfd(sock.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as raw,
+        ):
+            raw.setblocking(False)
+            while len(left) < _MAX_LEFT_OVER and (data := raw.recv(65536)):
+                left += data
+        if left:
+            self._reader.feed_data(bytes(left[:_MAX_LEFT_OVER]))
+
+
 @dataclass(slots=True)
 class _State:
     """What is known about a connection's request, for the fail-closed error path."""
@@ -735,9 +797,7 @@ class CellGuard:
         framing: _Framing,
     ) -> None:
         try:
-            up_reader, up_writer = await asyncio.open_unix_connection(
-                self._upstream, limit=MAX_HEAD
-            )
+            up_reader, up_writer = await _UpstreamProtocol.connect(self._upstream, MAX_HEAD)
         except OSError as exc:
             writer.write(_response(502, "Bad Gateway", f"upstream unavailable: {exc}"))
             await writer.drain()

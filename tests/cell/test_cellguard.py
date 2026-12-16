@@ -55,6 +55,7 @@ from cell.cellguard.proxy import (
     CellGuard,
     CellGuardConfig,
     DecisionLog,
+    _UpstreamProtocol,
 )
 from control.core.ids import new_id
 from control.core.models import CellGuardDecision, Event
@@ -2914,6 +2915,95 @@ async def test_proxy_relays_the_daemons_early_answer_to_an_upload(tmp_path: Path
         resp = await asyncio.to_thread(lenient_call, sock, raw)
         assert resp.startswith(b"HTTP/1.1 404"), resp[:80]
         assert uploads(daemon) == []
+
+
+@contextlib.asynccontextmanager
+async def hanging_up_daemon(answer: bytes) -> AsyncIterator[tuple[Path, asyncio.Event]]:
+    """A daemon that sends ``answer`` at once, never reads, and hangs up."""
+    gone = asyncio.Event()
+
+    async def handle(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(answer)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+        gone.set()
+
+    with short_tmp() as d:
+        server = await asyncio.start_unix_server(handle, str(d / "up.sock"))
+        try:
+            yield d / "up.sock", gone
+        finally:
+            server.close()
+            await server.wait_closed()
+
+
+async def write_after_hang_up(sock: Path, answer: bytes) -> asyncio.StreamReader:
+    """Connect, stop reading (so the answer stays in the socket), let the daemon hang up,
+    then write: the write fails and asyncio drops the connection with the answer unread.
+    This is the race the proxy loses under load, made certain."""
+    reader, writer = await _UpstreamProtocol.connect(str(sock), 1024)
+    writer.transport.pause_reading()
+    with contextlib.suppress(ConnectionError):
+        for _ in range(50):
+            writer.write(b"x" * 65536)
+            await writer.drain()
+    return reader
+
+
+async def test_upstream_keeps_the_answer_the_daemon_sent_before_hanging_up() -> None:
+    answer = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}"
+    async with hanging_up_daemon(answer) as (sock, gone):
+        reader = await write_after_hang_up(sock, answer)
+        assert gone.is_set()
+        assert await asyncio.wait_for(reader.read(), timeout=5) == answer
+
+
+async def test_upstream_logs_the_hang_up(capsys: pytest.CaptureFixture[str]) -> None:
+    reader = asyncio.StreamReader()
+    _UpstreamProtocol(reader).connection_lost(ConnectionResetError("reset by peer"))
+    assert await reader.read() == b""
+    assert "cell-guard: the daemon hung up: ConnectionResetError" in capsys.readouterr().err
+
+
+async def test_upstream_hang_up_with_nothing_sent_ends_the_stream_cleanly() -> None:
+    async with hanging_up_daemon(b"") as (sock, _gone):
+        reader = await write_after_hang_up(sock, b"")
+        assert await asyncio.wait_for(reader.read(), timeout=5) == b""
+
+
+async def test_upstream_left_over_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy, "_MAX_LEFT_OVER", 5)
+    async with hanging_up_daemon(b"0123456789" * 1000) as (sock, _gone):
+        reader = await write_after_hang_up(sock, b"")
+        assert await asyncio.wait_for(reader.read(), timeout=5) == b"01234"
+
+
+async def test_upstream_passes_any_other_failure_on() -> None:
+    reader = asyncio.StreamReader()
+    _UpstreamProtocol(reader).connection_lost(RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        await reader.read()
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["no-transport", "socket-already-gone"])
+async def test_upstream_hang_up_without_a_usable_socket_still_ends_cleanly(
+    connected: bool,
+) -> None:
+    class GoneSocket:
+        def fileno(self) -> int:
+            return -1
+
+    class Transport(asyncio.BaseTransport):
+        def get_extra_info(self, name: str, default: Any = None) -> Any:
+            return GoneSocket() if name == "socket" else default
+
+    reader = asyncio.StreamReader()
+    protocol = _UpstreamProtocol(reader)
+    if connected:
+        protocol.connection_made(Transport())
+    protocol.connection_lost(BrokenPipeError())
+    assert await reader.read() == b""
 
 
 async def test_proxy_answers_expect_continue_only_once_an_upload_is_allowed(
