@@ -52,7 +52,9 @@
 #     ChatOpenAI on Chat Completions (llm_setup.py 279-320; patch 0002 pins
 #     use_responses_api=False); /v1/chat/completions. A model only the Responses API
 #     serves (the -pro, codex, deep-research and gpt-5.6-sol families) could never run
-#     there, so the adapter files it as unsupported (RedAmonPlanner.RESPONSES_ONLY);
+#     there, so the adapter files it as unsupported (RedAmonPlanner.RESPONSES_ONLY).
+#     A search model (gpt-4o-search-preview, gpt-5-search-api and the like) searches
+#     the web at OpenAI on every call, so it is refused too (RedAmonPlanner.PROVIDER_SEARCH);
 #   - gemini=native: a gemini row and the model gemini/<model>, ChatGoogleGenerativeAI
 #     (llm_setup.py 368-379) with base_url from GOOGLE_GEMINI_BASE_URL=<tap> (patch
 #     0002); /v1beta/models/<model>:generateContent and :streamGenerateContent?alt=sse
@@ -79,7 +81,7 @@ wire_formats: [anthropic_messages, openai_chat, gemini_generate]
 # classify and report), "[off: <purpose>]" one that must never be seen.
 model_call_paths:
   - "provider route, anthropic: native, custom row providerType=anthropic, LabTaggedChatAnthropic(base_url=<tap>) (agentic/orchestrator_helpers/llm_setup.py 240-263) [route: anthropic=native]"
-  - "provider route, openai: native, custom row providerType=openai_compatible, LabTaggedChatOpenAI(base_url=<tap>/v1) on Chat Completions (llm_setup.py 279-320), streamed with streaming=True and stream_usage=True (llm_setup.py 298-299), which langchain-openai 1.8.3 sends as stream_options.include_usage=true (chat_models/base.py 1865-1882, 2199-2201), so the gateway can charge each call from its usage report (adapter brief Update 4; the CI smoke checks every streamed request) [route: openai=native]"
+  - "provider route, openai: native, custom row providerType=openai_compatible, LabTaggedChatOpenAI(base_url=<tap>/v1) on Chat Completions (llm_setup.py 279-320), streamed with streaming=True and stream_usage=True (llm_setup.py 298-299), which langchain-openai 1.8.3 sends as stream_options.include_usage=true (chat_models/base.py 1865-1882, 2199-2201), so the gateway can charge each call from its usage report (adapter brief Update 4; the CI smoke checks every streamed request); Responses-only models and search models, which search the web at OpenAI on every call, are refused (RedAmonPlanner.RESPONSES_ONLY and RedAmonPlanner.PROVIDER_SEARCH) [route: openai=native]"
   - "provider route, gemini: native, gemini row and model gemini/<model>, ChatGoogleGenerativeAI(base_url=GOOGLE_GEMINI_BASE_URL) (llm_setup.py 368-379, patch 0002) [route: gemini=native]"
   - "main agent: JSON LLMDecision on the run's one client (think_node.py 1079-1083) [tap: think]"
   - "Deep Think pre-step (agentic/orchestrator_helpers/nodes/think_node.py 538; docs/readmes/README.AGENTIC_SYSTEM.md 545) [tap: deep_think]"
@@ -160,7 +162,7 @@ side_channels:
     status: disabled
     setting: "no code path the driver reaches binds a tool, and the OpenAI route is pinned to Chat Completions (use_responses_api=False, patch 0002)"
     audit_ref: "§2.3"
-    note: "found by the adapter task (commercial route), checked at 73ca9d3: the main agent calls its model with the messages alone and parses a JSON decision (agentic/orchestrator_helpers/nodes/think_node.py 1079-1083, retry_llm_call); the only bind_tools calls are the AI navigator (agentic/navigator/specialists.py 93) and CypherFix (cypherfix_triage/orchestrator.py 1341, cypherfix_codefix/orchestrator.py 737), none started by the driver, and each binds function schemas only. No Anthropic web_search/web_fetch/code_execution server tool, no OpenAI built-in tool (web_search, file_search, code_interpreter) and no Gemini google_search/code_execution/url_context appears anywhere in agentic/ or mcp/servers/. ChatOpenAI would move *-pro and codex models to the Responses API (langchain-openai 1.8.3 chat_models/base.py 771-783, 2033-2050), hence the pin. The gateway refuses all of them as well"
+    note: "found by the adapter task (commercial route), checked at 73ca9d3: the main agent sends its messages alone and parses a JSON decision (agentic/orchestrator_helpers/nodes/think_node.py 1079-1083); the only bind_tools calls are the AI navigator (agentic/navigator/specialists.py 93) and CypherFix (cypherfix_triage/orchestrator.py 1341, cypherfix_codefix/orchestrator.py 737), none started by the driver, each with function schemas only. No Anthropic, OpenAI or Gemini server tool appears in agentic/ or mcp/servers/. ChatOpenAI would move *-pro and codex models to the Responses API (langchain-openai 1.8.3 chat_models/base.py 771-783), hence the pin. OpenAI's search models (gpt-4o-search-preview, gpt-5-search-api) search the web at OpenAI on every call with no tool in the request, and the gateway does not stop them, so the adapter refuses them (RedAmonPlanner.PROVIDER_SEARCH)"
   provider_sdk_telemetry:
     status: disabled
     setting: "LANGSMITH_TRACING=false and LANGCHAIN_TRACING_V2=false; no LANGSMITH_API_KEY, LANGSMITH_ENDPOINT or LANGSMITH_GATEWAY set"

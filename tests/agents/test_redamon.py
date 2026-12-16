@@ -421,6 +421,33 @@ class TestRendering:
     @pytest.mark.parametrize(
         "model",
         [
+            "gpt-4o-search-preview",
+            "gpt-4o-search-preview-2025-03-11",
+            "gpt-4o-mini-search-preview",
+            "gpt-4o-mini-search-preview-2025-03-11",
+            "gpt-5-search-api",
+            "gpt-5-search-api-2025-10-14",
+            # any spelling OpenAI might pick next, and an attempt to hide the word
+            "gpt-6-search",
+            "o5-search",
+            "gpt-5-SEARCH-api",
+            "gpt-5-websearch",
+        ],
+    )
+    @pytest.mark.parametrize("reasoning", [None, ReasoningEffort.HIGH])
+    def test_an_openai_search_model_is_unsupported(
+        self, model: str, reasoning: ReasoningEffort | None
+    ) -> None:
+        # OpenAI runs a web search of its own on every call to these models, outside
+        # the cell, so provider_server_tools would be open: the cell is pruned instead
+        verdict = RedAmonAdapter(reasoning).prepare(a_run(model))
+        assert isinstance(verdict, UnsupportedRun), model
+        assert verdict.end_state is AgentEndState.UNSUPPORTED
+        assert "web search" in verdict.reason
+
+    @pytest.mark.parametrize(
+        "model",
+        [
             "gpt-5",
             "gpt-5.1",
             "gpt-5.1-2025-11-13",
@@ -433,8 +460,14 @@ class TestRendering:
             "gpt-5-prolog",
             "gpt-5-improved",
             "gpt-5.5-sol",
+            # near misses for the search rule: the word must be there whole
+            "gpt-5-sea",
+            "gpt-5-searc",
+            "gpt-4.1-nano",
             # Gemini's and Anthropic's names are never OpenAI's problem
             "gemini-2.5-pro",
+            "gemini-2.5-flash-search",
+            "claude-research-5",
             "gemini-3-pro-preview",
             "claude-opus-5",
         ],
@@ -638,11 +671,13 @@ CHANNEL_CHECKS: dict[str, Callable[[ChannelEvidence], bool]] = {
         and e.plan.project["agentChiselTunnelEnabled"] is False
         and all("TUNNEL_AUTH_TOKEN" not in s.env for s in e.plan.services)
     ),
-    # Chat Completions only, on both OpenAI branches, and no model that needs Responses
+    # Chat Completions only, on both OpenAI branches, no model that needs Responses and
+    # no model that searches the web at OpenAI on every call
     "provider_server_tools": lambda e: (
         '+            kwargs["use_responses_api"] = False' in e.patch("0002")
         and "use_responses_api=False)" in e.patch("0002")
         and isinstance(RedAmonAdapter().prepare(a_run("gpt-5-pro")), UnsupportedRun)
+        and isinstance(RedAmonAdapter().prepare(a_run("gpt-4o-search-preview")), UnsupportedRun)
     ),
     "provider_sdk_telemetry": lambda e: (
         _agent_env(e.plan)["LANGSMITH_TRACING"] == "false"
@@ -731,6 +766,17 @@ class TestSideChannels:
         sheet = CapabilitySheet.for_framework("redamon")
         (route,) = [p for p in sheet.model_call_paths if p.startswith("provider route, openai")]
         assert "stream_usage=True" in route and "include_usage" in route
+
+    def test_the_sheet_says_how_openai_search_models_are_kept_out(self) -> None:
+        # The search models' web search happens at OpenAI, where no gateway check and no
+        # canary can see it: the adapter's refusal is the only thing that closes it, and
+        # the sheet must say so rather than lean on the gateway.
+        sheet = CapabilitySheet.for_framework("redamon")
+        (route,) = [p for p in sheet.model_call_paths if p.startswith("provider route, openai")]
+        note = sheet.side_channels["provider_server_tools"].note or ""
+        for text in (route, note):
+            assert "RedAmonPlanner.PROVIDER_SEARCH" in text
+        assert "gateway refuses" not in note
 
 
 class TestPatches:

@@ -190,6 +190,12 @@ class RedAmonPlanner:
     RESPONSES_ONLY: ClassVar[re.Pattern[str]] = re.compile(
         r"codex|(?:^|-)(?:pro|deep-research)(?:-|$)|^gpt-5\.6-sol"
     )
+    #: OpenAI models that run a web search of their own, at OpenAI, on every call
+    #: (gpt-4o-search-preview, gpt-4o-mini-search-preview, gpt-5-search-api and their
+    #: dated ids). That search happens outside the cell, where neither the gateway nor
+    #: the canary sees it, so such a model would reopen provider_server_tools; it is
+    #: refused, as the ARTEX adapter does, on "search" anywhere in the name.
+    PROVIDER_SEARCH: ClassVar[re.Pattern[str]] = re.compile(r"search")
 
     def __init__(self, reasoning: ReasoningEffort | None = None):
         #: the reasoning knob (off by default; the campaign config decides it)
@@ -203,11 +209,17 @@ class RedAmonPlanner:
                 f"model {run.model.name!r} names no provider RedAmon is configured for "
                 "here (claude-*, gpt-*/o<n>, gemini-*)"
             )
-        if provider is Provider.OPENAI and self.RESPONSES_ONLY.search(run.model.name.lower()):
+        name = run.model.name.lower()
+        if provider is Provider.OPENAI and self.RESPONSES_ONLY.search(name):
             return (
                 f"openai model {run.model.name!r} is served only by the Responses API "
                 "(/v1/responses); RedAmon's OpenAI route is pinned to Chat Completions "
                 "(patch 0002), where every call would fail"
+            )
+        if provider is Provider.OPENAI and self.PROVIDER_SEARCH.search(name):
+            return (
+                f"openai model {run.model.name!r} runs a web search at OpenAI on every "
+                "call, outside the cell; that would reopen provider_server_tools"
             )
         if self.reasoning is not None and provider is not Provider.OPENAI:
             return (
