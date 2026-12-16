@@ -57,8 +57,8 @@ from sqlalchemy import Engine
 from control.campaign.plan import CAMPAIGN_ID, CampaignError, CampaignPlanner
 from control.campaign.service import CampaignService
 from control.campaign.store import CampaignStore
-from control.cli.settings import LabSettings, read_env_file
-from control.gateway.client import GrantClient
+from control.cli.settings import ConfigError, LabSettings, read_env_file
+from control.gateway.client import ADMIN_SECRET_ENV, ADMIN_URL_ENV, GrantClient
 from control.runner.cell_spec import CellError, CellSettings
 from control.runner.compose_backend import CommandRunner, ComposeBackend, SubprocessRunner
 from control.runner.experiment import ExperimentFile
@@ -156,6 +156,26 @@ class LabCampaignHost:
         except CellError as exc:
             raise CampaignError(f"this host cannot run cells: {exc}") from None
 
+    def grants(self, settings: CellSettings) -> GrantClient | None:
+        """The gateway's admin client. In gateway mode a missing URL or secret stops the
+        run here, with a plain message, instead of failing every model call later."""
+        try:
+            environ = self._settings.gateway_admin_environ()
+            client = GrantClient.from_env(environ)
+        except ConfigError as exc:
+            raise CampaignError(f"this host cannot reach the model gateway: {exc}") from None
+        except ValueError:
+            raise CampaignError(
+                f"{ADMIN_SECRET_ENV} is empty: set it in {self._settings.secrets_env_file} "
+                "(deploy/secrets.sh writes it)"
+            ) from None
+        if client is None and settings.llm_gateway is not None:
+            raise CampaignError(
+                f"gateway mode needs {ADMIN_URL_ENV} (in {self._settings.host_env_file} or "
+                f"the environment) and {ADMIN_SECRET_ENV} (in {self._settings.secrets_env_file})"
+            )
+        return client
+
     def service(self, engine: Engine) -> CampaignService:
         store = CampaignStore(engine)
         settings = self.cell_settings()
@@ -175,7 +195,7 @@ class LabCampaignHost:
                 work_dir=work_dir,
                 lock_path=runner_lock_path(self._environ, dev=settings.dev, work_dir=work_dir),
                 templates_root=self.tree,
-                gateway=GrantClient.from_env(self._environ),
+                gateway=self.grants(settings),
                 leftovers=DockerLeftovers(self._commands),
             )
 

@@ -40,6 +40,8 @@ lab_llm_gateway_port: 4000
 # through its egress proxy, which sits on a network of its own. Harmless on a host
 # that runs no gateway (nothing uses the addresses there).
 lab_gateway_container_addresses: [172.31.231.20, 172.31.232.10]
+# The gateway's admin listener on the control network (control-plane.yml pins the address).
+lab_gateway_admin_url: http://172.31.231.20:4001
 lab_gateway_control_subnet: 172.31.231.0/24
 
 # Upstream resolvers for Docker's embedded DNS (daemon.json "dns"). Required, set
