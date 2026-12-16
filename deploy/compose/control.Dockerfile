@@ -25,6 +25,9 @@ RUN useradd --system --uid 10001 --user-group --no-create-home \
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /app
 COPY control ./control
+# The runner, the campaign planner and the dashboard load the adapters and their
+# capability sheets (agents/base.py, agents/<name>/adapter.py, agents/sheets/).
+COPY agents ./agents
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
