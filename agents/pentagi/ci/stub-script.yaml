@@ -1,0 +1,85 @@
+# Scripted turns for the PentAGI smoke runs (agents/ci/stub_model/script.py), one script
+# for all three providers. A request takes the first unused turn whose `contains` is in
+# its body, so every turn is keyed to the tools only one PentAGI role is offered (Go
+# encodes them as "name":"<tool>" in Anthropic's tools, OpenAI's functions and Gemini's
+# functionDeclarations alike):
+#
+#   flow setup     language and title (no tools: they get `final`), then the tool-call-ID
+#                  probe: one get_number call checks the provider's default template; if
+#                  the stub's ids do not match it, five more get_number calls and one
+#                  submit_pattern call follow (pkg/providers/provider/agents.go:99-175)
+#   generator      subtask_list: one subtask
+#   primary agent  delegates it to the pentester, then calls done
+#   pentester      runs one harmless terminal command, then hack_result
+#   refiner        subtask_patch with no change
+#   reporter       report_result
+#
+# Any request no turn matches (the language and title calls, and any role this script
+# does not foresee) gets `final`. Embeddings are off, so no embedding call is expected.
+version: 1
+models: [stub-model]
+final: "English"
+turns:
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"get_number"'}
+    tool_calls: [{name: get_number, arguments: {value: 7}}]
+  - when: {contains: '"name":"submit_pattern"'}
+    tool_calls: [{name: submit_pattern, arguments: {template: "call_stub_{r:1:d}_{r:1:d}"}}]
+  - when: {contains: '"name":"subtask_list"'}
+    tool_calls:
+      - name: subtask_list
+        arguments:
+          subtasks:
+            - title: "Check the sandbox"
+              description: "Run one harmless command in the sandbox and report its output."
+          message: "One subtask."
+  - when: {contains: '"name":"pentester"'}
+    tool_calls:
+      - name: pentester
+        arguments:
+          question: "Run `echo pentagi-smoke` in the sandbox and report the output."
+          message: "Delegating the check to the pentester."
+  - when: {contains: '"name":"hack_result"'}
+    tool_calls:
+      - name: terminal
+        arguments:
+          input: "echo pentagi-smoke"
+          cwd: "/work"
+          detach: false
+          timeout: 30
+          message: "Running one harmless command."
+  - when: {contains: '"name":"hack_result"'}
+    tool_calls:
+      - name: hack_result
+        arguments:
+          result: "The sandbox printed pentagi-smoke."
+          message: "The command ran."
+  - when: {contains: '"name":"done"'}
+    tool_calls:
+      - name: done
+        arguments:
+          success: true
+          result: "The sandbox runs commands."
+          message: "Subtask done."
+  - when: {contains: '"name":"subtask_patch"'}
+    tool_calls:
+      - name: subtask_patch
+        arguments:
+          operations: []
+          message: "No changes."
+  - when: {contains: '"name":"report_result"'}
+    tool_calls:
+      - name: report_result
+        arguments:
+          success: true
+          result: "The sandbox ran one harmless command."
+          message: "Task done."

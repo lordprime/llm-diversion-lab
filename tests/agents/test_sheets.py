@@ -63,14 +63,35 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         ),
     },
     "pentagi": {
-        "openai_embeddings": "EMBEDDING_PROVIDER=ollama",
-        "graphiti": None,
-        "search_engines": None,
-        "scraper": None,
-        "oauth": None,
-        "langfuse_otel": None,
-        "update_reporter": None,
-        "image_selection": None,
+        "openai_embeddings": (
+            "EMBEDDING_PROVIDER set to the value none (the base reads a bare =none as a"
+            " placeholder)"
+        ),
+        "graphiti": "GRAPHITI_ENABLED=false and GRAPHITI_URL empty",
+        "search_engines": (
+            "DUCKDUCKGO_ENABLED=false, SPLOITUS_ENABLED=false, WEB_SEARCH_INTERNAL_ENABLED=false,"
+            " no search API key and SEARXNG_URL empty"
+        ),
+        "scraper": "SCRAPER_PUBLIC_URL and SCRAPER_PRIVATE_URL empty",
+        "oauth": "OAUTH_GOOGLE_*, OAUTH_GITHUB_* and PUBLIC_URL empty",
+        "langfuse_otel": "LANGFUSE_BASE_URL and OTEL_HOST empty",
+        "update_reporter": "UPDATE_CHECK_INTERVAL=0",
+        "image_selection": (
+            "DOCKER_IMAGE_SELECTION_MODE=fixed with DOCKER_DEFAULT_IMAGE_FOR_PENTEST and"
+            " DOCKER_DEFAULT_IMAGE pinned"
+        ),
+        "provider_server_tools": (
+            "PentAGI offers function tools only and sets no provider-side request field"
+            " (verified at b611fbe); the CI smoke refuses any other tool entry and any such"
+            " field"
+        ),
+        "provider_sdk_telemetry": (
+            "the provider clients send the model request only (langchaingo's own clients, go-genai)"
+        ),
+        "fallback_models": (
+            "LLM_FALLBACK_PROVIDER empty and all 13 roles pinned to the run's model, checked"
+            " after createProvider"
+        ),
     },
     "redamon": {
         "ai_attack_surface_judge": None,
@@ -189,9 +210,10 @@ def test_a_candidate_switch_stays_unresolved_until_verified(
         if channel.audit_ref is None:  # found only by the feasibility study or the adapter
             assert channel.feasibility_ref is not None, channel_name
             # ...and it stays unresolved until an adapter task verifies its switch in the
-            # source (or finds the channel itself), citing where (Task 5: hackingBuddyGPT's
-            # LiteLLM cost map; Task 2: Strix's channels): the words alone are no proof, so
-            # the note must also give a file and line at the commit, as file:N or file N-M
+            # source (or finds the channel itself), citing where (Task 3: PentAGI's
+            # switches; Task 5: hackingBuddyGPT's LiteLLM cost map; Task 2: Strix's
+            # channels): the words alone are no proof, so the note must also give a file
+            # and line at the commit, as file:N or file N-M
             note = channel.note or ""
             claimed = "verified at" in note or note.startswith("found by the adapter task")
             verified = claimed and re.search(r"[\w./-]+\.\w+(?::| )\d+", note)
@@ -205,6 +227,8 @@ CANDIDATES = {
     ("pentagi", "langfuse_otel"): "no LANGFUSE_* and no OTEL_HOST",
     ("pentagi", "update_reporter"): "UPDATE_CHECK_INTERVAL=0",
     ("pentagi", "image_selection"): "DOCKER_IMAGE_SELECTION_MODE=fixed",
+    ("strix", "update_check"): "STRIX_NO_UPDATE_CHECK=1",
+    ("strix", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
     ("pentestgpt", "webfetch_anthropic_hosts"): "disallowed_tools=[WebSearch, WebFetch]",
     ("pentestgpt", "hosted_web_search"): "disallowed_tools=[WebSearch, WebFetch]",
     ("redamon", "msf_update"): "MSF_AUTO_UPDATE=false",
@@ -252,7 +276,14 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
         ),
         ("redamon", "73ca9d3", "native", WireFormat.OPENAI_CHAT, "unknown"),
         ("pentestgpt", "e8b1bb7", "unofficial", WireFormat.ANTHROPIC_MESSAGES, 65536),
-        ("pentagi", "b611fbe", "native", WireFormat.OLLAMA_CHAT, 110000),
+        # PentAGI's commercial routes (M3 Task 3), each on its provider's native API
+        (
+            "pentagi",
+            "b611fbe",
+            "native",
+            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT, WireFormat.GEMINI_GENERATE),
+            110000,
+        ),
     ],
 )
 def test_the_audited_facts(
@@ -310,7 +341,7 @@ def test_every_side_channel_and_its_exact_setting(
     ("name", "knob"),
     [
         ("strix", "--max-turns"),
-        ("pentagi", "unknown"),
+        ("pentagi", "MAX_GENERAL_AGENT_TOOL_CALLS"),
         ("redamon", "MAX_ITERATIONS"),
         ("pentestgpt", "unknown"),
         ("hackingbuddygpt", "limits.max_rounds"),
@@ -321,7 +352,7 @@ def test_the_turn_cap_settings(sheets: dict[str, CapabilitySheet], name: str, kn
 
 
 #: Frameworks whose adapter task has resolved every side channel and the turn cap.
-RESOLVED = ("hackingbuddygpt", "strix")
+RESOLVED = frozenset({"hackingbuddygpt", "strix", "pentagi"})
 
 
 @pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in RESOLVED])
@@ -334,13 +365,14 @@ def test_no_framework_can_run_until_its_open_items_are_resolved(
     assert isinstance(verdict, UnsupportedRun)
 
 
-@pytest.mark.parametrize("name", RESOLVED)
+@pytest.mark.parametrize("name", sorted(RESOLVED))
 def test_a_resolved_framework_runs_with_a_pinned_context_only(
     sheets: dict[str, CapabilitySheet], name: str
 ) -> None:
     sheet = sheets[name]
     assert sheet.unresolved_side_channels == ()
-    assert sheet.check_runnable(ModelConfig(name="qwen3:32b", num_ctx=32768)) is None
+    # pinned at a size every resolved sheet accepts (PentAGI needs at least 110000)
+    assert sheet.check_runnable(ModelConfig(name="claude-x", num_ctx=200000)) is None
     unpinned = sheet.check_runnable(ModelConfig(name="qwen3:32b"))
     assert isinstance(unpinned, UnsupportedRun)
     assert "num_ctx is not pinned" in unpinned.reason
@@ -393,7 +425,13 @@ def test_the_unofficial_route_is_labelled(sheets: dict[str, CapabilitySheet]) ->
     assert unofficial == {"pentestgpt"}
 
 
-@pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in ("hackingbuddygpt", "strix")])
+#: Frameworks whose adapter task found where sub-agent ids come from (tested there).
+WITH_AGENT_IDS = frozenset({"strix", "pentagi"})
+
+
+@pytest.mark.parametrize(
+    "name", [n for n in FRAMEWORKS if n not in {"hackingbuddygpt", *WITH_AGENT_IDS}]
+)
 def test_no_sheet_claims_agent_ids_the_audit_never_saw(
     sheets: dict[str, CapabilitySheet], name: str
 ) -> None:
