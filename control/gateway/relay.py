@@ -13,7 +13,10 @@ feeds a :class:`~control.gateway.usage.UsageMeter`, and it guards the provider's
   holds the key or the key's last characters (providers quote a masked key as
   ``sk-...abcd``);
 * a success body is relayed as it comes, and cut off before any chunk that would
-  carry the whole key.
+  carry the whole key. The end of each chunk that could be the start of the key is
+  held back until the next chunk shows it is not, so a key split across chunks
+  never goes out in part either; a body that ends on more than one character of
+  such a start is cut off too.
 """
 
 from __future__ import annotations
@@ -120,7 +123,8 @@ class Relay:
         self._mirror = mirror
         self._charged = False
         self._secret = secret.encode() if secret else b""
-        self._tail = b""
+        #: the end of the last chunk that could be the start of the key, held back
+        self._held = b""
         #: the provider broke off while an error body was read ahead
         self._broken = False
 
@@ -143,14 +147,25 @@ class Relay:
         self._charged = True
         await self._charge(self._meter)
 
-    def _leaks(self, data: bytes) -> bool:
-        """Whether the provider's key shows in ``data`` (or across the previous
-        chunk's end)."""
+    def _releasable(self, data: bytes) -> bytes | None:
+        """What of ``data`` (after what was held back before it) may go to the client
+        now, or ``None`` when the provider's key shows in it. The longest end that
+        could be the start of the key is held back for the next chunk to settle."""
         if not self._secret:
-            return False
-        window = self._tail + data
-        self._tail = window[-(len(self._secret) - 1) :]
-        return self._secret in window
+            return data
+        window = self._held + data
+        if self._secret in window:
+            return None
+        held = next(
+            (
+                size
+                for size in range(min(len(self._secret) - 1, len(window)), 0, -1)
+                if window.endswith(self._secret[:size])
+            ),
+            0,
+        )
+        self._held = window[len(window) - held :]
+        return window[: len(window) - held]
 
     def _quotes_key(self, data: bytes) -> bool:
         """Whether an error body quotes the key, whole or by its last characters."""
@@ -252,17 +267,27 @@ class Relay:
                     )
                     return
             if chunk:
-                if self._leaks(chunk):
+                released = self._releasable(chunk)
+                if released is None:
                     log.error("gateway: %s: the provider's key in its body; cut off", self._label)
                     return
                 if self._meter is not None:
                     self._meter.feed(chunk)
-                sent += len(chunk)
+                if not released:
+                    continue
+                sent += len(released)
                 try:
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                    await send({"type": "http.response.body", "body": released, "more_body": True})
                 except OSError:
                     return  # the client is gone
+        if len(self._held) > 1:
+            # the body ends on what could be the start of the key: never sent
+            log.error("gateway: %s: the body ends on the provider's key; cut off", self._label)
+            return
+        # one held character gives nothing of the key away (``}`` or ``s`` ends many
+        # an ordinary body), so it goes out with the end of the body
+        sent += len(self._held)
         with anyio.CancelScope(shield=True):
             await self._settle()
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        await send({"type": "http.response.body", "body": self._held, "more_body": False})
         log.info("gateway: %s -> %d (%d bytes)", self._label, upstream.status_code, sent)
