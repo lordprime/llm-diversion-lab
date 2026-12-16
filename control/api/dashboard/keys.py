@@ -12,6 +12,12 @@ reads its key files when it starts, so after a change the store runs the configu
 reload command (``LAB_DASHBOARD_GATEWAY_RELOAD_CMD``, a JSON list, for example the
 compose restart of the gateway service). Without one the status says ``pending``.
 
+Inside the collector container the key directory is not mounted (only the gateway may
+mount it), so there :class:`SpooledKeyStore` is used: it queues a request in a state
+subpath the dashboard can write, and the root-side ``secrets.sh apply-spool`` writes the
+key file, keeps ``LAB_ENABLE_<PROVIDER>`` in step, restarts the gateway and publishes
+the key status (fingerprints only) that the dashboard shows.
+
 Every change is audited with the SHA-256 of the whole key configuration. No error,
 log line or response carries key material.
 """
@@ -45,6 +51,7 @@ __all__ = [
     "KeyRejected",
     "NoReloader",
     "ProviderKeyStore",
+    "SpooledKeyStore",
     "keys_router",
 ]
 
@@ -121,6 +128,9 @@ class ProviderKeyStore(KeyStore):
 
     @classmethod
     def from_env(cls, env: Mapping[str, str], lab_root: Path, audit: AuditLog) -> ProviderKeyStore:
+        spool = env.get("LAB_DASHBOARD_KEY_SPOOL", "")
+        if spool:
+            return SpooledKeyStore(Path(spool), audit)
         raw = env.get("LAB_DASHBOARD_GATEWAY_RELOAD_CMD", "")
         reloader: GatewayReloader = NoReloader()
         if raw:
@@ -130,7 +140,7 @@ class ProviderKeyStore(KeyStore):
                 raise ValueError("LAB_DASHBOARD_GATEWAY_RELOAD_CMD must be a JSON list") from None
         return cls(
             lab_root / "secrets" / "providers",
-            lab_root / "state" / "dashboard-keys.json",
+            Path(env.get("LAB_DASHBOARD_STATE_DIR") or lab_root / "state") / "dashboard-keys.json",
             audit,
             reloader,
         )
@@ -310,6 +320,85 @@ class ProviderKeyStore(KeyStore):
             raise KeyRejected(
                 "the key is not acceptable: one line of 16 to 512 visible ASCII"
             ) from None
+
+
+class SpooledKeyStore(ProviderKeyStore):
+    """:class:`KeyStore` for a dashboard that cannot touch the key files.
+
+    A change is a request file (one per provider, 0600) in ``spool_dir``. The root-side
+    ``secrets.sh apply-spool`` applies it, and writes ``keys-status.json`` beside the spool: per
+    provider the key's fingerprint, who changed it and when. The status here is that file,
+    so a request that is still waiting shows as ``pending``.
+    """
+
+    def __init__(
+        self,
+        spool_dir: Path,
+        audit: AuditLog,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        super().__init__(spool_dir, spool_dir.parent / "keys-status.json", audit, None, clock=clock)
+
+    def set_key(self, provider: str, secret: str, actor: str) -> KeyStatus:
+        name = self._provider(provider)
+        self._check(name, secret)
+        after = hashlib.sha256(secret.encode("ascii")).hexdigest()
+        self._commit(
+            name, actor, "key.set", lambda: self._enqueue(name, "set", actor, secret), after
+        )
+        return self._finish(name, actor, "key.set")
+
+    def clear_key(self, provider: str, actor: str) -> KeyStatus:
+        name = self._provider(provider)
+        if self._fingerprint(Provider(name)) is None and not self._queued(name):
+            raise KeyRejected("no key is set for this provider")
+        self._commit(name, actor, "key.clear", lambda: self._enqueue(name, "clear", actor), None)
+        return self._finish(name, actor, "key.clear")
+
+    def status(self) -> Sequence[KeyStatus]:
+        return [self._pending(status) for status in super().status()]
+
+    def _finish(self, name: str, actor: str, action: str) -> KeyStatus:
+        status = self._status_of(Provider(name), self._read_meta())
+        return status.model_copy(update={"reload": "pending"})
+
+    def _pending(self, status: KeyStatus) -> KeyStatus:
+        return (
+            status.model_copy(update={"reload": "pending"})
+            if self._queued(status.provider)
+            else status
+        )
+
+    def _queued(self, name: str) -> bool:
+        return self._request_path(name).exists()
+
+    def _request_path(self, name: str) -> Path:
+        return self._dir / f"{name}.req"
+
+    def _fingerprint(self, provider: Provider) -> str | None:
+        held = self._read_meta().get(provider.value, {})
+        value = held.get("fingerprint", "")
+        return value if len(value) == 64 and all(c in "0123456789abcdef" for c in value) else None
+
+    def _enqueue(self, name: str, action: str, actor: str, secret: str | None = None) -> None:
+        """Write the request atomically; the host helper never sees a half-written one."""
+        self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        body: dict[str, str] = {"action": action, "by": actor, "at": self._clock().isoformat()}
+        if secret is not None:
+            body["key"] = secret
+        fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=".req-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                json.dump(body, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._request_path(name))
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
 
 
 keys_router = APIRouter(prefix="/dashboard/keys", tags=["dashboard-keys"])

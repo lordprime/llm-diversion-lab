@@ -57,6 +57,12 @@
 #   the Ansible base role creates the directory). The directory is
 #   mounted read-only into the gateway alone: a key is never an environment
 #   variable and never in another container. A provider that is off needs no file.
+# * The collector serves the dashboard. Its one writable mount is state/dashboard (the
+#   audit log and the provider key requests, uid 10001, 0700); it reads the users file
+#   from secrets/dashboard (read-only). It never mounts secrets/providers: a key change
+#   is a request file that deploy/remote/secrets.sh apply-spool (root, started by the
+#   lab-keys systemd path unit) applies, keeping LAB_ENABLE_<PROVIDER> in step with the
+#   key files and restarting the gateway.
 # * `egress` is the gateway's only way out (python -m control.gateway.egress): an
 #   HTTP CONNECT proxy that tunnels only to the three providers' API hosts on 443,
 #   and only when they resolve to public addresses. The gateway reaches it over the
@@ -126,8 +132,20 @@ services:
     environment:
       <<: *control-env
       LAB_SELFTEST_STATUS_FILE: /srv/lab/state/selftest.json
+      # The dashboard writes only under state/dashboard (its audit log and its provider
+      # key requests), reads its users from secrets/dashboard, and never sees the keys:
+      # secrets.sh apply-spool, as root on the host, turns a key request into the key file.
+      LAB_DASHBOARD_STATE_DIR: /srv/lab/state/dashboard
+      LAB_DASHBOARD_KEY_SPOOL: /srv/lab/state/dashboard/keys
+      LAB_DASHBOARD_USERS_FILE: /srv/lab/secrets/dashboard/users
+      LAB_DASHBOARD_ROLES: ${LAB_DASHBOARD_ROLES:-}
+      # Caddy and the SSH tunnel reach the published 127.0.0.1:8100 through Docker, so
+      # the collector sees them as the bridge's gateway address, not as 127.0.0.1.
+      LAB_DASHBOARD_TRUSTED_PROXIES: 172.31.231.1
     volumes:
       - /srv/lab/state:/srv/lab/state:ro
+      - /srv/lab/state/dashboard:/srv/lab/state/dashboard
+      - /srv/lab/secrets/dashboard:/srv/lab/secrets/dashboard:ro
     ports:
       - 127.0.0.1:8100:8000
     depends_on:

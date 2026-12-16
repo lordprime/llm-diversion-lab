@@ -48,6 +48,10 @@ base_lab_dirs:
   # The self-test status (control/core/selftest_status.py): written by labctl as
   # root, read through a read-only mount by the Collector (uid 10001).
   - { path: state, mode: "0755" }
+  # The dashboard's own writable state (audit log, provider key requests) and its users
+  # file: owned by the control image's uid, see tree.yml.
+  - { path: state/dashboard, mode: "0700" }
+  - { path: secrets/dashboard, mode: "0700" }
 
 # A pinned uv on the host: release.sh installs labctl per release with it, from the
 # release's uv.lock, into releases/<tag>/.venv (DEPLOYMENT §4.2). The tarball is

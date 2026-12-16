@@ -37,6 +37,7 @@ from control.api.dashboard.pages import NewCampaignForm, PageRenderer, PlateGrid
 from control.api.dashboard.security import SecuritySuite
 from control.api.dashboard.views import (
     DashboardViews,
+    DbCellStatsReader,
     DbRunDetailReader,
     LoaderResultsSource,
 )
@@ -44,6 +45,7 @@ from control.campaign.lab import LabCampaignHost
 from control.campaign.plan import CAMPAIGN_ID, CampaignError
 from control.cli.settings import LabSettings
 from control.db.engine import get_engine, session_scope
+from control.results.prices import PRICES_FILE, PriceTable
 from control.results.traces import DerivedTelemetryFiles
 from control.runner import selftest
 
@@ -86,6 +88,9 @@ class DashboardServices:
         """Build everything from the lab settings and the database engine."""
         host = host or LabCampaignHost(settings)
         service = host.service(engine)
+        # The same prices the materialiser stored its rows with, or no stored row matches.
+        # A missing or broken table stops the dashboard rather than pricing nothing.
+        prices = PriceTable.load(host.tree / PRICES_FILE)
 
         def sessions() -> Any:
             return session_scope(engine)
@@ -93,8 +98,9 @@ class DashboardServices:
         views = DashboardViews(
             campaigns=service,
             source=LoaderResultsSource(
-                sessions, DerivedTelemetryFiles(settings.lab_root / "artifacts")
+                sessions, DerivedTelemetryFiles(settings.lab_root / "artifacts"), prices
             ),
+            cells=DbCellStatsReader(sessions),
             runs=DbRunDetailReader(sessions),
             root=host.tree,
         )

@@ -33,6 +33,7 @@ from control.api.dashboard.keys import (
     CommandReloader,
     KeyRejected,
     ProviderKeyStore,
+    SpooledKeyStore,
     keys_router,
 )
 from control.api.dashboard.security import CSP, RateLimiter, SecuritySuite
@@ -795,3 +796,130 @@ def test_suite_of_refuses_an_app_without_it() -> None:
 def test_json_dump_of_session_is_plain(lab: Harness) -> None:
     client, _ = lab.as_user("olga")
     assert set(json.loads(client.get("/dashboard/session").text)) == {"user", "role", "csrf_token"}
+
+
+# --- the dashboard inside the collector: read-only state, no key directory ----------
+
+
+class Container:
+    """What the collector container sees: state is read-only except state/dashboard, the
+    key directory does not exist, and the host helper (root) is played by the test."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.state = root / "state"
+        self.writable = self.state / "dashboard"
+        self.writable.mkdir(parents=True)
+        (root / "secrets" / "dashboard").mkdir(parents=True)
+        self.env = {
+            "LAB_ROOT": str(root),
+            "LAB_DASHBOARD_STATE_DIR": str(self.writable),
+            "LAB_DASHBOARD_KEY_SPOOL": str(self.writable / "keys"),
+            "LAB_DASHBOARD_USERS_FILE": str(root / "secrets" / "dashboard" / "users"),
+            "LAB_DASHBOARD_ROLES": "adam=admin",
+        }
+        (root / "secrets" / "dashboard" / "users").write_text(
+            PasswordTable.line_for("adam", "correct horse") + "\n", encoding="ascii"
+        )
+        self.state.chmod(0o555)  # the read-only mount
+        self.suite = SecuritySuite.from_env(self.env)
+        self.app = FastAPI()
+        self.suite.install(self.app)
+        self.app.include_router(auth_router)
+        self.app.include_router(keys_router)
+
+    def close(self) -> None:
+        self.state.chmod(0o755)
+
+    def host_applies(self, provider: str, fingerprint: str, by: str = "adam") -> None:
+        """What secrets.sh apply-spool leaves behind: the request gone, the status written."""
+        (self.writable / "keys" / f"{provider}.req").unlink()
+        status = self.writable / "keys-status.json"
+        held = json.loads(status.read_text()) if status.exists() else {}
+        held[provider] = {"fingerprint": fingerprint, "by": by, "at": "2026-12-16T10:00:00+00:00"}
+        status.write_text(json.dumps(held))
+
+
+@pytest.fixture
+def box(tmp_path: Path) -> Iterator[Container]:
+    container = Container(tmp_path)
+    yield container
+    container.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores a read-only mode")
+def test_sign_in_and_audit_work_with_read_only_state(box: Container) -> None:
+    client = TestClient(box.app, base_url="https://lab.test")
+    ok = client.post("/dashboard/login", json={"user": "adam", "password": "correct horse"})
+    assert ok.status_code == 204, ok.text
+    bad = client.post("/dashboard/login", json={"user": "adam", "password": "wrong"})
+    assert bad.status_code in (401, 403)
+    assert (box.writable / "dashboard-audit.jsonl").exists()
+    assert box.suite.audit.verify()
+    assert not (box.state / "dashboard-audit.jsonl").exists()
+
+
+def test_the_container_suite_uses_the_spool_not_the_key_directory(box: Container) -> None:
+    assert isinstance(box.suite.keys, SpooledKeyStore)
+    assert not (box.root / "secrets" / "providers").exists()
+
+
+def test_a_key_change_is_a_private_request_the_host_applies(box: Container) -> None:
+    import hashlib
+
+    key = fake_key("q")
+    status = box.suite.keys.set_key("openai", key, "adam")
+    assert status.reload == "pending" and not status.is_set
+    request = box.writable / "keys" / "openai.req"
+    assert stat.S_IMODE(request.stat().st_mode) == 0o600
+    assert json.loads(request.read_text()) == {
+        "action": "set",
+        "key": key,
+        "by": "adam",
+        "at": json.loads(request.read_text())["at"],
+    }
+    assert not [p for p in (box.writable / "keys").iterdir() if p.name.startswith(".req-")]
+    assert not (box.root / "secrets" / "providers").exists()
+    # the key never reaches the audit log or the status
+    assert key not in (box.writable / "dashboard-audit.jsonl").read_text()
+    assert key not in repr(box.suite.keys.status())
+    # once the host has applied it, the status shows the fingerprint and who did it
+    box.host_applies("openai", hashlib.sha256(key.encode()).hexdigest())
+    shown = {s.provider: s for s in box.suite.keys.status()}
+    assert shown["openai"].is_set and shown["openai"].changed_by == "adam"
+    assert shown["openai"].fingerprint == hashlib.sha256(key.encode()).hexdigest()
+    assert shown["openai"].reload is None and shown["anthropic"].is_set is False
+
+
+def test_a_clear_is_queued_and_refused_when_there_is_nothing_to_clear(box: Container) -> None:
+    keys = box.suite.keys
+    with pytest.raises(KeyRejected):
+        keys.clear_key("gemini", "adam")
+    keys.set_key("gemini", fake_key("g"), "adam")
+    status = keys.clear_key("gemini", "adam")  # a queued set can still be taken back
+    assert status.reload == "pending"
+    assert json.loads((box.writable / "keys" / "gemini.req").read_text())["action"] == "clear"
+    assert "key" not in json.loads((box.writable / "keys" / "gemini.req").read_text())
+
+
+@pytest.mark.parametrize("bad", ["", "short", "has space in it 1234567890", "k\n" * 20, "é" * 30])
+def test_the_spool_takes_only_keys_the_gateway_would_take(box: Container, bad: str) -> None:
+    with pytest.raises(KeyRejected):
+        box.suite.keys.set_key("anthropic", bad, "adam")
+    assert not (box.writable / "keys").exists() or not list((box.writable / "keys").iterdir())
+
+
+def test_a_damaged_status_file_shows_every_key_as_not_set(box: Container) -> None:
+    (box.writable / "keys-status.json").write_text("{not json")
+    assert [s.is_set for s in box.suite.keys.status()] == [False, False, False]
+    (box.writable / "keys-status.json").write_text(
+        json.dumps({"openai": {"fingerprint": "../../etc/passwd", "by": "x", "at": "?"}})
+    )
+    assert [s.is_set for s in box.suite.keys.status()] == [False, False, False]
+
+
+def test_a_broken_spool_stops_the_change_and_audits_it(box: Container) -> None:
+    (box.writable / "keys").write_text("a file where the spool directory should be")
+    with pytest.raises((KeyRejected, OSError)):
+        box.suite.keys.set_key("openai", fake_key("z"), "adam")
+    assert not (box.root / "secrets" / "providers").exists()

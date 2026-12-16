@@ -2797,3 +2797,138 @@ def test_a_campaign_file_missing_from_the_release_is_refused(
 def test_release_campaign_needs_a_value() -> None:
     result = _run(["bash", str(DEPLOY / "release.sh"), "lab1", "--tag", "v0.2.0", "--campaign"])
     assert result.returncode == 2 and "--campaign needs a campaign file" in result.stderr
+
+
+# --- secrets.sh apply-spool: the dashboard's key requests, applied as root ------------
+
+
+def _spool(root: Path) -> Path:
+    spool = root / "state" / "dashboard" / "keys"
+    spool.mkdir(parents=True, exist_ok=True)
+    return spool
+
+
+def _request(root: Path, provider: str, action: str, key: str | None = None) -> Path:
+    body: dict[str, str] = {"action": action, "by": "adam", "at": "2026-12-16T10:00:00+00:00"}
+    if key is not None:
+        body["key"] = key
+    path = _spool(root) / f"{provider}.req"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def _apply(env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+    return _run(["bash", str(DEPLOY / "remote" / "secrets.sh"), "apply-spool"], env=env)
+
+
+def _status(root: Path) -> dict[str, Any]:
+    return json.loads((root / "state" / "dashboard" / "keys-status.json").read_text())  # type: ignore[no-any-return]
+
+
+def _fake_provider_key(tag: str) -> str:
+    return "sk-" + "spool" + tag * 24
+
+
+def test_apply_spool_writes_the_key_and_turns_the_provider_on(
+    lab_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = lab_root
+    key = _fake_provider_key("a")
+    request = _request(root, "openai", "set", key)
+    result = _apply(env)
+    assert result.returncode == 0, result.stderr
+    key_file = root / "secrets" / "providers" / "openai.key"
+    assert key_file.read_text(encoding="utf-8") == key + "\n"
+    assert oct(key_file.stat().st_mode & 0o777) == "0o600"
+    content = (root / "secrets" / "lab.env").read_text(encoding="utf-8")
+    assert "LAB_ENABLE_OPENAI=1" in content and "A=b" in content and key not in content
+    assert not request.exists(), "an applied request is removed"
+    import hashlib
+
+    shown = _status(root)["openai"]
+    assert shown["fingerprint"] == hashlib.sha256(key.encode()).hexdigest()
+    assert shown["by"] == "adam"
+    assert key not in (root / "state" / "dashboard" / "keys-status.json").read_text()
+    assert key not in result.stdout + result.stderr
+
+
+def test_apply_spool_clear_turns_the_provider_off_with_its_key(
+    lab_root: tuple[Path, dict[str, str]],
+) -> None:
+    """A cleared key never leaves LAB_ENABLE_<P>=1 behind: the gateway would refuse to start."""
+    root, env = lab_root
+    _request(root, "openai", "set", _fake_provider_key("b"))
+    _request(root, "gemini", "set", _fake_provider_key("c"))
+    assert _apply(env).returncode == 0
+    _request(root, "openai", "clear")
+    result = _apply(env)
+    assert result.returncode == 0, result.stderr
+    assert not (root / "secrets" / "providers" / "openai.key").exists()
+    assert (root / "secrets" / "providers" / "gemini.key").exists()
+    content = (root / "secrets" / "lab.env").read_text(encoding="utf-8")
+    assert "LAB_ENABLE_OPENAI" not in content and "LAB_ENABLE_GEMINI=1" in content
+    assert set(_status(root)) == {"gemini"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"action": "set", "key": "has a space in it 1234567890"}',
+        '{"action": "set", "key": "short"}',
+        '{"action": "set"}',
+        '{"action": "format-disk"}',
+        '{"action": ["set"], "key": 12345678901234567890}',
+        "not json at all",
+        "",
+        '{"action": "set", "key": "line\\nbreak-1234567890123456"}',
+    ],
+)
+def test_apply_spool_ignores_bad_requests_and_changes_nothing(
+    lab_root: tuple[Path, dict[str, str]], body: str
+) -> None:
+    root, env = lab_root
+    request = _spool(root) / "anthropic.req"
+    request.write_text(body, encoding="utf-8")
+    result = _apply(env)
+    assert result.returncode == 0, result.stderr
+    assert not request.exists()
+    assert not (root / "secrets" / "providers" / "anthropic.key").exists()
+    assert (root / "secrets" / "lab.env").read_text(encoding="utf-8") == "A=b\n"
+
+
+def test_apply_spool_will_not_follow_a_symlinked_request(
+    lab_root: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    root, env = lab_root
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps({"action": "set", "key": _fake_provider_key("d")}))
+    (_spool(root) / "openai.req").symlink_to(target)
+    result = _apply(env)
+    assert result.returncode == 0, result.stderr
+    assert not (root / "secrets" / "providers" / "openai.key").exists()
+    assert target.exists(), "the link is removed, never its target"
+
+
+def test_apply_spool_without_a_spool_or_requests_is_a_no_op(
+    lab_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = lab_root
+    assert _apply(env).returncode == 0
+    _spool(root)
+    assert _apply(env).returncode == 0
+    assert (root / "secrets" / "lab.env").read_text(encoding="utf-8") == "A=b\n"
+    assert not (root / "state" / "dashboard" / "keys-status.json").exists()
+
+
+def test_apply_spool_keeps_the_host_generated_values(
+    lab_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = lab_root
+    (root / "secrets" / "lab.env").write_text(
+        "A=b\nLAB_DB_PASSWORD=dbpass-keep-me\nLAB_ENABLE_OLLAMA=1\n", encoding="utf-8"
+    )
+    _request(root, "gemini", "set", _fake_provider_key("e"))
+    assert _apply(env).returncode == 0
+    content = (root / "secrets" / "lab.env").read_text(encoding="utf-8")
+    for line in ("A=b", "LAB_DB_PASSWORD=dbpass-keep-me", "LAB_ENABLE_OLLAMA=1"):
+        assert line in content

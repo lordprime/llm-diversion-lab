@@ -1,0 +1,14 @@
+# {{ ansible_managed }} (role lab)
+# Applies the dashboard's provider key requests as root: writes the key files, keeps
+# LAB_ENABLE_<PROVIDER> in lab.env in step with them, restarts the gateway and
+# publishes the key status (fingerprints only). The dashboard itself never sees
+# secrets/providers.
+[Unit]
+Description=Apply provider key requests (secrets.sh apply-spool)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart={{ lab_root }}/current/deploy/remote/secrets.sh apply-spool
+SyslogIdentifier=lab-keys
