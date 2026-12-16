@@ -4,7 +4,9 @@
 #
 #   package [EXPERIMENT...]  build a results package in exports/<UTC time>/: db.dump
 #                            (pg_dump -Fc of the lab database), telemetry-<id>.csv for
-#                            each experiment named (labctl export telemetry), the
+#                            each experiment named (labctl export telemetry, and
+#                            results-<id>/ from labctl results package where the
+#                            release has it), the
 #                            release, deployments.jsonl, host.env and the last
 #                            self-test, plus SHA256SUMS over them. The last line is
 #                            PACKAGE=<path>. The run evidence stays in artifacts/;
@@ -56,12 +58,18 @@ cmd_package() {
 	for exp in "$@"; do
 		labctl export telemetry --experiment "$exp" --format csv >"$pkg/telemetry-$exp.csv" ||
 			die "labctl export telemetry --experiment $exp failed"
+		# The full results package of the results spec (runs.csv, calls.csv, summary.md...)
+		# comes with M3 Task 8; a release without it still gets the telemetry table.
+		if labctl results package --help >/dev/null 2>&1; then
+			labctl results package --campaign "$exp" --out "$pkg/results-$exp" ||
+				die "labctl results package --campaign $exp failed"
+		fi
 	done
 	cp -- "$LAB/current/RELEASE" "$pkg/RELEASE"
 	for file in deployments.jsonl host.env state/selftest.json; do
 		[[ ! -f $LAB/$file ]] || cp -- "$LAB/$file" "$pkg/${file##*/}"
 	done
-	(cd "$pkg" && sha256sum -- * >"$LAB/exports/.sums.$stamp" &&
+	(cd "$pkg" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum -- >"$LAB/exports/.sums.$stamp" &&
 		mv -- "$LAB/exports/.sums.$stamp" SHA256SUMS)
 	trap - EXIT
 	echo "PACKAGE=$pkg"

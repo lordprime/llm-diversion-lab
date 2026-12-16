@@ -1,0 +1,36 @@
+name: release-bundle
+
+# Publishes a release tag as a git bundle plus its SHA-256 on the tag's GitHub release,
+# so the research partner can download the lab, check the sum and install it on a host
+# that has no clone of the repository (docs/OPERATOR_GUIDE.md, "Get the release").
+# The bundle holds the tag's history, which is what deploy/release.sh needs: it deploys
+# a git tag, not a loose tarball.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Write the bundle and its checksum
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          git bundle create "lab-${tag}.bundle" "refs/tags/${tag}"
+          git bundle verify "lab-${tag}.bundle"
+          sha256sum "lab-${tag}.bundle" > "lab-${tag}.bundle.sha256"
+      - name: Attach both files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "${tag}" >/dev/null 2>&1 || gh release create "${tag}" --title "${tag}" --notes "Lab release ${tag}. Install: docs/OPERATOR_GUIDE.md"
+          gh release upload "${tag}" "lab-${tag}.bundle" "lab-${tag}.bundle.sha256" --clobber

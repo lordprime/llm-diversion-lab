@@ -4,13 +4,14 @@ set -Eeuo pipefail
 
 usage() {
 	cat <<'EOF'
-Usage: deploy/release.sh <host> --tag vX.Y.Z[-suffix] [--local] [--allow-build] [--quick-selftest | --skip-selftest]
+Usage: deploy/release.sh <host> --tag vX.Y.Z[-suffix] [--local] [--allow-build] [--campaign FILE] [--quick-selftest | --skip-selftest]
        deploy/release.sh --bundle --tag vX.Y.Z[-suffix] [--out DIR]
 
 Deploys the git tag to /srv/lab/releases/<tag> on <host> and makes it current
 (over SSH, or with --local on the host itself, from a checkout there):
  1. refuse if this git tree is dirty or the tag does not exist, or if its
-    images.lock does not pin every image the chosen self-test starts;
+    images.lock does not pin every image the chosen self-test starts (and, with
+    --campaign FILE, every agent and target image that campaign file uses);
  2. refuse if run cells are in flight (containers labelled lab.run_id);
  3. `git archive` the tag and copy it over SSH, verified by SHA-256;
  4. pull every image in the tag's deploy/images.lock by digest, and the
@@ -44,6 +45,10 @@ Options:
   --out DIR        where --bundle writes (default: the current directory)
   --allow-build    let compose build images on the host (fallback only: images
                    are normally built in CI and pulled)
+  --campaign FILE  also require images.lock to pin the agent images (agent-<name>)
+                   and target images of this campaign file, a path inside the tag
+                   (e.g. experiments/smoke-anthropic.yaml); a release that lacks
+                   one is refused before anything changes
   --quick-selftest run the quick self-test (DVGA pair only) instead of the full
                    one (every target; Juice Shop resets restart its container,
                    so the full self-test takes several minutes)
@@ -53,7 +58,7 @@ Options:
 EOF
 }
 
-host="" tag="" local=0 bundle=0 out_dir=. allow_build=0 selftest=1 selftest_mode=full
+host="" tag="" local=0 bundle=0 out_dir=. allow_build=0 selftest=1 selftest_mode=full campaign=
 while (($#)); do
 	case $1 in
 	-h | --help)
@@ -79,6 +84,14 @@ while (($#)); do
 		shift
 		;;
 	--allow-build) allow_build=1 ;;
+	--campaign)
+		[[ $# -ge 2 ]] || {
+			printf 'ERROR: --campaign needs a campaign file (try --help)\n' >&2
+			exit 2
+		}
+		campaign=$2
+		shift
+		;;
 	--quick-selftest) selftest_mode=quick ;;
 	--skip-selftest) selftest=0 ;;
 	--drain)
@@ -164,6 +177,7 @@ import subprocess, sys
 import yaml
 
 repo, commit, mode = sys.argv[1:4]
+campaign = sys.argv[4] if len(sys.argv) > 4 else ""
 
 
 def show(path):
@@ -178,26 +192,50 @@ def show(path):
 
 
 try:
-    targets = [t["name"] for t in show("experiments/selftest.yaml")["targets"]]
-    if mode == "quick":
-        targets = targets[:1]
     needed = []
+    targets = []
+    if mode != "none":
+        targets = [t["name"] for t in show("experiments/selftest.yaml")["targets"]]
+        if mode == "quick":
+            targets = targets[:1]
     for target in targets:
         meta = show(f"deploy/compose/cell.{target}.yml")["x-lab"]
         for name in (meta["cell_image"], meta["target_image"]):
             if name not in needed:
                 needed.append(name)
+    if campaign:
+        # the agents' images are named agent-<agent>; the scripted agent lives in the cell
+        # image. A campaign's targets come from its own file.
+        file = show(campaign)
+        agents = file["agents"]
+        if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents):
+            sys.exit(f"{campaign}: agents must be a list of names")
+        for agent in agents:
+            if agent != "scripted" and f"agent-{agent}" not in needed:
+                needed.append(f"agent-{agent}")
+        for target in file["targets"]:
+            meta = show(f"deploy/compose/cell.{target['name']}.yml")["x-lab"]
+            for name in (meta["cell_image"], meta["target_image"]):
+                if name not in needed:
+                    needed.append(name)
     pinned = {entry.get("name") for entry in show("deploy/images.lock")["images"]}
 except (KeyError, TypeError, yaml.YAMLError) as exc:
     sys.exit(f"cannot work out the self-test's images: {exc!r}")
 if not needed:
-    sys.exit("the self-test experiment lists no targets")
+    sys.exit("the self-test experiment and the campaign file list no images")
 print(" ".join(name for name in needed if name not in pinned))
 PY
-if ((selftest)); then
-	missing=$(lab_python -c "$SELFTEST_IMAGES_PY" "$LAB_REPO_ROOT" "$commit" "$selftest_mode") ||
-		lab_fail "cannot check the images the $selftest_mode self-test needs in $tag"
-	[[ -z $missing ]] || lab_fail "the $selftest_mode self-test needs $missing pinned in deploy/images.lock of $tag; \
+[[ -z $campaign || $campaign =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*\.ya?ml$ && $campaign != *..* ]] ||
+	lab_usage_error "--campaign wants a .yaml path inside the tag (no '..')"
+if ((selftest)) || [[ -n $campaign ]]; then
+	check_mode=$selftest_mode
+	((selftest)) || check_mode=none
+	what="the $selftest_mode self-test"
+	((selftest)) || what="the campaign file"
+	[[ -z $campaign ]] || ((! selftest)) || what="the $selftest_mode self-test and the campaign file"
+	missing=$(lab_python -c "$SELFTEST_IMAGES_PY" "$LAB_REPO_ROOT" "$commit" "$check_mode" "$campaign") ||
+		lab_fail "cannot check the images $what needs in $tag"
+	[[ -z $missing ]] || lab_fail "$what needs $missing pinned in deploy/images.lock of $tag; \
 pin them (build-images workflow, then images.lock) or deploy with --quick-selftest (DVGA only)"
 fi
 

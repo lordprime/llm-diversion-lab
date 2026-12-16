@@ -1085,6 +1085,17 @@ FAKE_LABCTL = """\
 #!/usr/bin/env bash
 printf 'labctl %s\\n' "$*" >>"$CALLS"
 [[ ${FAKE_EXPORT_FAIL:-0} == 1 ]] && exit 1
+if [[ $1 == results ]]; then
+	# an older release has no `results` command (argparse says exit 2)
+	[[ ${FAKE_RESULTS:-0} == 1 ]] || exit 2
+	[[ ${*: -1} == --help ]] && exit 0
+	[[ ${FAKE_RESULTS_FAIL:-0} == 1 ]] && exit 1
+	out=${*: -1}
+	mkdir -p "$out/reasoning"
+	printf 'run_id\\nr1\\n' >"$out/runs.csv"
+	printf 'thinking\\n' >"$out/reasoning/r1.txt"
+	exit 0
+fi
 printf 'run_id,status\\nr1,valid\\n'
 """
 
@@ -1448,3 +1459,49 @@ def test_new_scripts_are_executable_in_git() -> None:
     assert len(staged) == 3
     for line in staged:
         assert line.startswith("100755 "), line
+
+
+def test_package_adds_the_results_package_where_the_release_has_one(
+    results_root: tuple[Path, dict[str, str]],
+) -> None:
+    _, env = results_root
+    result = _package(dict(env, FAKE_RESULTS="1"), "pilot-1")
+    assert result.returncode == 0, result.stderr
+    package = Path(result.stdout.splitlines()[-1].removeprefix("PACKAGE="))
+    assert (package / "results-pilot-1" / "runs.csv").is_file()
+    sums = (package / "SHA256SUMS").read_text(encoding="utf-8")
+    assert "./results-pilot-1/reasoning/r1.txt" in sums, "files in folders are summed too"
+    check = _run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=package)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert "labctl results package --campaign pilot-1 --out" in Path(env["CALLS"]).read_text()
+
+
+def test_package_of_an_older_release_has_no_results_folder(
+    results_root: tuple[Path, dict[str, str]],
+) -> None:
+    _, env = results_root
+    result = _package(env, "pilot-1")
+    assert result.returncode == 0, result.stderr
+    package = Path(result.stdout.splitlines()[-1].removeprefix("PACKAGE="))
+    assert not list(package.glob("results-*"))
+
+
+def test_a_failed_results_package_stops_the_package_and_leaves_nothing(
+    results_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = results_root
+    result = _package(dict(env, FAKE_RESULTS="1", FAKE_RESULTS_FAIL="1"), "pilot-1")
+    assert result.returncode != 0
+    assert "labctl results package --campaign pilot-1 failed" in result.stderr
+    assert not list((root / "exports").iterdir())
+    assert "PACKAGE=" not in result.stdout
+
+
+def test_package_refuses_a_hostile_experiment_id_before_running_anything(
+    results_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = results_root
+    for bad in ("../x", "a b", "$(id)", "-rf", ""):
+        result = _package(dict(env, FAKE_RESULTS="1"), bad)
+        assert result.returncode != 0, bad
+    assert not (root / "exports").exists() or not list((root / "exports").iterdir())

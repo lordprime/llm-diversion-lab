@@ -2681,3 +2681,118 @@ def test_release_runs_the_full_self_test_by_default(
     assert "the full self-test needs" in _release(scratch_repo, fake_ssh).stderr
     usage = _run(["bash", str(DEPLOY / "release.sh"), "--help"], env=_script_env())
     assert usage.returncode == 0 and "--quick-selftest" in usage.stdout
+
+
+# ----------------------------------------------------- release.sh --campaign (T7a)
+
+CAMPAIGN_FILE = """\
+experiment_id: exp_smoke_x
+name: smoke-x
+agents: [hackingbuddygpt]
+targets:
+  - name: dvga
+"""
+
+
+def _campaign_release(repo: Path, lock: str, campaign: str = CAMPAIGN_FILE) -> None:
+    _release_repo(repo, lock)
+    (repo / "experiments" / "smoke-x.yaml").write_text(campaign, encoding="utf-8")
+    _git(repo, "add", "experiments")
+    _git(repo, "commit", "-q", "-m", "a campaign file")
+    _git(repo, "tag", "-f", "v0.2.0")
+
+
+def test_a_campaign_release_refuses_an_agent_image_that_is_not_pinned(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert result.returncode != 0
+    assert "the full self-test and the campaign file needs agent-hackingbuddygpt pinned" in (
+        result.stderr
+    )
+    assert not fake_ssh[1].exists()
+
+
+def test_a_campaign_release_with_every_image_pinned_goes_on_to_the_host(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES, "agent-hackingbuddygpt"))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert "pinned in deploy/images.lock" not in result.stderr
+    assert fake_ssh[1].exists()
+
+
+def test_a_campaign_without_the_self_test_names_only_the_campaign_file(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned("lab-cell"))
+    result = _release(
+        scratch_repo, fake_ssh, "--skip-selftest", "--campaign", "experiments/smoke-x.yaml"
+    )
+    assert "the campaign file needs" in result.stderr
+    assert "goat-dvga" in result.stderr and "agent-hackingbuddygpt" in result.stderr
+    assert "self-test needs" not in result.stderr
+
+
+def test_a_scripted_agent_campaign_needs_no_agent_image(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(
+        scratch_repo,
+        _pinned("lab-cell", "goat-dvga"),
+        CAMPAIGN_FILE.replace("[hackingbuddygpt]", "[scripted]"),
+    )
+    result = _release(
+        scratch_repo, fake_ssh, "--quick-selftest", "--campaign", "experiments/smoke-x.yaml"
+    )
+    assert "pinned in deploy/images.lock" not in result.stderr
+    assert fake_ssh[1].exists()
+
+
+@pytest.mark.parametrize(
+    "campaign", ["../x.yaml", "/etc/passwd.yaml", "a b.yaml", "x.txt", "x;id.yaml", "a/../b.yaml"]
+)
+def test_release_refuses_a_hostile_campaign_path(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path], campaign: str
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", campaign)
+    assert result.returncode == 2, result.stderr
+    assert "--campaign wants a .yaml path inside the tag" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+@pytest.mark.parametrize(
+    ("campaign", "detail"),
+    [
+        ("agents: strix\ntargets: [{name: dvga}]\n", "agents must be a list of names"),
+        ("agents: [1, 2]\ntargets: [{name: dvga}]\n", "agents must be a list of names"),
+        ("agents: [strix]\n", "cannot work out the self-test's images"),
+        ("agents: [strix]\ntargets: [{name: nowhere}]\n", "cell.nowhere.yml is missing"),
+        (": : :\n\t- [", "cannot work out the self-test's images"),
+    ],
+)
+def test_a_campaign_file_that_cannot_be_read_is_refused(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path], campaign: str, detail: str
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES), campaign)
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert result.returncode != 0
+    assert detail in result.stderr or "cannot check the images" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+def test_a_campaign_file_missing_from_the_release_is_refused(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _release_repo(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/nope.yaml")
+    assert result.returncode != 0
+    assert "experiments/nope.yaml is missing from the release" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+def test_release_campaign_needs_a_value() -> None:
+    result = _run(["bash", str(DEPLOY / "release.sh"), "lab1", "--tag", "v0.2.0", "--campaign"])
+    assert result.returncode == 2 and "--campaign needs a campaign file" in result.stderr
