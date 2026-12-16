@@ -6,8 +6,11 @@
 #           stdin; only a complete stream (END present, count matching) changes
 #           anything. Provider API keys go to one file each in secrets/providers/
 #           (0600, owned by the model gateway's uid, read by the gateway alone);
-#           everything else goes to lab.env (0600 lab). Each file is replaced
-#           atomically (temp file in the same directory, then rename).
+#           everything else goes to lab.env (0600 lab). lab.env also gets
+#           LAB_ENABLE_<PROVIDER>=1 for each provider that has a key file (the
+#           compose file turns a provider on only with it) and the gateway's admin
+#           secret, generated here once. Each file is replaced atomically (temp
+#           file in the same directory, then rename).
 #   reload  recreate the control-plane services whose environment changed
 #   test    one zero-cost model-list call per configured provider
 #
@@ -21,9 +24,11 @@ SECRETS=$LAB/secrets
 ENV_FILE=$SECRETS/lab.env
 KEYS_DIR=$SECRETS/providers
 LAB_USER=${LAB_OWNER:-lab}
-# Generated on the host by bootstrap.sh (base role) and never sent by secrets.sh:
-# every write carries them over unchanged, and a SET or KEEP of one is refused.
-HOST_GENERATED=(LAB_DB_PASSWORD)
+# Generated on the host and never sent by secrets.sh: every write carries them over
+# unchanged, and a SET or KEEP of one is refused. bootstrap.sh (base role) writes the
+# database password; the first write here makes the gateway's admin secret (the
+# runner and the gateway share it; the gateway refuses one under 32 characters).
+HOST_GENERATED=(LAB_DB_PASSWORD LAB_GATEWAY_ADMIN_SECRET)
 # Provider keys the model gateway uses, and the file each one lives in. The gateway
 # mounts secrets/providers read-only and reads <provider>.key; no other service
 # mounts it. A key that an older lab.env still holds is moved into its file on the
@@ -32,6 +37,14 @@ declare -A KEY_FILE=(
 	[ANTHROPIC_API_KEY]=anthropic.key
 	[OPENAI_API_KEY]=openai.key
 	[GEMINI_API_KEY]=gemini.key
+)
+# The switch deploy/compose/control-plane.yml reads for each provider. It is derived
+# from the key files on every write, so it is never sent and never set by hand: a
+# provider is on exactly when its key file exists.
+declare -A ENABLE_FLAG=(
+	[ANTHROPIC_API_KEY]=LAB_ENABLE_ANTHROPIC
+	[OPENAI_API_KEY]=LAB_ENABLE_OPENAI
+	[GEMINI_API_KEY]=LAB_ENABLE_GEMINI
 )
 
 die() {
@@ -100,9 +113,11 @@ cmd_names() {
 	} | sort -u
 }
 
+# host_generated NAME: NAME is made on the host (HOST_GENERATED) or derived from the
+# key files (ENABLE_FLAG); secrets.sh never takes a value for it.
 host_generated() {
 	local name
-	for name in "${HOST_GENERATED[@]}"; do
+	for name in "${HOST_GENERATED[@]}" "${ENABLE_FLAG[@]}"; do
 		[[ $1 == "$name" ]] && return 0
 	done
 	return 1
@@ -140,7 +155,7 @@ cmd_write() {
 			[[ $line =~ ^[A-Z][A-Z0-9_]*=[^[:space:]]+$ ]] || die "malformed SET line"
 			name=${line%%=*}
 			! host_generated "$name" ||
-				die "$name is generated on the host (bootstrap.sh); secrets.sh never sets it"
+				die "$name is generated on the host; secrets.sh never sets it"
 			if provider_key "$name"; then
 				keys[$name]=${line#*=}
 			else
@@ -150,7 +165,7 @@ cmd_write() {
 		"KEEP "*)
 			name=${line#KEEP }
 			! host_generated "$name" ||
-				die "$name is generated on the host (bootstrap.sh); it is always kept"
+				die "$name is generated on the host; it is always kept"
 			if provider_key "$name"; then
 				value=$(key_value "$name") || die "$name: no current value on the server to keep"
 				keys[$name]=$value
@@ -165,10 +180,19 @@ cmd_write() {
 	done
 	[[ -n $ended ]] || die "input ended without the END marker (truncated?); nothing changed"
 	((ended == count)) || die "END says $ended variables but $count arrived; nothing changed"
+	# 32 random bytes as 64 hex characters: made once, then carried over like the
+	# database password (rotating it would cut off a runner mid-campaign).
+	[[ -v CUR[LAB_GATEWAY_ADMIN_SECRET] ]] ||
+		CUR[LAB_GATEWAY_ADMIN_SECRET]=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	[[ ${CUR[LAB_GATEWAY_ADMIN_SECRET]} =~ ^[[:graph:]]{32,}$ ]] ||
+		die "LAB_GATEWAY_ADMIN_SECRET in $ENV_FILE is shorter than 32 characters: remove the line and run secrets.sh again"
 	for name in "${HOST_GENERATED[@]}"; do
 		[[ -v CUR[$name] ]] || continue
 		printf '%s=%s\n' "$name" "${CUR[$name]}" >>"$tmp"
 		carried=$((carried + 1))
+	done
+	for name in "${!keys[@]}"; do
+		printf '%s=1\n' "${ENABLE_FLAG[$name]}" >>"$tmp"
 	done
 	# The provider keys first, each into its own file, then lab.env (which then no
 	# longer holds any provider key). A key that was not sent is removed: the stream
@@ -200,6 +224,7 @@ cmd_write() {
 		"$ENV_FILE" "$((count - ${#keys[@]}))" "$carried" "$LAB_USER"
 	printf 'wrote %s: %d provider key file(s), mode 0600, owner uid %s (the model gateway)\n' \
 		"$KEYS_DIR" "${#keys[@]}" "$uid"
+	printf 'providers on: %s\n' "$(printf '%s\n' "${!keys[@]}" | sed 's/_API_KEY$//' | sort | tr '\n' ' ')"
 }
 
 cmd_reload() {

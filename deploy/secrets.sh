@@ -7,10 +7,12 @@ usage() {
 Usage: deploy/secrets.sh <host> [--local] [--from-file PATH|-] [--validate-only] [--no-test-calls]
 
 Writes the lab's secrets on <host>, over SSH (or, with --local, on the host itself):
-the provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) to one
-file each in /srv/lab/secrets/providers/ (mode 0600, owned by the model gateway's
-uid, which alone mounts them), and everything else to /srv/lab/secrets/lab.env (mode
-0600, owner lab). Each file is replaced atomically. The variables are exactly those
+the provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY; at least
+one) to one file each in /srv/lab/secrets/providers/ (mode 0600, owned by the model
+gateway's uid, which alone mounts them), and everything else to
+/srv/lab/secrets/lab.env (mode 0600, owner lab). lab.env also gets
+LAB_ENABLE_<PROVIDER>=1 for each provider with a key, and the gateway's admin secret
+is generated there on the first write. Each file is replaced atomically. The variables are exactly those
 in .env.example; each is checked against the type in its comment. Only variable
 NAMES are ever printed, never values, and the values are not stored anywhere else.
 
@@ -125,6 +127,9 @@ check_value() {
 			CHECK_ERROR="$name: not in the Anthropic key format (sk-ant-...)"
 		elif [[ $name == OPENAI_API_KEY && ! $value =~ ^sk-[A-Za-z0-9_-]+$ ]]; then
 			CHECK_ERROR="$name: not in the OpenAI key format (sk-...)"
+		elif [[ $name =~ ^(ANTHROPIC|OPENAI|GEMINI)_API_KEY$ ]] && ((${#value} < 16 || ${#value} > 512)); then
+			# the model gateway refuses a provider key outside 16 to 512 characters
+			CHECK_ERROR="$name: a provider key has 16 to 512 characters"
 		fi
 		;;
 	usd)
@@ -254,6 +259,12 @@ for name in "${NAMES[@]}"; do
 		unset_names+=("$name")
 	fi
 done
+# The model gateway refuses to start without at least one provider.
+providers=0
+for name in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do
+	[[ ! -v VALUES[$name] && ! -v SERVER_HAS[$name] ]] || providers=$((providers + 1))
+done
+((providers)) || ERRORS+=("no provider key: give at least one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY")
 if ((${#ERRORS[@]})); then
 	printf '  %s\n' "${ERRORS[@]}" >&2
 	lab_fail "${#ERRORS[@]} invalid or missing variable(s); nothing was written"
