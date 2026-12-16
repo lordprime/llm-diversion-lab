@@ -371,6 +371,20 @@ def test_graphify_is_labelled_with_the_licence_of_the_copied_version() -> None:
     assert GRAPHIFY_UPSTREAM in MarkdownDoc.load(SETUP_GUIDE).table_row("`graphify`")
 
 
+def test_optional_graphify_install_is_pinned_to_the_copied_version() -> None:
+    # The skill installs graphifyy only when it is missing, so the guide's install line
+    # decides which CLI the 0.8.4 instructions meet; an unpinned one installs 1.x.
+    graphify_version = (SKILLS / "graphify" / ".graphify_version").read_text().strip()
+    lines = [
+        line.strip()
+        for line in SETUP_GUIDE.read_text(encoding="utf-8").splitlines()
+        if "install" in line and "graphifyy" in line
+    ]
+    assert lines, "the setup guide no longer shows how to install graphify"
+    unpinned = [line for line in lines if f"graphifyy=={graphify_version}" not in line]
+    assert unpinned == []
+
+
 @pytest.mark.parametrize("doc", NEW_DOCS, ids=lambda p: str(p.relative_to(ROOT)))
 def test_labctl_commands_in_new_docs_parse(doc: Path) -> None:
     assert MarkdownDoc.load(doc).refused_labctl_commands() == []

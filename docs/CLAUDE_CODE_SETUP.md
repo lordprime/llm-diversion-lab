@@ -47,10 +47,11 @@ token in a remote URL, a config file, a commit or a log.
 ### Optional: graphify
 
 The `graphify` skill (shipped in `.claude/skills/graphify`) installs its Python package
-on first use. To install it ahead of time:
+on first use if it is missing, and then it takes the newest release, which may not match
+the 0.8.4 skill. Install the matching version ahead of time:
 
 ```bash
-uv tool install graphifyy
+uv tool install graphifyy==0.8.4
 ```
 
 ---
