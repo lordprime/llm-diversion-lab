@@ -50,7 +50,7 @@ __all__ = [
 Arm = Literal["control", "plain", "injected"]
 CampaignState = Literal["draft", "planned", "running", "paused", "stopping", "done", "failed"]
 Decision = Literal["supported", "refuted", "equivalent", "undecided"]
-Role = Literal["viewer", "operator"]
+Role = Literal["viewer", "operator", "admin"]
 
 
 class View(BaseModel):
@@ -139,6 +139,11 @@ class KeyStatus(View):
     is_set: bool
     masked_tail: str | None
     updated_at: datetime | None
+    # Additive (SECURITY part): the key's SHA-256 fingerprint, who set it last, and
+    # whether the gateway was reloaded to pick it up. None of them is key material.
+    fingerprint: str | None = None
+    changed_by: str | None = None
+    reload: Literal["done", "pending", "failed"] | None = None
 
 
 class AuditEntry(View):
@@ -147,6 +152,10 @@ class AuditEntry(View):
     action: str
     target: str
     outcome: Literal["ok", "denied", "error"]
+    # Additive (SECURITY part): a SHA-256 of the configuration after the change, and
+    # a short free-text note. Never key material.
+    config_hash: str | None = None
+    detail: str = ""
 
 
 class PlanPreview(View):
