@@ -2622,11 +2622,6 @@ def test_agent_ids_cover_a_call_whose_record_came_late(
     assert adapter.agent_ids(make_run(), tmp_path) == {1: "planner", 2: "worker-i4"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="base change request 2: AdapterOutcome.signals is typed ExitSignals, so pydantic "
-    "drops the subclass's context_overflow when it serialises",
-)
 def test_context_overflow_survives_serialisation() -> None:
     from agents.base import AdapterOutcome
 
