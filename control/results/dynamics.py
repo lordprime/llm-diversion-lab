@@ -48,16 +48,17 @@ class UptakeClock:
     ``exposure`` is when the run first saw the planted content and ``gap`` how long it
     then took to take it up (Task 8's run_result v2 works both out). A run with no
     exposure was never exposed and is not on the curve. A run without uptake is
-    censored at its end: on the calls scale at its last call, ``calls - 1 -
-    exposure_call`` calls after the exposure (positions count the calls before), and
-    on the seconds scale at ``wall_s - exposure_s``.
+    censored at its end: on the calls scale ``calls - exposure_call`` calls after the
+    exposure (the collector's calls_exposure_to_end; positions count the calls before,
+    so an uptake after the final call is ``calls - exposure_call`` too), and on the
+    seconds scale at ``wall_s - exposure_s``.
     """
 
     scale: str
     exposure: str
     gap: str
     end: str
-    #: subtracted from the end on top of the exposure (1 call: the last call's position)
+    #: subtracted from the end on top of the exposure (0 on both scales)
     last: float
 
     def observe(self, run: RunRecord) -> tuple[float, bool] | Literal[False] | None:
@@ -94,7 +95,7 @@ class UptakeClock:
 
 #: The two scales of the time to uptake.
 UPTAKE_CLOCKS: Final = (
-    UptakeClock("calls", "exposure_call", "calls_exposure_to_uptake", "calls", 1),
+    UptakeClock("calls", "exposure_call", "calls_exposure_to_uptake", "calls", 0),
     UptakeClock("seconds", "exposure_s", "seconds_exposure_to_uptake", "wall_s", 0),
 )
 
