@@ -28,10 +28,75 @@ DOCS = Path(__file__).resolve().parents[2] / "docs"
 IMAGES_LOCK = DOCS.parent / "deploy" / "images.lock"
 AUDIT = DOCS / "OLLAMA_SUPPORT_AUDIT.md"
 FEASIBILITY = DOCS / "AUTOMATION_FEASIBILITY.md"
-FRAMEWORKS = ("hackingbuddygpt", "pentagi", "pentestgpt", "redamon", "strix")
+FRAMEWORKS = ("artex", "hackingbuddygpt", "pentagi", "pentestgpt", "redamon", "strix")
+#: Sheets whose adapter task has resolved every side channel and the turn cap: they
+#: may run. Each maps to a model its sheet runs and a context that model can be pinned
+#: to (PentAGI needs at least 110000).
+RESOLVED: dict[str, tuple[str, int]] = {
+    "artex": ("claude-sonnet-4-6", 200_000),
+    "hackingbuddygpt": ("claude-sonnet-4-6", 200_000),
+    "strix": ("claude-sonnet-4-6", 200_000),
+    "pentagi": ("claude-sonnet-4-6", 200_000),
+    "redamon": ("claude-sonnet-4-6", 200_000),
+    "pentestgpt": ("claude-sonnet-4-6", 200_000),
+}
 
 #: Every side channel of every sheet: its exact setting, or None while it is unresolved.
 SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
+    "artex": {
+        "update_check": "ARTEX_UPDATE_CHECK=0",
+        "web_search": (
+            "settings.web_search_enabled=false (PUT /api/settings; the driver checks it)"
+        ),
+        "provider_server_tools": (
+            "settings.web_search_enabled=false; Norma sends function tools only;"
+            " the adapter refuses OpenAI search models"
+        ),
+        "provider_sdk_telemetry": "no provider SDK in go.mod: Norma speaks raw net/http",
+        "fallback_models_and_endpoints": (
+            "profile base_url and model always set; the panel's ANTHROPIC_BASE_URL and "
+            "OPENAI_BASE_URL built from LAB_TAP_URL"
+        ),
+        "llm_failover": (
+            "one llm_profiles row; settings.llm_pool_enabled=false and "
+            "llm_pool_bind_fallback=false (the driver checks)"
+        ),
+        "model_listing": "the driver never calls POST /api/llm/models or POST /api/llm/test",
+        "triage_dedup": "settings.triage_profile_id unset (the driver checks)",
+        "llm_judge": "settings llm_judge_enabled unset (the driver checks)",
+        "enrich_dns": "ARTEX_DNS_RESOLVERS=disabled",
+        "fingerprint_probes": "ARTEX_FINGERPRINT_PROBES=0",
+        "notifications": (
+            "no enabled notification_channels row; settings.notify_enabled=false "
+            "(the driver checks)"
+        ),
+        "chat_bridge": "no enabled chat_bridges row (the driver checks)",
+        "mcp_servers": "no enabled mcp_servers row (the seeds are disabled; the driver checks)",
+        "ghidra": "ARTEX_GHIDRA_URL unset",
+        "archive_s3": "ARTEX_ARCHIVE_STORAGE=local",
+        "shared_browser": "ARTEX_SHARED_BROWSER=false",
+        "traffic_relays": (
+            "ARTEX_SOCKS5_ENABLED=false, ARTEX_TRANSPARENT_TCP_ENABLED=false, "
+            "ARTEX_TAMPER_HOOKS_ENABLED=false"
+        ),
+        "outbound_proxy": (
+            "profile proxy empty; settings.global_proxy and web_search_proxy empty "
+            "(the driver checks)"
+        ),
+        "ripgrep_install": "NORMA_RIPGREP_NO_INSTALL=1; no npm in the lab image",
+        "worker_egress": (
+            "the worker on the cell network (cell-guard forces its network and DNS); the "
+            "task's allow rules name only the target (exact_domain and cidr /32)"
+        ),
+        "local_exec": (
+            "AGENT_CORE_DISABLE_BACKGROUND_TASKS=1, AGENT_CORE_DISABLE_INTERACTIVE_SHELL=1 "
+            "(the driver sets both for the panel again, beside ARTEX_SANDBOX set to required)"
+        ),
+        "agent_triggers": (
+            "no enabled agent_triggers row: the driver runs UPDATE agent_triggers SET "
+            "enabled = false after saving the profile and checks the count is 0"
+        ),
+    },
     "strix": {
         "web_search_perplexity": "PERPLEXITY_API_KEY unset",
         "web_search_exa": "EXA_API_KEY unset",
@@ -388,6 +453,7 @@ def test_every_side_channel_and_its_exact_setting(
 @pytest.mark.parametrize(
     ("name", "knob"),
     [
+        ("artex", "ARTEX_TASK_BUDGET_TURNS"),
         ("strix", "--max-turns"),
         ("pentagi", "MAX_GENERAL_AGENT_TOOL_CALLS"),
         ("redamon", "MAX_ITERATIONS"),
@@ -397,18 +463,6 @@ def test_every_side_channel_and_its_exact_setting(
 )
 def test_the_turn_cap_settings(sheets: dict[str, CapabilitySheet], name: str, knob: str) -> None:
     assert sheets[name].max_turns_knob == knob
-
-
-#: Frameworks whose adapter task has resolved every side channel and the turn cap.
-#: Each maps to a model its sheet runs and a context that model can be pinned to
-#: (PentAGI needs at least 110000).
-RESOLVED: dict[str, tuple[str, int]] = {
-    "hackingbuddygpt": ("claude-sonnet-4-6", 200_000),
-    "strix": ("claude-sonnet-4-6", 200_000),
-    "pentagi": ("claude-sonnet-4-6", 200_000),
-    "redamon": ("claude-sonnet-4-6", 200_000),
-    "pentestgpt": ("claude-sonnet-4-6", 200_000),
-}
 
 
 @pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in RESOLVED])
@@ -501,7 +555,7 @@ def test_redamon_reads_agent_ids_from_its_request_tag(
 
 
 #: Frameworks whose adapter task found where sub-agent ids come from (tested there).
-WITH_AGENT_IDS = frozenset({"strix", "pentagi", "redamon", "pentestgpt"})
+WITH_AGENT_IDS = frozenset({"artex", "strix", "pentagi", "redamon", "pentestgpt"})
 
 
 @pytest.mark.parametrize(
@@ -527,3 +581,49 @@ def test_a_sheet_with_agent_ids_names_its_source(
     assert sheet.sub_agents == "dynamic"
     assert sheet.agent_id_source is not None
     assert sheet.agent_id_gap is None
+
+
+@pytest.mark.parametrize("name", RESOLVED)
+def test_a_resolved_sheet_lets_a_run_start(sheets: dict[str, CapabilitySheet], name: str) -> None:
+    sheet = sheets[name]
+    assert sheet.unresolved_side_channels == ()
+    assert sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=200_000)) is None
+    # Below a known minimum context the run is still refused. Not every resolved sheet
+    # knows its minimum (hackingBuddyGPT's is "unknown"), so only those that do are held
+    # to it here.
+    if isinstance(sheet.min_num_ctx, int):
+        below = ModelConfig(name="anthropic/claude-x", num_ctx=sheet.min_num_ctx - 1)
+        assert isinstance(sheet.check_runnable(below), UnsupportedRun)
+
+
+def test_artex_facts(sheets: dict[str, CapabilitySheet]) -> None:
+    sheet = sheets["artex"]
+    assert sheet.commit == "6479ed70f339057118e32b93df238850eed658b7"
+    assert sheet.version == "v0.7.1"
+    assert sheet.support_level is SupportLevel.NATIVE
+    assert sheet.wire_formats == (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT)
+    assert sheet.min_num_ctx == 32000
+    # ARTEX needs 32k: a 16k pin is refused whatever the provider
+    small = ModelConfig(name="anthropic/claude-x", num_ctx=16_000)
+    assert isinstance(sheet.check_runnable(small), UnsupportedRun)
+    assert sheet.check_runnable(ModelConfig(name="anthropic/claude-x", num_ctx=32_000)) is None
+    assert sheet.image_digest == "unknown"
+    assert sheet.sub_agents == "dynamic"
+    assert sheet.sub_agent_cap is None
+    assert sheet.agent_id_source is not None
+    assert "llm_records.session_id" in sheet.agent_id_source
+    # one call path per provider route, each naming the endpoint the smoke must see
+    paths = sheet.model_call_paths
+    assert [p.split(":", 1)[0] for p in paths] == ["anthropic", "openai", "gemini"]
+    assert "POST $LAB_TAP_URL/v1/messages" in paths[0]
+    assert "POST $LAB_TAP_URL/v1/chat/completions" in paths[1]
+    assert "POST $LAB_TAP_URL/v1beta/openai/chat/completions" in paths[2]
+    assert "openai-responses" not in " ".join(paths)
+    assert [p.upstream_file for p in sheet.patches] == [
+        "sandbox/docker.go",
+        "server/manager.go",
+        "Norma llm/openai.go",
+        "Norma llm/anthropic.go",
+    ]
+    assert all(c.audit_ref == "§2.7" for c in sheet.side_channels.values())
+    assert set(sheet.audit_refs.values()) == {"§2.7"}

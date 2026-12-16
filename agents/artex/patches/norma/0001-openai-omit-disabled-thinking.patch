@@ -1,0 +1,39 @@
+Why: Norma's compaction summary (compaction/summarizer.go 60-68) asks for its request
+with Thinking "disabled", and on the openai wire format buildBody writes that out as
+thinking: {type: "disabled"} (llm/openai.go 270-284). OpenAI's Chat Completions API does
+not know a "thinking" argument and refuses the request, so on the OpenAI route (and on
+Gemini's OpenAI-compatible base) every session summary would fail and a long session
+would never compact. The type also turns on thinking mode for the message clean-up. This
+patch adds NORMA_OPENAI_OMIT_DISABLED_THINKING: set to 1, a "disabled" type on the
+openai format is treated as unset, so no thinking field goes out. Unset, the field is
+sent as upstream. The Anthropic format is not touched (Anthropic accepts the disabled
+type). Applied to the vendored copy of Norma v0.4.13 (the module ARTEX's go.mod
+replaces github.com/Autumn-27/norma with), under vendor/github.com/Autumn-27/norma.
+
+diff --git a/llm/openai.go b/llm/openai.go
+index 9470854..d03f4d8 100644
+--- a/llm/openai.go
++++ b/llm/openai.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"iter"
+ 	"net/http"
++	"os"
+ 	"strings"
+ )
+ 
+@@ -251,6 +252,14 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte,
+ 	if req.Thinking != "" {
+ 		thinkingType = req.Thinking
+ 	}
++	// A "disabled" thinking type (the compaction summary asks for one per request)
++	// is no field OpenAI's own API knows: it refuses the request, and the type
++	// would also put the request in thinking mode below. With
++	// NORMA_OPENAI_OMIT_DISABLED_THINKING=1 it is left out, as an unset type is;
++	// unset, the field goes out as before.
++	if thinkingType == "disabled" && os.Getenv("NORMA_OPENAI_OMIT_DISABLED_THINKING") == "1" {
++		thinkingType = ""
++	}
+ 	// The request is in thinking mode when either a thinking type is set (a
+ 	// `thinking` body field goes out) or a reasoning effort is configured — the
+ 	// same providers that then demand reasoning_content be echoed back.

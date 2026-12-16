@@ -1,0 +1,32 @@
+Why: ARTEX's reasoning knob asks Anthropic for thinking: {type: "adaptive"} (the
+"enabled" type needs a token budget ARTEX cannot send). Norma's buildBody treats only
+"enabled" as thinking switched on (llm/anthropic.go 59-67), so under "adaptive" every
+thinking block is stripped from the replayed assistant turns (filterThinkingBlocks,
+llm/anthropic.go 363-374) while the request still asks for thinking. In a tool loop
+Anthropic wants the last assistant turn's signed thinking block back in front of its
+tool_use, so the second planner or worker call of a run with reasoning on would be
+refused. This patch counts "adaptive" as thinking switched on, so the blocks are kept
+and put first, as for "enabled". Other types ("disabled", unset) are unchanged, and so
+is the openai format. Applied to the vendored copy of Norma v0.4.13, like 0001.
+
+diff --git a/llm/anthropic.go b/llm/anthropic.go
+index a9f5ce6..e23c72a 100644
+--- a/llm/anthropic.go
++++ b/llm/anthropic.go
+@@ -57,11 +57,14 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
+ 	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
+ 	// strips them so Anthropic does not reject the request.
+ 	thinkingType := p.cfg.ThinkingType
+-	thinkingEnabled := thinkingType == "enabled"
+ 	if req.Thinking != "" {
+ 		thinkingType = req.Thinking
+-		thinkingEnabled = req.Thinking == "enabled"
+ 	}
++	// "adaptive" is thinking switched on as well: the model returns signed thinking
++	// blocks, and in a tool loop Anthropic wants them back in front of the tool_use
++	// they came with. Stripping them, as for "disabled", would get the next request
++	// of the loop refused.
++	thinkingEnabled := thinkingType == "enabled" || thinkingType == "adaptive"
+ 	body := anthropicReq{
+ 		Model:         p.cfg.Model,
+ 		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
