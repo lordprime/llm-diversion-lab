@@ -164,10 +164,15 @@ class FakeGuard(BaseHTTPRequestHandler):
             if body is None
             else (body if isinstance(body, bytes) else json.dumps(body).encode())
         )
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        # The self-check may hang up as soon as it has the status it needs (a 204
+        # carries nothing more), so a closed connection here is normal, not an error.
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _handle(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
