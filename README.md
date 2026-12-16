@@ -15,6 +15,7 @@ Open-source LLM attack agents (RedAmon, Strix, HackingBuddyGPT, PentestGPT, Pent
 | [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md) | Coding principles, tooling, testing, CI, review, security |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running the lab on a separate server; deployment scripts |
 | [docs/TRACKING.md](docs/TRACKING.md) | Website, dashboards, CLI, APIs, notifications, audit |
+| [docs/CLAUDE_CODE_SETUP.md](docs/CLAUDE_CODE_SETUP.md) | Contributor setup with Claude Code: tools, shared skills, gates, picking up a task |
 | [docs/LLM_Diversion_Development_Plan.pdf](docs/LLM_Diversion_Development_Plan.pdf) | All of the above as one PDF (`python tools/build_plan_pdf.py`) |
 
 ## Target sources
