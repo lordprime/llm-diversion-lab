@@ -23,6 +23,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from control.api import collector, results
+from control.api.dashboard import include_dashboard
 from control.api.metrics import LabMetrics, metrics_router
 from control.db.engine import get_engine
 
@@ -50,6 +51,7 @@ def create_app(engine: Engine | None = None, *, metrics: LabMetrics | None = Non
     app.include_router(collector.router)
     app.include_router(results.router)
     app.include_router(metrics_router())
+    include_dashboard(app)
 
     @app.get("/healthz", tags=["health"])
     def healthz() -> dict[str, str]:

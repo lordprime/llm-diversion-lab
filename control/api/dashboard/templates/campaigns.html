@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="lede">{% if campaigns %}{{ campaigns|length }} campaign{{ "" if campaigns|length == 1 else "s" }} on this host. Open one to follow it live.{% else %}No campaigns yet. Start one from New campaign.{% endif %}</p>
+{% if campaigns %}
+<div class="panel">
+  <div class="panel-head"><h2>Campaigns</h2></div>
+  <div class="panel-body scroll">
+    <table>
+      <thead><tr><th>Name</th><th>State</th><th>Design</th><th class="num">Wave</th><th class="num">Runs</th><th class="num">Spend</th></tr></thead>
+      <tbody>
+      {% for c in campaigns %}
+        <tr>
+          <td><a href="{{ routes.campaign(c.campaign_id) }}"><b>{{ c.name }}</b></a></td>
+          <td><span class="state {{ c.state }}">{{ state_label(c.state) }}</span></td>
+          <td>{{ "Loop" if c.design == "loop" else "Fixed n" }}</td>
+          <td class="num">{{ c.wave }}</td>
+          <td class="num">{{ c.runs_done|count }} of {{ c.runs_total|count }}</td>
+          <td class="num">{{ c.spend_usd|usd }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

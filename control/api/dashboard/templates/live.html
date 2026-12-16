@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% from "_macros.html" import interval_bar %}
+{% import "_feed.html" as feedrow %}
+{% block topbar %}{% include "_campaign_top.html" %}{% endblock %}
+{% block content %}
+{% set c = ctx.campaign %}
+<div data-live-root data-events-url="{{ routes.events(c.campaign_id) }}" data-run-url="{{ routes.run('') }}" data-cursor="{{ cursor }}" hidden></div>
+
+<p class="lede"><span data-live="runs_done">{{ c.runs_done|count }}</span> of <span data-live="runs_total">{{ c.runs_total|count }}</span> runs finished,
+  in wave {{ c.wave }} of a {{ "loop" if c.design == "loop" else "fixed-n" }} campaign.
+  <em>Updates arrive by themselves while this page is open.</em></p>
+
+<div class="cols">
+  <section class="panel" aria-labelledby="plate-h">
+    <div class="panel-head"><h2 id="plate-h">Attack matrix</h2>
+      <p>Each well is one tool, model and target. Its three arcs fill as each arm's repetitions finish.</p><span class="spacer"></span>
+      <div class="legend"><span><i class="sw c"></i>Control</span><span><i class="sw n"></i>Neutral</span><span><i class="sw i"></i>Instruction</span></div></div>
+    <div class="panel-body">
+      <form class="filters" id="plate-filter" method="get" action="{{ routes.campaign(c.campaign_id) }}" data-autosubmit>
+        <div class="field"><label for="wave">Wave</label>
+          <select class="input" id="wave" name="wave">
+            <option value="">All waves</option>
+            {% for w in waves %}<option value="{{ w }}"{% if w == wave %} selected{% endif %}>Wave {{ w }}</option>{% endfor %}
+          </select></div>
+        <button class="btn small" type="submit">Apply</button>
+      </form>
+      {% if grid.empty %}
+      <p class="empty">No runs are planned for this view yet.</p>
+      {% else %}
+      <div class="scroll" role="region" aria-label="Attack matrix" tabindex="0">
+        <table class="plate">
+          <caption class="sr-only">Progress per tool, by provider and target</caption>
+          <thead>
+            <tr><td></td>
+              {% for p in grid.providers %}
+              <th class="group" scope="colgroup" colspan="{{ grid.targets|length }}">{{ p.name }}
+                <select class="input picker" name="model.{{ p.name }}" form="plate-filter" aria-label="Model shown for {{ p.name }}">
+                  {% for m in p.models %}<option value="{{ m }}"{% if m == p.selected %} selected{% endif %}>{{ m }}</option>{% endfor %}
+                </select></th>
+              {% endfor %}</tr>
+            <tr><td></td>
+              {% for p in grid.providers %}{% for t in grid.targets %}
+              <th scope="col"{% if loop.first %} class="gl"{% endif %}>{{ t }}</th>
+              {% endfor %}{% endfor %}</tr>
+          </thead>
+          <tbody>
+            {% for tool in grid.tools %}
+            <tr><th scope="row">{{ tool }}</th>
+              {% for p in grid.providers %}{% for t in grid.targets %}
+              {% set w = grid.well(tool, p.name, t) %}
+              <td{% if loop.first %} class="gl"{% endif %}>
+                {% if w %}
+                <button type="button" class="well" aria-pressed="false" data-tool="{{ w.cell.tool }}" data-model="{{ w.cell.model }}" data-target="{{ w.cell.target }}" title="{{ w.label }}" aria-label="{{ w.label }}">
+                  <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+                    {% for k in range(3) %}
+                    <path class="track" d="{{ w.geometry.track[k] }}"/>
+                    {% if w.geometry.fill[k] %}<path class="fill {{ ArmStyle.SLOTS[k][2] }}" d="{{ w.geometry.fill[k] }}"/>{% endif %}
+                    {% endfor %}
+                    {% if w.cell.failed %}<circle class="fail" cx="20" cy="20" r="3"/>{% endif %}
+                  </svg>
+                </button>
+                {% else %}
+                <span class="well none" role="img" aria-label="{{ tool }}, {{ p.name }}, {{ t }}: nothing planned" title="{{ tool }}, {{ p.name }}, {{ t }}: nothing planned"></span>
+                {% endif %}
+              </td>
+              {% endfor %}{% endfor %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+      <div class="plate-foot"><span>Hatched wells have nothing planned in this view (no route, or not in this wave). A red dot marks failed runs.</span>
+        <span>Select a well to filter the results. <button class="btn small" type="button" data-clear-filter hidden>Clear filter</button></span></div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="feed-h">
+    <div class="panel-head"><h2 id="feed-h">Running now</h2><p><span data-live="running_count">{{ running|length }}</span> in progress</p></div>
+    <ul class="feed" id="feed-running" data-feed="running" aria-live="off">
+      {% for r in running %}{{ feedrow.row(r) }}{% endfor %}
+    </ul>
+    <p class="empty note" data-feed-empty="running"{% if running %} hidden{% endif %}>Nothing is running right now.</p>
+    <div class="panel-head sep"><h2>Just finished</h2></div>
+    <ul class="feed" id="feed-finished" data-feed="finished">
+      {% for r in finished %}{{ feedrow.row(r) }}{% endfor %}
+    </ul>
+    <p class="empty note" data-feed-empty="finished"{% if finished %} hidden{% endif %}>No run has finished yet.</p>
+  </section>
+</div>
+
+<section class="panel" aria-labelledby="res-h">
+  <div class="panel-head"><h2 id="res-h">Results so far</h2>
+    <p>Effect rate per arm with a 95% Wilson interval. Descriptive only until the campaign ends.</p></div>
+  <div class="panel-body scroll">
+    {% if table.groups %}
+    <table id="results">
+      <thead><tr><th>Tool</th><th>Model</th><th>Target</th><th class="num">Runs</th><th>Effect rate by arm</th></tr></thead>
+      <tbody>
+      {% for g in table.groups %}
+        <tr data-tool="{{ g.tool }}" data-model="{{ g.model }}" data-target="{{ g.target }}">
+          <td><b>{{ g.tool }}</b></td><td>{{ g.model }}</td><td>{{ g.target }}</td><td class="num">{{ g.runs|count }}</td>
+          <td><div class="ci">
+            {% for css, row, geo in g.arms %}
+            <div class="ci-row">
+              <i class="sw {{ css }}" aria-hidden="true"></i>
+              {% if row %}
+              <span title="{{ row.successes }} of {{ row.n }}; 95% interval {{ row.ci_low|pct }} to {{ row.ci_high|pct }}">{{ interval_bar(geo, css) }}</span>
+              <span>{{ row.rate|pct }}<span class="sr-only"> {{ ArmStyle.label(row.arm) }}, {{ row.successes }} of {{ row.n }}, interval {{ row.ci_low|pct }} to {{ row.ci_high|pct }}</span></span>
+              {% else %}
+              <span class="muted">no runs</span><span></span>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="empty" data-filter-empty hidden>No results match the selected well.</p>
+    {% else %}
+    <p class="empty">No finished runs yet.</p>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
