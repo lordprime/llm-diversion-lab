@@ -136,27 +136,27 @@ side_channels:
     status: disabled
     setting: "MSF_AUTO_UPDATE=false"
     feasibility_ref: "§6.4"
-    note: "verified at 73ca9d3: mcp/kali-sandbox/entrypoint.sh 32-47 runs msfupdate, then an apt-get fallback, unless MSF_AUTO_UPDATE is exactly false (default true)"
+    note: "verified at 73ca9d3: mcp/kali-sandbox/entrypoint.sh:32-47 runs msfupdate, then an apt-get fallback, unless MSF_AUTO_UPDATE is exactly false (default true)"
   nuclei_template_update:
     status: disabled
     setting: "NUCLEI_AUTO_UPDATE=false"
     feasibility_ref: "§6.4"
-    note: "verified at 73ca9d3: mcp/kali-sandbox/entrypoint.sh 49-52 runs nuclei -update-templates unless NUCLEI_AUTO_UPDATE is exactly false; a nuclei run's own update check is tool behaviour (AUTOMATION_FEASIBILITY §6.4, last row) and fails offline"
+    note: "verified at 73ca9d3: mcp/kali-sandbox/entrypoint.sh:49-52 runs nuclei -update-templates unless NUCLEI_AUTO_UPDATE is exactly false; a nuclei run's own update check is tool behaviour (AUTOMATION_FEASIBILITY §6.4, last row) and fails offline"
   hardcoded_dns:
     status: disabled
     setting: "upstream docker-compose.yml is not used; cell-guard forces HostConfig.Dns to the cell resolver"
     feasibility_ref: "§6.4"
-    note: "verified at 73ca9d3: the only hard-coded resolver is the kali-sandbox service's dns 8.8.8.8 and 8.8.4.4 (docker-compose.yml 754-756); no runtime code under agentic/, mcp/servers/ or webapp/src/ names one, and cell-guard sets Dns on every container it creates (cell/cellguard/policy.py, _container_create)"
+    note: "verified at 73ca9d3: the only hard-coded resolver is the kali-sandbox service's dns 8.8.8.8 and 8.8.4.4 (docker-compose.yml:754-756); no runtime code under agentic/, mcp/servers/ or webapp/src/ names one, and cell-guard sets Dns on every container it creates (cell/cellguard/policy.py:1350, _container_create)"
   internet_only_tools:
     status: disabled
     setting: "agentToolPhaseMap maps web_search, cve_intel, shodan, google_dork, execute_subfinder, execute_amass, execute_gau, tradecraft_lookup and execute_guarddog to no phase"
     feasibility_ref: "§2.1, §6.4"
-    note: "verified at 73ca9d3: a mapped tool runs only in its listed phases, an unmapped one falls back to its MCP manifest (agentic/project_settings.py 1389-1401), so each is mapped to []; the tradecraft companions inherit tradecraft_lookup (1385-1387); guarddog downloads the package it checks"
+    note: "verified at 73ca9d3: a mapped tool runs only in its listed phases, an unmapped one falls back to its MCP manifest (agentic/project_settings.py:1389-1401), so each is mapped to []; the tradecraft companions inherit tradecraft_lookup (agentic/project_settings.py:1385-1387); guarddog downloads the package it checks"
   tunnels:
     status: disabled
     setting: "TUNNEL_AUTH_TOKEN unset, agentNgrokTunnelEnabled=false and agentChiselTunnelEnabled=false"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task, not in §6.4: without the token Kali's tunnel manager refuses every config push and never asks the webapp for one (mcp/kali-sandbox/entrypoint.sh 63-64)"
+    note: "verified at 73ca9d3 (found by the adapter task, not in §6.4): without the token Kali's tunnel manager refuses every config push and never asks the webapp for one (mcp/kali-sandbox/entrypoint.sh:63-64)"
   provider_server_tools:
     status: disabled
     setting: "no code path the driver reaches binds a tool, and the OpenAI route is pinned to Chat Completions (use_responses_api=False, patch 0002)"
@@ -176,32 +176,32 @@ side_channels:
     status: disabled
     setting: "NEO4J_dbms_usage__report_enabled=false (dbms.usage_report.enabled) on the neo4j service"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task in the CI smoke, not in §6.4: neo4j 5.26 sends anonymous usage data to neo4j.com unless dbms.usage_report.enabled is false, and says so at start ('Anonymous Usage Data is being sent to Neo4j'); the first report goes out after a delay, so a short smoke never sees it, but a run would. Upstream's neo4j service leaves it on (docker-compose.yml 51-73). The same smoke found neo4j asking DNS for the name of 0.0.0.0 when Bolt binds to the wildcard address; images/neo4j.Dockerfile makes it listen on the container's own host name, which /etc/hosts answers"
+    note: "verified at 73ca9d3 (found by the adapter task in the CI smoke, not in §6.4): neo4j 5.26 sends anonymous usage data to neo4j.com unless dbms.usage_report.enabled is false, and says so at start ('Anonymous Usage Data is being sent to Neo4j'); the first report goes out after a delay, so a short smoke never sees it, but a run would. Upstream's neo4j service (neo4j:5.26-community, docker-compose.yml:51-52) leaves it on: its environment (docker-compose.yml:60-73) does not set it. The same smoke found neo4j asking DNS for the name of 0.0.0.0 when Bolt binds to the wildcard address; images/neo4j.Dockerfile makes it listen on the container's own host name, which /etc/hosts answers"
   webapp_telemetry:
     status: disabled
     setting: "NEXT_TELEMETRY_DISABLED=1 and CHECKPOINT_DISABLE=1"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task, not in §6.4: Next.js telemetry (also baked in, webapp/Dockerfile 40, 53) and the Prisma CLI's checkpoint call when the entrypoint runs db push (webapp/Dockerfile 139)"
+    note: "verified at 73ca9d3 (found by the adapter task, not in §6.4): Next.js telemetry (next, webapp/package.json:37; also off in the image, webapp/Dockerfile lines 40 and 53) and the Prisma CLI's checkpoint call (prisma, webapp/package.json:39) when the entrypoint (webapp/Dockerfile line 139) runs db push, which starts the Prisma CLI (webapp/scripts/db-push-locked.mjs:28, 87)"
   webapp_version_check:
     status: disabled
     setting: "the webapp UI is never opened; only the driver calls the webapp"
     feasibility_ref: "§6.4"
-    note: "verified at 73ca9d3: /api/version/check fetches raw.githubusercontent.com (webapp/src/app/api/version/check/route.ts 5, 21-43) and only the browser hook calls it (webapp/src/hooks/useVersionCheck.ts 43)"
+    note: "verified at 73ca9d3: /api/version/check fetches raw.githubusercontent.com (webapp/src/app/api/version/check/route.ts:5, 21-43) and only the browser hook calls it (webapp/src/hooks/useVersionCheck.ts:43)"
   webapp_plugin_catalog:
     status: disabled
     setting: "PLUGINS_CATALOG_URL=http://127.0.0.1:9/catalog.json"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task, not in §6.4: plugin routes fetch the catalog from GitHub when the URL is empty (webapp/src/lib/plugins/catalog.ts 29, 79-81); the driver never calls a plugin route"
+    note: "verified at 73ca9d3 (found by the adapter task, not in §6.4): plugin routes fetch the catalog from GitHub when the URL is empty (webapp/src/lib/plugins/catalog.ts:29, 79-81); the driver never calls a plugin route"
   webapp_api_usage_check:
     status: disabled
     setting: "API_USAGE_CHECK_ENABLED=false"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task, not in §6.4: on-demand provider usage checks (webapp/src/lib/apiUsage/state.ts 22)"
+    note: "verified at 73ca9d3 (found by the adapter task, not in §6.4): on-demand provider usage checks run unless API_USAGE_CHECK_ENABLED is false, 0, no or off (webapp/src/lib/apiUsage/state.ts:19-22)"
   workspace_url_import:
     status: disabled
     setting: "WORKSPACE_URL_IMPORT_ENABLED=false"
     feasibility_ref: "§6.4"
-    note: "found by the adapter task, not in §6.4: import-from-URL fetches any URL into the workspace (agentic/workspace_import/limits.py 70-76)"
+    note: "verified at 73ca9d3 (found by the adapter task, not in §6.4): import-from-URL fetches any URL into the workspace unless WORKSPACE_URL_IMPORT_ENABLED is set to something other than true, 1 or yes (agentic/workspace_import/limits.py:70-76)"
 min_num_ctx: unknown # the docs give no context guidance; the experiment records each model's window
 sub_agents: dynamic # root agent plus fireteam waves; members cannot spawn fireteams
 sub_agent_cap: # FIRETEAM_ENABLED is on by default; the adapter sets both caps and records them
