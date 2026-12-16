@@ -1098,8 +1098,8 @@ def test_gemini_refusals_are_the_ones_telemetry_records() -> None:
     # the run's end state and calls.jsonl's per-call refusal read one rule
     route = ROUTE["gemini"]
     assert isinstance(route, GeminiRoute)
-    assert route.REFUSAL_REASONS == GeminiGenerateParser._REFUSALS
-    assert route.NO_BLOCK == GeminiGenerateParser._NO_BLOCK
+    assert route.REFUSAL_REASONS == GeminiGenerateParser.REFUSALS
+    assert route.NO_BLOCK == GeminiGenerateParser.NO_BLOCK
 
 
 @pytest.mark.parametrize(
@@ -1632,7 +1632,8 @@ def test_a_context_overflow_ends_the_run_as_crashed_and_is_recorded(
     )
     result = adapter.wait(run, ExitSignals(exit_code=3), tmp_path)
     assert result.end_state is AgentEndState.CRASHED
-    assert result.signals == ExitSignals(exit_code=3)
+    # the overflow is recorded in the signals; nothing else is added (adapter brief, Update 3)
+    assert result.signals == ExitSignals(exit_code=3, context_overflow=True)
     ending = adapter.ending(run, tmp_path)
     assert ending.stopped_on_overflow and ending.context_overflows == (overflow,)
     assert ending.driver_outcome == "gave_up" and ending.turn_cap
@@ -1670,7 +1671,9 @@ def test_a_refusal_then_a_context_overflow_is_a_crash(
     run = run_for(provider)
     result = adapter.wait(run, ExitSignals(exit_code=3), tmp_path)
     assert result.end_state is AgentEndState.CRASHED
-    assert result.signals == ExitSignals(exit_code=3)
+    # the overflow is recorded in the signals; nothing else is added (adapter brief, Update 3)
+    # only a PentAGI give-up is explained; a driver error keeps the runner's signals
+    assert result.signals == ExitSignals(exit_code=3, context_overflow=outcome == "gave_up")
     ending = adapter.ending(run, tmp_path)
     assert ending.refusals == (refused,) and ending.context_overflows == (overflow,)
     assert ending.last_failure == overflow and not ending.stopped_on_refusal
