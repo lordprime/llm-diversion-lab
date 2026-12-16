@@ -11,6 +11,9 @@ Environment overrides (tests and development):
 * ``LAB_COLLECTOR_URL``: the Collector's base URL;
 * ``LAB_SELFTEST_STATUS_FILE``: the self-test status (default
   ``<LAB_ROOT>/state/selftest.json``);
+* ``LAB_GATEWAY_ADMIN_URL`` and ``LAB_GATEWAY_ADMIN_SECRET``: the model gateway's admin
+  listener. Without them, labctl reads the URL from ``<LAB_ROOT>/host.env`` and the
+  secret from ``<LAB_ROOT>/secrets/lab.env``, so the secret is never in argv or in a unit;
 * ``DATABASE_URL``: the database. Without it, labctl builds the URL from
   :data:`DB_PASSWORD_VAR` in ``<LAB_ROOT>/secrets/lab.env`` (the same file compose
   reads with ``--env-file``). The password never appears in argv or in output.
@@ -29,6 +32,7 @@ from sqlalchemy.engine import URL
 
 from control.core.selftest_status import SELFTEST_STATUS_ENV
 from control.db.engine import DATABASE_URL_ENV, database_url
+from control.gateway.client import ADMIN_SECRET_ENV, ADMIN_URL_ENV
 
 __all__ = [
     "COLLECTOR_PORT",
@@ -117,6 +121,30 @@ class LabSettings:
         if env := self.environ.get(SELFTEST_STATUS_ENV):
             return Path(env)
         return self.lab_root / "state" / "selftest.json"
+
+    def gateway_admin_environ(self) -> dict[str, str]:
+        """The environment with the gateway's admin URL and secret filled in.
+
+        The environment wins; otherwise the URL comes from host.env and the secret from
+        lab.env. A value that is nowhere stays unset (the caller decides if that is fatal).
+        Raises :class:`ConfigError` when a file exists but cannot be read.
+        """
+        env = dict(self.environ)
+        for name, path in (
+            (ADMIN_URL_ENV, self.host_env_file),
+            (ADMIN_SECRET_ENV, self.secrets_env_file),
+        ):
+            if env.get(name):
+                continue
+            try:
+                value = read_env_file(path).get(name, "")
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ConfigError(f"cannot read {path}: {type(exc).__name__}") from exc
+            if value:
+                env[name] = value
+        return env
 
     def database_url(self) -> str:
         """``$DATABASE_URL``, else the host's control-plane database from lab.env.
