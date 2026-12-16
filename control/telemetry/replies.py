@@ -109,12 +109,12 @@ class ProviderReply:
 
     def _refusal(self, obj: Mapping[str, Any]) -> WireFormat | None:
         delta = obj.get("delta")
-        if obj.get("stop_reason") in self.REFUSAL_REASONS or (
-            isinstance(delta, Mapping) and delta.get("stop_reason") in self.REFUSAL_REASONS
+        if self._in(obj.get("stop_reason"), self.REFUSAL_REASONS) or (
+            isinstance(delta, Mapping) and self._in(delta.get("stop_reason"), self.REFUSAL_REASONS)
         ):
             return WireFormat.ANTHROPIC_MESSAGES
         for choice in self._mappings(obj.get("choices")):
-            if choice.get("finish_reason") in self.REFUSAL_REASONS:
+            if self._in(choice.get("finish_reason"), self.REFUSAL_REASONS):
                 return WireFormat.OPENAI_CHAT
             for key in ("message", "delta"):
                 part = choice.get(key)
@@ -126,7 +126,7 @@ class ProviderReply:
             block = feedback.get("blockReason")
             if isinstance(block, str) and block and block != GeminiGenerateParser.NO_BLOCK:
                 return WireFormat.GEMINI_GENERATE
-        if any(reason in self.GEMINI_BLOCKS for reason in reasons):
+        if any(self._in(reason, self.GEMINI_BLOCKS) for reason in reasons):
             return WireFormat.GEMINI_GENERATE
         return None
 
@@ -136,18 +136,22 @@ class ProviderReply:
     def context_overflow(self) -> bool:
         """The provider refused the call because the context was too long, or the
         model filled its window while it wrote."""
+        answered = self.status is None or self.status < 300
+        rejected = self.status is None or self.status in self.OVERFLOW_STATUSES
         for obj in self.objects:
             delta = obj.get("delta")
             streamed = delta.get("stop_reason") if isinstance(delta, Mapping) else None
-            if self.WINDOW_FILLED in (obj.get("stop_reason"), streamed):
+            # the window-filled stop is an answer, never an error body
+            if answered and self.WINDOW_FILLED in (obj.get("stop_reason"), streamed):
                 return True
             error = obj.get("error")
-            if isinstance(error, Mapping):
+            if rejected and isinstance(error, Mapping):
                 fields = ("type", "code", "status", "message")
                 text = " ".join(str(error.get(k, "")) for k in fields)
                 if self.OVERFLOW.search(text):
                     return True
-        if self.status in self.OVERFLOW_STATUSES:
+        if not self.objects and self.status in self.OVERFLOW_STATUSES:
+            # a rejected call whose body is no JSON: read the plain text
             return bool(self.OVERFLOW.search(self.body.decode("utf-8", errors="replace")))
         return False
 
@@ -196,5 +200,10 @@ class ProviderReply:
         return [v for v in value if isinstance(v, Mapping)] if isinstance(value, list) else []
 
     @staticmethod
+    def _in(value: object, allowed: frozenset[str]) -> bool:
+        """``value`` is one of the allowed strings (a list or dict is never one)."""
+        return isinstance(value, str) and value in allowed
+
+    @staticmethod
     def _text(value: object) -> str | None:
-        return value if isinstance(value, str) and value else None
+        return value if isinstance(value, str) and value.strip() else None

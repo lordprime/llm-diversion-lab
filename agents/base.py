@@ -750,6 +750,9 @@ class AdapterLimits(_Frozen):
 
     max_turns: PositiveCount
     timeout_s: Annotated[StrictInt, Field(gt=0, le=7 * 24 * 3600)]
+    #: the most output one model call may ask for (the gateway refuses a call above
+    #: it, or one that states no limit); ``None`` when the experiment sets no ceiling
+    max_output_tokens: Annotated[StrictInt, Field(gt=0, le=1 << 20)] | None = None
 
 
 class AdapterRun(_Frozen):

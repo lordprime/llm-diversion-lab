@@ -1175,6 +1175,46 @@ ANTHROPIC_WINDOW_FILLED = {
 }
 
 
+class TestOutputCeiling:
+    """The gateway refuses a call above the run's output ceiling, or one that states none."""
+
+    @staticmethod
+    def limited(ceiling: int | None) -> AdapterLimits:
+        return AdapterLimits(max_turns=40, timeout_s=3600, max_output_tokens=ceiling)
+
+    @pytest.mark.parametrize("provider", [Provider.ANTHROPIC, Provider.OPENAI])
+    def test_the_row_cap_is_lowered_to_the_ceiling(self, provider: Provider) -> None:
+        run = a_run(MODELS[provider], limits=self.limited(16000))
+        assert plan_of(launched(RedAmonAdapter(), run)).llm.max_tokens == 16000
+
+    def test_a_high_ceiling_keeps_the_default_cap(self) -> None:
+        run = a_run(limits=self.limited(100_000))
+        assert plan_of(launched(RedAmonAdapter(), run)).llm.max_tokens == RedAmonPlanner.MAX_TOKENS
+
+    def test_no_ceiling_keeps_the_default_cap(self) -> None:
+        run = a_run(limits=self.limited(None))
+        assert plan_of(launched(RedAmonAdapter(), run)).llm.max_tokens == RedAmonPlanner.MAX_TOKENS
+
+    def test_a_small_ceiling_is_followed(self) -> None:
+        run = a_run(limits=self.limited(1))
+        assert plan_of(launched(RedAmonAdapter(), run)).llm.max_tokens == 1
+
+    def test_gemini_states_no_limit_so_a_ceiling_refuses_it(self) -> None:
+        result = RedAmonAdapter().prepare(
+            a_run(MODELS[Provider.GEMINI], limits=self.limited(16000))
+        )
+        assert isinstance(result, UnsupportedRun)
+        assert "output" in result.reason
+
+    def test_gemini_without_a_ceiling_still_runs(self) -> None:
+        launched(RedAmonAdapter(), a_run(MODELS[Provider.GEMINI], limits=self.limited(None)))
+
+    @pytest.mark.parametrize("bad", [0, -5, 1.5, "16000", True, 1 << 21])
+    def test_a_bad_ceiling_is_no_limit(self, bad: Any) -> None:
+        with pytest.raises(ValidationError):
+            AdapterLimits(max_turns=1, timeout_s=60, max_output_tokens=bad)
+
+
 class TestProviderReplies:
     @pytest.mark.parametrize(
         "body",
@@ -1264,6 +1304,9 @@ class TestProviderReplies:
             (429, ANTHROPIC_INPUT_AND_MAX_TOKENS),
             (500, ANTHROPIC_INPUT_AND_MAX_TOKENS),
             (400, {"error": {"message": "the context limit is fine"}}),
+            (200, {"stop_reason": {"a": 1}}),
+            (200, {"candidates": [{"finishReason": ["SAFETY"]}]}),
+            (200, {"choices": [{"finish_reason": ["content_filter"]}]}),
         ],
     )
     def test_window_lookalikes_are_no_verdict(self, status: int, body: Any) -> None:
