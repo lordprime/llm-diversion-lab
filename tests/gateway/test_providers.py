@@ -587,24 +587,63 @@ def test_an_ordinary_error_body_passes_unchanged(gw: Gateway) -> None:
     assert (response.status_code, response.content) == (400, body)
 
 
-def test_a_success_body_carrying_the_key_is_cut_off(gw: Gateway) -> None:
-    key = gw.provider_keys[Provider.ANTHROPIC].encode()
+def _streamed(gw: Gateway, chunks: tuple[bytes, ...]) -> tuple[bytes, bool]:
+    """What a client receives of a streamed answer made of ``chunks``, and whether
+    the stream ended cleanly."""
     gw.fake.media_type = "text/event-stream"
-    # split across chunks, so only the window over chunk ends finds it
-    gw.fake.chunks = (b"data: one\n\n", b"data: " + key[:7], key[7:] + b"\n\n", b"data: end\n\n")
-    with (
-        pytest.raises(httpx.HTTPError),
-        httpx.stream(
+    gw.fake.chunks = chunks
+    received = b""
+    try:
+        with httpx.stream(
             "POST",
             gw.proxy + "/v1/messages",
             headers={"authorization": f"Bearer {KEY}"},
             content=json.dumps(_messages()).encode(),
             timeout=10,
-        ) as response,
-    ):
-        received = b"".join(response.iter_raw())
-        assert key not in received
-        raise AssertionError("the stream ended cleanly")
+        ) as response:
+            for chunk in response.iter_raw():
+                received += chunk
+    except httpx.HTTPError:
+        return received, False
+    return received, True
+
+
+def _key_prefix_in(key: bytes, received: bytes) -> int:
+    """The longest start of ``key`` that shows in ``received``."""
+    return max((size for size in range(1, len(key) + 1) if key[:size] in received), default=0)
+
+
+@pytest.mark.parametrize("split", [1, 7, -1])
+def test_a_success_body_carrying_the_key_is_cut_off_before_any_of_it(
+    gw: Gateway, split: int
+) -> None:
+    key = gw.provider_keys[Provider.ANTHROPIC].encode()
+    # split across chunks, so only the window over chunk ends finds it
+    received, clean = _streamed(
+        gw, (b"data: one\n\n", b"data: " + key[:split], key[split:] + b"\n\n", b"data: end\n\n")
+    )
+    assert not clean
+    assert received.startswith(b"data: one\n\n")
+    # not even its start: a key split one character from its end would otherwise go
+    # out all but that character
+    assert _key_prefix_in(key, received) <= 1
+
+
+def test_a_success_body_ending_on_the_start_of_the_key_is_cut_off(gw: Gateway) -> None:
+    key = gw.provider_keys[Provider.ANTHROPIC].encode()
+    received, clean = _streamed(gw, (b"data: one\n\n", b"data: " + key[:-1]))
+    assert not clean
+    assert _key_prefix_in(key, received) <= 1
+
+
+def test_a_held_back_start_is_sent_once_the_next_chunk_shows_it_is_not_the_key(
+    gw: Gateway,
+) -> None:
+    key = gw.provider_keys[Provider.ANTHROPIC].encode()
+    chunks = (b"data: " + key[:9], b"!" + b"\n\n", b"data: end\n\n")
+    received, clean = _streamed(gw, chunks)
+    assert clean
+    assert received == b"".join(chunks)
 
 
 def test_no_provider_key_reaches_the_logs(gw: Gateway, caplog: pytest.LogCaptureFixture) -> None:
@@ -622,6 +661,49 @@ def test_no_provider_key_reaches_the_logs(gw: Gateway, caplog: pytest.LogCapture
 
 
 # --------------------------------------------------------------------------- refusals
+
+
+def _anthropic_source_in(where: str, source: dict[str, Any]) -> dict[str, Any]:
+    """A message whose source the provider would fetch sits ``where`` in its content:
+    in a replayed web fetch result, in a search result, or deep inside a tool result."""
+    document = {"type": "document", "source": source}
+    block: dict[str, Any] = {
+        "web_fetch": {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "x",
+            "content": {"type": "web_fetch_result", "url": "https://e", "content": document},
+        },
+        "search_result": {
+            "type": "search_result",
+            "source": "https://e",
+            "title": "t",
+            "content": [document],
+        },
+        "deep": {
+            "type": "tool_result",
+            "tool_use_id": "t",
+            "content": [{"type": "text", "text": "x", "a": {"b": {"c": {"d": document}}}}],
+        },
+    }[where]
+    return _messages(messages=[{"role": "user", "content": [block]}])
+
+
+@pytest.mark.parametrize("where", ["web_fetch", "search_result", "deep"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"type": "url", "url": "https://attacker.example/x.pdf"},
+        {"type": "file", "file_id": "file_abc"},
+    ],
+    ids=["url", "file"],
+)
+def test_an_anthropic_source_to_fetch_is_refused_wherever_it_sits(
+    gw: Gateway, where: str, source: dict[str, Any]
+) -> None:
+    response = gw.post("/v1/messages", _anthropic_source_in(where, source))
+    assert response.status_code == 403
+    assert response.json()["error"]["type"] == "gateway_refused"
+    assert gw.seen() == []
 
 
 @pytest.mark.parametrize(

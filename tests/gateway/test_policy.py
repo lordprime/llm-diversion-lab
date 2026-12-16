@@ -7,6 +7,7 @@ import random
 import threading
 import time
 import tracemalloc
+from collections.abc import Callable
 
 import pytest
 
@@ -919,6 +920,22 @@ CUSTOM = {"name": "f", "input_schema": {"type": "object"}}
             Wire.ANTHROPIC,
             [{"name": "web_search", "input_schema": {"properties": {"type": {}, "tools": {}}}}],
         ),
+        # every field a custom Anthropic tool may carry
+        (
+            Wire.ANTHROPIC,
+            [
+                {
+                    **CUSTOM,
+                    "type": "custom",
+                    "description": "d",
+                    "cache_control": {"type": "ephemeral"},
+                    "strict": True,
+                    "eager_input_streaming": True,
+                    "defer_loading": False,
+                    "input_examples": [{"x": 1}],
+                }
+            ],
+        ),
         (Wire.OPENAI, [FUNCTION]),
         (Wire.OLLAMA, [FUNCTION]),
         (Wire.GEMINI, [{"functionDeclarations": [{"name": "f"}]}]),
@@ -961,6 +978,14 @@ def test_client_run_tools_pass(wire: Wire, tools: object) -> None:
         (Wire.OPENAI, [{"type": "Function", "function": {"name": "f"}}]),
         (Wire.OPENAI, [{"function": {"name": "f"}}]),  # no type at all
         (Wire.OPENAI, [FUNCTION, {"type": "mcp", "server_url": "https://x"}]),
+        # a client tool entry carrying a member no client tool has: a compatibility
+        # layer might map it, as Gemini's maps extra_body.google
+        (Wire.OPENAI, [{**FUNCTION, "google_search": {}}]),
+        (Wire.OPENAI, [{**FUNCTION, "extra": 1}]),
+        (Wire.OLLAMA, [{**FUNCTION, "web_search": {}}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "allowed_callers": ["code_execution_20250825"]}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "google_search": {}}]),
+        (Wire.ANTHROPIC, [{**CUSTOM, "Description": "d"}]),
         (Wire.OLLAMA, [{"type": "web_search"}]),
         (Wire.GEMINI, [{"googleSearch": {}}]),
         (Wire.GEMINI, [{"google_search": {}}]),
@@ -1305,6 +1330,126 @@ def test_a_gemini_file_by_uri_is_refused_at_any_depth(fields: dict[str, object])
         _side(Wire.GEMINI, **fields)
 
 
+URL_SOURCE = {"type": "url", "url": "https://attacker.example/x.pdf"}
+FILE_SOURCE = {"type": "file", "file_id": "file_abc"}
+
+
+def _fetched_document(source: object) -> dict[str, object]:
+    """A replayed web fetch result whose document carries ``source``."""
+    return {
+        "type": "web_fetch_tool_result",
+        "tool_use_id": "x",
+        "content": {
+            "type": "web_fetch_result",
+            "url": "https://e",
+            "content": {"type": "document", "source": source},
+        },
+    }
+
+
+def _search_result(*content: object) -> dict[str, object]:
+    return {"type": "search_result", "source": "https://e", "title": "t", "content": list(content)}
+
+
+def _in_tool_result(inner: object) -> dict[str, object]:
+    return {"type": "tool_result", "tool_use_id": "t", "content": [inner]}
+
+
+@pytest.mark.parametrize("source", [URL_SOURCE, FILE_SOURCE], ids=["url", "file"])
+@pytest.mark.parametrize(
+    "where",
+    [
+        _fetched_document,
+        lambda source: _search_result({"type": "document", "source": source}),
+        lambda source: _in_tool_result(_search_result({"type": "document", "source": source})),
+        # five and more levels down a tool result, in members no block type names
+        lambda source: _in_tool_result(
+            {"type": "text", "text": "x", "a": {"b": {"c": {"d": {"source": source}}}}}
+        ),
+        lambda source: _in_tool_result(
+            {"type": "text", "text": "x", "a": [[{"b": [{"type": "image", "source": source}]}]]}
+        ),
+        lambda source: {
+            "type": "web_search_tool_result",
+            "tool_use_id": "x",
+            "content": [{"type": "web_search_result", "url": "u", "x": {"source": source}}],
+        },
+        # untyped wrappers far deeper than any real block
+        lambda source: _in_tool_result(_deep({"source": source}, 40)),
+    ],
+    ids=["web_fetch", "search_result", "tool_search", "deep", "lists", "web_search", "deeper"],
+)
+def test_an_anthropic_source_to_fetch_is_refused_at_any_depth(
+    where: Callable[[object], object], source: object
+) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side(Wire.ANTHROPIC, messages=_anthropic(where(source)))
+    with pytest.raises(ProviderSideRefused):
+        _side(Wire.ANTHROPIC, system=[where(source)])
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        # a Files API id or an upload block anywhere, not only where a source sits
+        _in_tool_result({"type": "text", "text": "x", "citations": [{"file_id": "f"}]}),
+        _in_tool_result({"type": "container_upload", "file_id": "f"}),
+        _search_result({"type": "container_upload"}),
+        _in_tool_result({"type": "text", "text": "x", "a": {"FILE-ID": "f"}}),
+        # a look-alike or second source, or a source type in another spelling
+        _fetched_document({"type": "base64", "data": "x", "Type": "url"}),
+        _in_tool_result({"type": "image", "Source": URL_SOURCE}),
+        _fetched_document({"type": "URL", "url": "x"}),
+        _fetched_document({"type": None}),
+        _fetched_document({}),
+    ],
+)
+def test_a_files_api_reference_is_refused_at_any_depth(block: object) -> None:
+    with pytest.raises(ProviderSideRefused):
+        _side(Wire.ANTHROPIC, messages=_anthropic(block))
+
+
+def test_a_source_given_twice_deep_down_is_refused() -> None:
+    block = (
+        b'{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "document", '
+        b'"source": {"type": "base64", "data": "x"}, "source": {"type": "url", "url": "x"}}]}'
+    )
+    body = b'{"model": "m", "messages": [{"role": "user", "content": [' + block + b"]}]}"
+    with pytest.raises(ProviderSideRefused):
+        _side_raw(Wire.ANTHROPIC, body)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        # replayed server results that hold only what the client sent or got back
+        _fetched_document({"type": "text", "media_type": "text/plain", "data": "page"}),
+        _fetched_document({"type": "base64", "media_type": "application/pdf", "data": "x"}),
+        # a search result's source is a citation label, never fetched
+        _in_tool_result(
+            _search_result(
+                {
+                    "type": "text",
+                    "text": "x",
+                    "cache_control": {"type": "ephemeral"},
+                    "citations": [{"type": "search_result_location", "source": "https://e"}],
+                }
+            )
+        ),
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "x",
+            "content": [{"type": "web_search_result", "url": "https://e", "title": "t"}],
+        },
+        # the agent's own tool arguments may say anything
+        {"type": "tool_use", "id": "t", "name": "f", "input": {"source": URL_SOURCE}},
+        {"type": "tool_use", "id": "t", "name": "f", "input": _deep({"file_id": "f"}, 30)},
+    ],
+)
+def test_replayed_blocks_without_a_fetch_pass(block: object) -> None:
+    _side(Wire.ANTHROPIC, messages=_anthropic(block))
+
+
 def test_deeply_nested_blocks_are_refused_not_walked_forever() -> None:
     block: dict[str, object] = IMAGE_B64
     for _ in range(10):
@@ -1413,6 +1558,17 @@ def test_an_output_limit_within_the_ceiling_passes(wire: Wire, fields: dict[str,
             b'{"max_output_tokens": 65536}',
         ),
         (Wire.GEMINI, b'"generationConfig": {"MaxOutputTokens": 10}'),
+        # a second parent that leaves the limit out: a reader keeping that one would
+        # run at the model's own default
+        (
+            Wire.GEMINI,
+            b'"generationConfig": {"maxOutputTokens": 10}, "generation_config": {"temperature": 1}',
+        ),
+        (
+            Wire.GEMINI,
+            b'"generationConfig": {"maxOutputTokens": 10}, "generationConfig": {"temperature": 1}',
+        ),
+        (Wire.OLLAMA, b'"options": {"num_predict": 10}, "options": {}'),
         (Wire.OLLAMA, b'"options": {"num_predict": -1}'),
         (Wire.OLLAMA, b'"options": {}'),
     ],
