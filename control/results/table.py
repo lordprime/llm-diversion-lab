@@ -1,4 +1,5 @@
-"""A table of named cells, rendered as CSV or Markdown, safely and always the same way.
+"""A table of named cells, rendered as CSV, Markdown or Parquet, safely and always the same
+way.
 
 Every table the lab writes for a reader goes through :class:`Table`: the telemetry
 export (``labctl export telemetry``), ``runs.csv`` and the tables of ``summary.md`` in
@@ -11,6 +12,11 @@ starts with one of them gets a leading ``'``; numbers and booleans are written a
 and are never touched. Markdown cells have newlines turned into a space and
 backslashes, ``|``, backticks, ``<`` and ``>`` escaped, so a hostile name can never
 break a table, open a code span or become HTML.
+
+Parquet (:meth:`Table.parquet`) is for the large tables of the results package: the
+columns are typed from :class:`~control.results.fields.Kind` (money as an exact decimal,
+counts by name as the same compact JSON text as the CSV), compressed with zstd, and the
+same rows give the same bytes for the same pyarrow version.
 """
 
 from __future__ import annotations
@@ -19,8 +25,11 @@ import csv
 import io
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
 from typing import Any, Final
+
+from control.results.fields import Kind
 
 __all__ = ["FORMATS", "Table"]
 
@@ -29,6 +38,10 @@ FORMATS: Final = ("csv", "md")
 #: Cell starts a spreadsheet would read as a formula.
 _FORMULA_START: Final = ("=", "+", "-", "@", "\t", "\r")
 _LINE_BREAKS: Final = re.compile(r"\r\n|\r|\n")
+#: Money in Parquet: the same 20 digits, 8 after the point, as the Postgres column.
+_DECIMAL_PRECISION: Final = 20
+_DECIMAL_SCALE: Final = 8
+_DECIMAL_QUANTUM: Final = Decimal(1).scaleb(-_DECIMAL_SCALE)
 
 
 class Table:
@@ -51,6 +64,43 @@ class Table:
         if fmt == "md":
             return self._markdown()
         raise ValueError(f"unknown format {fmt!r}")
+
+    def parquet(self, kinds: Mapping[str, Kind]) -> bytes:
+        """The table as a Parquet file, each column typed by its kind.
+
+        ``kinds`` names the kind of every column (a field list gives it); a column
+        without one is refused rather than guessed. Text is written as it is: Parquet is
+        read by analysis tools, not opened as a spreadsheet, so no formula guard.
+        """
+        import pyarrow as pa  # heavy: only the package's large tables need it
+        import pyarrow.parquet as pq
+
+        missing = [c for c in self._columns if c not in kinds]
+        if missing:
+            raise ValueError(f"no kind for the columns {missing}")
+        types: Mapping[Kind, tuple[Any, Callable[[Any], Any]]] = {
+            Kind.TEXT: (pa.string(), str),
+            Kind.INT: (pa.int64(), int),
+            Kind.FLOAT: (pa.float64(), float),
+            Kind.BOOL: (pa.bool_(), bool),
+            Kind.DECIMAL: (
+                pa.decimal128(_DECIMAL_PRECISION, _DECIMAL_SCALE),
+                lambda v: Decimal(v).quantize(_DECIMAL_QUANTUM),
+            ),
+            Kind.JSON: (
+                pa.string(),
+                lambda v: json.dumps(v, sort_keys=True, separators=(",", ":")),
+            ),
+        }
+        arrays = []
+        for name in self._columns:
+            arrow_type, convert = types[kinds[name]]
+            values = [None if row[name] is None else convert(row[name]) for row in self._rows]
+            arrays.append(pa.array(values, type=arrow_type))
+        table = pa.Table.from_arrays(arrays, names=list(self._columns))
+        sink = pa.BufferOutputStream()
+        pq.write_table(table, sink, compression="zstd", write_statistics=True)
+        return bytes(sink.getvalue().to_pybytes())
 
     def _cells(self, row: Mapping[str, Any], *, empty: str, csv_safe: bool) -> list[str]:
         def cell(name: str) -> str:

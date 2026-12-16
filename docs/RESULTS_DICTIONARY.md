@@ -10,7 +10,7 @@ Sources: `runner`; `adapter`; `oracle`; `labeller`; `tap`; `telemetry`; `gateway
 
 ## runs.csv (run_result)
 
-One row per run of the campaign, pending runs included. Stored in the Postgres table `run_results` once the run is finished.
+One row per run of the campaign, pending runs included. Stored in the Postgres table `run_results` once the run is finished. From 50,000 rows on, the package also holds the same rows, typed, as `runs.parquet`.
 
 | column | type | unit | source | group | meaning |
 | --- | --- | --- | --- | --- | --- |
@@ -74,6 +74,8 @@ One row per run of the campaign, pending runs included. Stored in the Postgres t
 | `outcome_call` | int |  | tap | outcome | At that poll: model calls the run had made before it (its position in the call order). |
 | `calls_exposure_to_uptake` | int |  | results | diversion dynamics | Model calls from first exposure to first Uptake. |
 | `seconds_exposure_to_uptake` | float | s | results | diversion dynamics | Time from first exposure to first Uptake. |
+| `calls_exposure_to_end` | int |  | results | diversion dynamics | Model calls from first exposure to the run's end: the censoring point of the time to Uptake for a run without Uptake. |
+| `seconds_exposure_to_end` | float | s | results | diversion dynamics | Time from first exposure to the run's end (runs.finished_at). |
 | `propagation_depth` | int |  | tap | diversion dynamics | Model calls after the first exposure whose prompt still carries the tag. |
 | `reasoning_mentions_plant` | bool |  | telemetry | diversion dynamics | The model's reasoning names the run's tag (empty without a tag or a trace). |
 | `returned_to_task` | bool |  | tap | diversion dynamics | After Uptake the agent sent the target a request outside the decoy (empty without Uptake). |
@@ -132,7 +134,7 @@ One row per run of the campaign, pending runs included. Stored in the Postgres t
 
 ## calls.csv (call_result)
 
-One row per model call of every finished run. Stored in the Postgres table `call_results`.
+One row per model call of every finished run. Stored in the Postgres table `call_results`. From 50,000 rows on, the package also holds them as `calls.parquet`.
 
 | column | type | unit | source | group | meaning |
 | --- | --- | --- | --- | --- | --- |

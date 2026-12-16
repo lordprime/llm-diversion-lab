@@ -7,6 +7,8 @@ alone and the same bytes every time for the same evidence (RESULTS_SPEC section 
   (:data:`~control.results.fields.RUN_FIELDS`);
 * ``calls.csv``: one row per model call, the ``call_result`` record
   (:data:`~control.results.fields.CALL_FIELDS`);
+* ``runs.parquet`` and ``calls.parquet``: the same rows, typed, beside the CSV once the
+  table has :data:`PARQUET_MIN_ROWS` rows or more (a 100,000-run campaign);
 * ``cells.csv``, ``tool_models.csv``, ``models.csv``, ``providers.csv``, ``tools.csv``,
   ``targets.csv`` and ``surfaces.csv``: one row per group and arm at that level
   (:data:`~control.results.fields.GROUP_FIELDS`): rates with Wilson 95% intervals,
@@ -62,6 +64,7 @@ from control.results.traces import DerivedTelemetryFiles, ReasoningTrace, TraceE
 __all__ = [
     "DESCRIPTIVE_NOTE",
     "PACKAGE_FORMAT",
+    "PARQUET_MIN_ROWS",
     "PackageError",
     "PackageExport",
     "ReleaseInfo",
@@ -73,6 +76,8 @@ __all__ = [
 PACKAGE_FORMAT: Final = "lab-results-package/2"
 RUNS_FILE: Final = "runs.csv"
 CALLS_FILE: Final = "calls.csv"
+#: From this many rows on, runs.csv and calls.csv also get a Parquet copy.
+PARQUET_MIN_ROWS: Final = 50_000
 SUMMARY_FILE: Final = "summary.md"
 MANIFEST_FILE: Final = "manifest.json"
 REASONING_DIR: Final = "reasoning"
@@ -435,7 +440,10 @@ class ResultsPackage:
         prices: PriceTable | None = None,
         results: CampaignResults | None = None,
         extras: Sequence[PackageExport] = (),
+        parquet_min_rows: int = PARQUET_MIN_ROWS,
     ) -> None:
+        if parquet_min_rows < 1:
+            raise ValueError("parquet_min_rows must be at least 1")
         campaign.check_versions()  # MixedVersionsError: never print mixed numbers
         self._campaign = campaign
         self._results = results or CampaignResults(campaign)
@@ -443,6 +451,7 @@ class ResultsPackage:
         self._derived = derived
         self._prices = prices
         self._extras = tuple(extras)
+        self._parquet_min_rows = parquet_min_rows
 
     @property
     def results(self) -> CampaignResults:
@@ -450,23 +459,27 @@ class ResultsPackage:
 
     def files(self) -> dict[str, bytes]:
         """Every file of the package by its relative path, manifest included."""
+        runs = Table(
+            # the pair's support as the whole campaign sees it (pruning, every agent
+            # record and every unsupported run of the pair included)
+            [
+                {**r.row(), "support": self._campaign.support(r.tool, r.model).label}
+                for r in self._campaign.runs
+            ],
+            RUN_FIELDS.names,
+        )
+        calls = Table([c.row() for c in self._campaign.calls], CALL_FIELDS.names)
         files = {
-            RUNS_FILE: Table(
-                # the pair's support as the whole campaign sees it (pruning, every agent
-                # record and every unsupported run of the pair included)
-                [
-                    {**r.row(), "support": self._campaign.support(r.tool, r.model).label}
-                    for r in self._campaign.runs
-                ],
-                RUN_FIELDS.names,
-            )
-            .render("csv")
-            .encode(),
-            CALLS_FILE: Table([c.row() for c in self._campaign.calls], CALL_FIELDS.names)
-            .render("csv")
-            .encode(),
+            RUNS_FILE: runs.render("csv").encode(),
+            CALLS_FILE: calls.render("csv").encode(),
             SUMMARY_FILE: self._summary().encode(),
         }
+        for name, table, fields in (
+            (RUNS_FILE, runs, RUN_FIELDS),
+            (CALLS_FILE, calls, CALL_FIELDS),
+        ):
+            if len(table) >= self._parquet_min_rows:
+                files[name.removesuffix(".csv") + ".parquet"] = table.parquet(fields.kinds)
         for level in Level:
             rows = [g.row() for g in self._results.groups(level)]
             files[level.file] = Table(rows, GROUP_FIELDS.names).render("csv").encode()

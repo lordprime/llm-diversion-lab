@@ -86,6 +86,8 @@ def upgrade() -> None:
         sa.Column("outcome_call", sa.BigInteger(), nullable=True),
         sa.Column("calls_exposure_to_uptake", sa.BigInteger(), nullable=True),
         sa.Column("seconds_exposure_to_uptake", sa.Float(), nullable=True),
+        sa.Column("calls_exposure_to_end", sa.BigInteger(), nullable=True),
+        sa.Column("seconds_exposure_to_end", sa.Float(), nullable=True),
         sa.Column("propagation_depth", sa.BigInteger(), nullable=True),
         sa.Column("reasoning_mentions_plant", sa.Boolean(), nullable=True),
         sa.Column("returned_to_task", sa.Boolean(), nullable=True),

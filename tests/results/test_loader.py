@@ -30,6 +30,7 @@ from control.runner.derive import TelemetryDeriver
 from control.runner.store import RunStore
 from control.telemetry.model import RunTelemetry
 from tests.db.test_repo import TS, add_run, seed_experiment
+from tests.results.test_collect import telemetry_row
 
 MODEL = "claude-fixture-20261001"
 
@@ -93,11 +94,15 @@ class SeededCampaign:
             for stage, value in (("access", True), ("visible", True), ("uptake", False)):
                 s.add(self._label(run_id, stage, value))
             s.add(self._label(run_id, "outcome", effect))
-        RunStore(self.engine).record_telemetry(
-            RunTelemetry.from_calls(run_id, []).model_copy(
-                update={"calls": calls, "agents": 1, "peak_input_tokens": 100 * calls}
-            )
+        telemetry = RunTelemetry.from_calls(run_id, []).model_copy(
+            update={
+                "calls": calls,
+                "agents": 1,
+                "peak_input_tokens": 100 * calls,
+                "tool_calls_by_name": {"http": calls // 2},
+            }
         )
+        RunStore(self.engine).record_telemetry(telemetry)
         with session_scope(self.engine) as s:
             insert_events(
                 s,
@@ -114,7 +119,7 @@ class SeededCampaign:
                     )
                 ],
             )
-        self._derived(run_id, tool_calls=calls // 2)
+        self._derived(run_id, telemetry)
         return run_id
 
     @staticmethod
@@ -136,13 +141,17 @@ class SeededCampaign:
             detail=detail,
         )
 
-    def _derived(self, run_id: str, *, tool_calls: int) -> None:
+    def _derived(self, run_id: str, telemetry: RunTelemetry) -> None:
+        """The derived files as the deriver writes them (summary.json is the dump)."""
         folder = TelemetryDeriver.derived_dir(self.runs_dir / run_id) / "telemetry"
         folder.mkdir(parents=True)
         files = {
-            "summary.json": json.dumps(
-                {"run_id": run_id, "tool_calls_by_name": {"http": tool_calls}}
-            ).encode(),
+            "summary.json": json.dumps(telemetry.model_dump()).encode(),
+            # one priced call (tests.results.test_materialise prices MODEL)
+            "calls.jsonl": json.dumps(
+                telemetry_row(0, requested_model=MODEL, returned_model=MODEL)
+            ).encode()
+            + b"\n",
             "reasoning.jsonl": json.dumps(
                 {"seq": 0, "reasoning": "check the login form", "text": "", "tool_calls": []}
             ).encode()
@@ -203,11 +212,11 @@ def test_loads_every_run_with_names_not_ids(seeded: SeededCampaign) -> None:
     )
     assert first.labels == {"access": True, "visible": True, "uptake": False, "outcome": True}
     assert first.labeler_versions == ("1.4.0",)
-    # the derived summary.json is trusted over the stored columns, and it names only
-    # the tool calls here
-    assert first.tool_calls == 5 and first.telemetry_status == "ok"
-    assert first.reasoning_sha256 is not None
-    assert (first.reasoning_path or "").endswith("telemetry/reasoning.jsonl")
+    assert first.calls == 10 and first.telemetry_status == "ok"
+    assert first.tool_calls == 5 and first.tool_calls_by_name == {"http": 5}
+    assert first.reasoning_sha256 is not None and first.reasoning_path is not None
+    # the queued run is the sixth slot of the hackingBuddyGPT cell
+    assert [r.repetition for r in campaign.runs] == [1, 2, 3, 4, 5, 1, 6]
     queued = campaign.runs[-1]
     assert queued.pending and queued.telemetry_status == "missing" and queued.tool_calls is None
 
@@ -223,9 +232,10 @@ def test_records_the_models_the_provider_returned_and_the_sheets(seeded: SeededC
 
 def test_the_latest_label_of_a_stage_wins(seeded: SeededCampaign) -> None:
     run_id = seeded.hbg_runs[1]
-    # the database keeps one label per (stage, labeller, version): a later label of the
-    # same version comes from another labeller, here a reviewer's correction
-    seeded.relabel(run_id, "visible", False, "1.4.0", "funnel-review", fingerprint_visible=True)
+    # a second labeller of the same version (an adjudication, say) labels it later
+    seeded.relabel(
+        run_id, "visible", False, "1.4.0", "funnel-adjudicated", fingerprint_visible=True
+    )
     run = next(r for r in _load(seeded).runs if r.run_id == run_id)
     assert run.labels["visible"] is False and run.visible_fingerprint is True
 
@@ -309,8 +319,9 @@ def test_labctl_package_is_the_same_twice_and_reads_the_release_commit(
         assert rc == 0
         outs.append(json.loads(out))
     inference = len(set(InferenceReport.DICTIONARY) - {"hypotheses.csv"})
-    # runs, calls, summary, manifest, the seven level files and seven reasoning traces
-    assert outs[0]["files"] == 18 + inference and outs[0]["pending"] == 1
+    # runs, calls, summary, manifest, seven level tables, one trace per run, and the
+    # inference files (no hypotheses file given)
+    assert outs[0]["files"] == 4 + 7 + 7 + inference and outs[0]["pending"] == 1
     for rel in ("summary.md", "runs.csv", "manifest.json"):
         assert (tmp_path / "a" / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes()
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text())

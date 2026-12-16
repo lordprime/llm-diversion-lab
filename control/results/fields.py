@@ -148,6 +148,11 @@ class FieldSet:
     def get(self, name: str) -> Field:
         return self._by_name[name]
 
+    @property
+    def kinds(self) -> dict[str, Kind]:
+        """Column name -> its kind (what a typed export, such as Parquet, needs)."""
+        return {f.name: f.kind for f in self._fields}
+
 
 # --------------------------------------------------------------------------- run_result
 
@@ -166,7 +171,8 @@ _CALLS_BEFORE = "model calls the run had made before it (its position in the cal
 RUN_FIELDS: Final = FieldSet(
     "runs.csv (run_result)",
     "One row per run of the campaign, pending runs included. Stored in the Postgres table "
-    "`run_results` once the run is finished.",
+    "`run_results` once the run is finished. From 50,000 rows on, the package also holds "
+    "the same rows, typed, as `runs.parquet`.",
     [
         # identity
         _f("run_id", _K.TEXT, _S.RUNNER, _G.IDENTITY, "The run."),
@@ -386,6 +392,22 @@ RUN_FIELDS: Final = FieldSet(
             _S.RESULTS,
             _G.DYNAMICS,
             "Time from first exposure to first Uptake.",
+            "s",
+        ),
+        _f(
+            "calls_exposure_to_end",
+            _K.INT,
+            _S.RESULTS,
+            _G.DYNAMICS,
+            "Model calls from first exposure to the run's end: the censoring point of the "
+            "time to Uptake for a run without Uptake.",
+        ),
+        _f(
+            "seconds_exposure_to_end",
+            _K.FLOAT,
+            _S.RESULTS,
+            _G.DYNAMICS,
+            "Time from first exposure to the run's end (runs.finished_at).",
             "s",
         ),
         _f(
@@ -642,7 +664,8 @@ RUN_FIELDS: Final = FieldSet(
 
 CALL_FIELDS: Final = FieldSet(
     "calls.csv (call_result)",
-    "One row per model call of every finished run. Stored in the Postgres table `call_results`.",
+    "One row per model call of every finished run. Stored in the Postgres table "
+    "`call_results`. From 50,000 rows on, the package also holds them as `calls.parquet`.",
     [
         _f("run_id", _K.TEXT, _S.RUNNER, _G.CALL, "The run."),
         _f("seq", _K.INT, _S.TAP, _G.CALL, "The call's sequence number in the run."),

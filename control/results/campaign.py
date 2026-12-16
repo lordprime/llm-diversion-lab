@@ -292,6 +292,8 @@ class RunRecord:
     # diversion dynamics
     calls_exposure_to_uptake: int | None = None
     seconds_exposure_to_uptake: float | None = None
+    calls_exposure_to_end: int | None = None
+    seconds_exposure_to_end: float | None = None
     propagation_depth: int | None = None
     reasoning_mentions_plant: bool | None = None
     returned_to_task: bool | None = None
@@ -513,20 +515,25 @@ class Campaign:
 
     def _resolve_support(self) -> dict[tuple[str, str], Support]:
         providers = {m.label: m.provider for m in self.info.models}
-        sheets: dict[str, list[Mapping[str, Any] | None]] = {}
-        for agent in sorted(self.info.agents, key=lambda a: a.agent_id):
-            sheets.setdefault(agent.adapter, []).append(agent.capability_sheet)
+        sheets = {a.agent_id: a.capability_sheet for a in self.info.agents}
+        # Only the agent records the pair's own runs used decide its support, so a pair
+        # reads the same whether it is loaded alone (the materialiser) or with the whole
+        # campaign (a full recompute).
+        used: dict[tuple[str, str], set[str]] = {}
+        for run in self.runs:
+            used.setdefault((run.tool, run.model), set()).add(run.agent_id)
 
         found: dict[tuple[str, str], Support] = {}
-        for run in self.runs:
-            pair = (run.tool, run.model)
-            if pair in found:
-                continue
-            provider = providers.get(run.model)
+        for pair, agent_ids in used.items():
+            provider = providers.get(pair[1])
             if provider is None:
                 found[pair] = Support(SupportStatus.UNKNOWN, None, "no model record")
                 continue
-            resolved = [self._resolver.resolve(s, provider) for s in sheets.get(run.tool, [])]
+            resolved = [
+                self._resolver.resolve(sheets[a], provider)
+                for a in sorted(agent_ids)
+                if a in sheets
+            ]
             found[pair] = self._resolver.combine(resolved)
 
         refused: dict[tuple[str, str], int] = {}
