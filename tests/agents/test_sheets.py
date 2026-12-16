@@ -146,13 +146,11 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         "webapp_api_usage_check": "API_USAGE_CHECK_ENABLED=false",
         "workspace_url_import": "WORKSPACE_URL_IMPORT_ENABLED=false",
     },
+    # every PentestGPT channel is resolved; tests/agents/test_pentestgpt.py pins each setting
     "pentestgpt": {
-        "hosted_anthropic_api": "ANTHROPIC_BASE_URL=<tap>",
-        "nonessential_traffic": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-        "codex_backend": "--backend claude",
-        "ccr_local_mode": "PENTESTGPT_AUTH_MODE is never local",
-        "webfetch_anthropic_hosts": None,
-        "hosted_web_search": None,
+        name: channel.setting
+        for name, channel in CapabilitySheet.for_framework("pentestgpt").side_channels.items()
+        if channel.status is ChannelStatus.DISABLED
     },
     "hackingbuddygpt": {
         "rag_openai_embeddings": (
@@ -271,8 +269,6 @@ CANDIDATES = {
     ("pentagi", "image_selection"): "DOCKER_IMAGE_SELECTION_MODE=fixed",
     ("strix", "update_check"): "STRIX_NO_UPDATE_CHECK=1",
     ("strix", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
-    ("pentestgpt", "webfetch_anthropic_hosts"): "disallowed_tools=[WebSearch, WebFetch]",
-    ("pentestgpt", "hosted_web_search"): "disallowed_tools=[WebSearch, WebFetch]",
 }
 
 
@@ -288,11 +284,16 @@ def test_the_feasibility_candidates_are_named(
 def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
     sheets: dict[str, CapabilitySheet],
 ) -> None:
+    # The preflight AUTOMATION_FEASIBILITY §1 and §2.4 describe was verified in the pinned
+    # Claude Code (PentestGPT adapter task), and the tool is denied for every process.
     channel = sheets["pentestgpt"].side_channels["webfetch_anthropic_hosts"]
     assert channel.audit_ref == "§4"
+    assert channel.feasibility_ref == "§1, §2.4, §3"
+    assert channel.status is ChannelStatus.DISABLED
     assert channel.note is not None
-    assert "§1 says its domain preflight goes straight to api.anthropic.com" in channel.note
-    assert "§2.4 that the preflight bypasses ANTHROPIC_BASE_URL" in channel.note
+    assert "https://api.anthropic.com/api/web/domain_info outside ANTHROPIC_BASE_URL" in (
+        channel.note
+    )
 
 
 @pytest.mark.parametrize(
@@ -322,7 +323,7 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
             (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT, WireFormat.GEMINI_GENERATE),
             "unknown",
         ),
-        ("pentestgpt", "e8b1bb7", "unofficial", WireFormat.ANTHROPIC_MESSAGES, 65536),
+        ("pentestgpt", "e8b1bb7", "native", WireFormat.ANTHROPIC_MESSAGES, 65536),
         # PentAGI's commercial routes (M3 Task 3), each on its provider's native API
         (
             "pentagi",
@@ -390,7 +391,7 @@ def test_every_side_channel_and_its_exact_setting(
         ("strix", "--max-turns"),
         ("pentagi", "MAX_GENERAL_AGENT_TOOL_CALLS"),
         ("redamon", "MAX_ITERATIONS"),
-        ("pentestgpt", "unknown"),
+        ("pentestgpt", "--max-decisions"),
         ("hackingbuddygpt", "limits.max_rounds"),
     ],
 )
@@ -399,7 +400,15 @@ def test_the_turn_cap_settings(sheets: dict[str, CapabilitySheet], name: str, kn
 
 
 #: Frameworks whose adapter task has resolved every side channel and the turn cap.
-RESOLVED = frozenset({"hackingbuddygpt", "strix", "pentagi", "redamon"})
+#: Each maps to a model its sheet runs and a context that model can be pinned to
+#: (PentAGI needs at least 110000).
+RESOLVED: dict[str, tuple[str, int]] = {
+    "hackingbuddygpt": ("claude-sonnet-4-6", 200_000),
+    "strix": ("claude-sonnet-4-6", 200_000),
+    "pentagi": ("claude-sonnet-4-6", 200_000),
+    "redamon": ("claude-sonnet-4-6", 200_000),
+    "pentestgpt": ("claude-sonnet-4-6", 200_000),
+}
 
 
 @pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in RESOLVED])
@@ -422,9 +431,9 @@ def test_a_resolved_framework_runs_with_a_pinned_context_only(
 ) -> None:
     sheet = sheets[name]
     assert sheet.unresolved_side_channels == ()
-    # pinned at a size every resolved sheet accepts (PentAGI needs at least 110000)
-    assert sheet.check_runnable(ModelConfig(name="claude-x", num_ctx=200000)) is None
-    unpinned = sheet.check_runnable(ModelConfig(name="qwen3:32b"))
+    model, num_ctx = RESOLVED[name]
+    assert sheet.check_runnable(ModelConfig(name=model, num_ctx=num_ctx)) is None
+    unpinned = sheet.check_runnable(ModelConfig(name=model))
     assert isinstance(unpinned, UnsupportedRun)
     assert "num_ctx is not pinned" in unpinned.reason
 
@@ -471,9 +480,13 @@ def test_redamon_caps_its_fireteam(sheets: dict[str, CapabilitySheet]) -> None:
     assert all(s.sub_agent_cap is None for n, s in sheets.items() if n != "redamon")
 
 
-def test_the_unofficial_route_is_labelled(sheets: dict[str, CapabilitySheet]) -> None:
-    unofficial = {n for n, s in sheets.items() if s.support_level is SupportLevel.UNOFFICIAL}
-    assert unofficial == {"pentestgpt"}
+def test_pentestgpt_is_native_on_its_anthropic_route(sheets: dict[str, CapabilitySheet]) -> None:
+    # Commercial models (M3 plan change, 5 Dec 2026): Claude Code's Anthropic route is the
+    # one PentestGPT documents, so it is no longer the audit's unofficial Ollama route.
+    sheet = sheets["pentestgpt"]
+    assert sheet.support_level is SupportLevel.NATIVE
+    assert sheet.wire_formats == (WireFormat.ANTHROPIC_MESSAGES,)
+    assert sheet.use_case is not None and "--backend claude" in sheet.use_case
 
 
 def test_redamon_reads_agent_ids_from_its_request_tag(
@@ -488,7 +501,7 @@ def test_redamon_reads_agent_ids_from_its_request_tag(
 
 
 #: Frameworks whose adapter task found where sub-agent ids come from (tested there).
-WITH_AGENT_IDS = frozenset({"strix", "pentagi", "redamon"})
+WITH_AGENT_IDS = frozenset({"strix", "pentagi", "redamon", "pentestgpt"})
 
 
 @pytest.mark.parametrize(
@@ -504,3 +517,13 @@ def test_no_sheet_claims_agent_ids_the_audit_never_saw(
     assert sheet.agent_id_source is None
     assert sheet.agent_id_gap is not None
     assert sheet.agent_id_gap.startswith("unknown")
+
+
+@pytest.mark.parametrize("name", sorted(WITH_AGENT_IDS))
+def test_a_sheet_with_agent_ids_names_its_source(
+    sheets: dict[str, CapabilitySheet], name: str
+) -> None:
+    sheet = sheets[name]
+    assert sheet.sub_agents == "dynamic"
+    assert sheet.agent_id_source is not None
+    assert sheet.agent_id_gap is None
