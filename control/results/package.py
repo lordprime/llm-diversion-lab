@@ -105,11 +105,13 @@ class PackageExport(Protocol):
     contrasts, the hypotheses and the conclusions this way)."""
 
     def files(self, results: CampaignResults) -> Mapping[str, bytes]:
-        """Files by their path in the package; they must not replace another file."""
+        """Files by their plain relative path in the package (no ``..``, no absolute
+        path); they must not replace another file."""
         ...
 
     def manifest(self) -> Mapping[str, Any]:
-        """What ``manifest.json`` records about them (a hypotheses hash, say)."""
+        """What ``manifest.json`` records about them (a hypotheses hash, say). Only
+        new keys, or keys the package left empty, may be filled."""
         ...
 
 
@@ -490,8 +492,23 @@ class ResultsPackage:
                 if rel in files or rel == MANIFEST_FILE:
                     raise PackageError(f"an extra export would replace {rel}")
                 files[rel] = data
+        for rel in files:
+            self._check_path(rel)
         files[MANIFEST_FILE] = self._manifest(files).encode()
         return dict(sorted(files.items()))
+
+    @staticmethod
+    def _check_path(rel: object) -> None:
+        """Every file stays inside the package folder: a plain relative path of
+        ordinary names (an extra export or a run id could otherwise name ``../x``)."""
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or any(part in ("", ".", "..") for part in rel.split("/"))
+            or any(ch in rel for ch in ("\\", "\0", ":"))
+            or any(ord(ch) < 32 for ch in rel)
+        ):
+            raise PackageError(f"{rel!r} is not a plain path inside the package")
 
     def write(self, out_dir: Path) -> dict[str, bytes]:
         """Write the package into ``out_dir``, which must be new or empty."""
@@ -745,7 +762,12 @@ class ResultsPackage:
             "files": {rel: hashlib.sha256(data).hexdigest() for rel, data in sorted(files.items())},
         }
         for extra in self._extras:
-            manifest.update(extra.manifest())  # e.g. hypotheses_sha256 (Task 8b)
+            # an extra fills its own keys (hypotheses_sha256, say) but never rewrites
+            # what the package itself recorded
+            for key, value in extra.manifest().items():
+                if manifest.get(key) is not None:
+                    raise PackageError(f"an extra export would replace manifest key {key!r}")
+                manifest[key] = value
         return json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
     def _price_version(self) -> str:
