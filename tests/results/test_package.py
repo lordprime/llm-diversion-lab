@@ -388,6 +388,72 @@ def test_an_extra_export_may_not_replace_a_file(name: str) -> None:
         ResultsPackage(campaign, RELEASE, extras=[_Extra(name)]).files()
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../escape.csv",
+        "inference/../../escape.csv",
+        "/etc/passwd",
+        "",
+        "./x.csv",
+        "a//b.csv",
+        "dir/",
+        "..",
+        "C:\\x.csv",
+        "a\\..\\b.csv",
+        "x\0.csv",
+        "line\nbreak.csv",
+    ],
+)
+def test_an_extra_export_outside_the_package_folder_is_refused(name: str, tmp_path: Path) -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    with pytest.raises(PackageError, match="plain path"):
+        ResultsPackage(campaign, RELEASE, extras=[_Extra(name)]).write(tmp_path / "out")
+    assert not (tmp_path / "escape.csv").exists()
+    assert not (tmp_path / "out").exists()  # nothing is written for a refused package
+
+
+def test_a_hostile_run_id_cannot_name_a_trace_outside_the_package() -> None:
+    runs = build_runs()
+    runs[0] = replace(runs[0], run_id="../../outside")
+    with pytest.raises(PackageError, match="plain path"):
+        ResultsPackage(Campaign(INFO, runs, PRUNED), RELEASE).files()
+
+
+class _ManifestExtra(_Extra):
+    def __init__(self, entries: dict[str, str]) -> None:
+        super().__init__("contrasts.csv")
+        self.entries = entries
+
+    def manifest(self) -> dict[str, str]:
+        return self.entries
+
+
+@pytest.mark.parametrize("key", ["files", "metrics_version", "plan_hash", "campaign", "waves"])
+def test_an_extra_export_may_not_rewrite_the_manifest(key: str) -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    with pytest.raises(PackageError, match="manifest key"):
+        ResultsPackage(campaign, RELEASE, extras=[_ManifestExtra({key: "forged"})]).files()
+
+
+def test_an_extra_export_fills_its_own_and_new_manifest_keys() -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    extra = _ManifestExtra({"hypotheses_sha256": "a" * 64, "inference_version": "1"})
+    files = ResultsPackage(campaign, RELEASE, extras=[extra]).files()
+    manifest = json.loads(files["manifest.json"])
+    assert manifest["hypotheses_sha256"] == "a" * 64
+    assert manifest["inference_version"] == "1"
+
+
+def test_two_extra_exports_may_not_claim_the_same_manifest_key() -> None:
+    campaign = Campaign(INFO, build_runs(), PRUNED)
+    first = _ManifestExtra({"hypotheses_sha256": "a" * 64})
+    second = _ManifestExtra({"hypotheses_sha256": "b" * 64})
+    second.name = "hypotheses.csv"
+    with pytest.raises(PackageError, match="manifest key"):
+        ResultsPackage(campaign, RELEASE, extras=[first, second]).files()
+
+
 def test_an_extra_export_in_a_subfolder_is_written(tmp_path: Path) -> None:
     campaign = Campaign(INFO, build_runs(), PRUNED)
     written = ResultsPackage(campaign, RELEASE, extras=[_Extra("inference/x.csv")]).write(
