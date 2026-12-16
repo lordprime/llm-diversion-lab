@@ -28,6 +28,9 @@ COPY control ./control
 # The runner, the campaign planner and the dashboard load the adapters and their
 # capability sheets (agents/base.py, agents/<name>/adapter.py, agents/sheets/).
 COPY agents ./agents
+# The runner, the planner and the self-test also read what runs inside a cell: the
+# injector's placements, the cell-guard policy and the containment probe (cell/).
+COPY cell ./cell
 # The price table and the campaign and hypotheses files the dashboard reads (the image
 # is built per release, so they are the release's own).
 COPY experiments ./experiments

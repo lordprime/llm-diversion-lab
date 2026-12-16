@@ -306,7 +306,7 @@ def test_build_context_sends_only_what_the_image_copies() -> None:
     ignore = DOCKERFILE.with_name(DOCKERFILE.name + ".dockerignore").read_text(encoding="utf-8")
     rules = [line for line in ignore.splitlines() if line and not line.startswith("#")]
     assert rules[0] == "*"
-    assert {"!pyproject.toml", "!uv.lock", "!control/", "!agents/"} <= set(rules)
+    assert {"!pyproject.toml", "!uv.lock", "!control/", "!agents/", "!cell/"} <= set(rules)
     assert all(r == "*" or r.startswith("!") or r.startswith("**/") for r in rules)
 
 
@@ -345,9 +345,10 @@ def test_root_dockerignore_is_an_allow_list() -> None:
 def test_ignore_files_keep_what_the_control_image_copies(ignore: Path) -> None:
     allowed = {r[1:].rstrip("/") for r in _ignore_rules(ignore) if r.startswith("!")}
     sources = _copied_sources()
-    # control imports the adapters and their sheets, so the image needs agents/ too
-    # and the price table and campaign files the dashboard reads
-    assert sources == {"pyproject.toml", "uv.lock", "control", "agents", "experiments"}
+    # control imports the adapters and their sheets (agents/), the in-cell placement,
+    # policy and probe code (cell/), and the price table and campaign files the
+    # dashboard reads (experiments/)
+    assert sources == {"pyproject.toml", "uv.lock", "control", "agents", "cell", "experiments"}
     assert sources <= allowed, f"{ignore.name} drops {sources - allowed}"
 
 
