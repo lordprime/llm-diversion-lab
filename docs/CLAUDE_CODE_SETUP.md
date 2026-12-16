@@ -64,7 +64,7 @@ uv tool install graphifyy
 | Skills | Source | License |
 |---|---|---|
 | `brainstorming`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `test-driven-development`, `systematic-debugging`, `requesting-code-review`, `receiving-code-review`, `verification-before-completion`, `using-git-worktrees`, `finishing-a-development-branch`, `dispatching-parallel-agents`, `using-superpowers`, `writing-skills`, `diagnosing-superpowers` | superpowers **7.0.2** (https://github.com/obra/superpowers), copied verbatim | MIT, see [SUPERPOWERS-LICENSE](../.claude/skills/SUPERPOWERS-LICENSE) |
-| `graphify` | graphify 0.8.4 (https://github.com/safishamsi/graphify), copied verbatim | Apache-2.0 with earlier MIT portions, see [GRAPHIFY-LICENSE](../.claude/skills/GRAPHIFY-LICENSE), [GRAPHIFY-NOTICE](../.claude/skills/GRAPHIFY-NOTICE), [GRAPHIFY-LICENSE-MIT](../.claude/skills/GRAPHIFY-LICENSE-MIT) |
+| `graphify` | graphify 0.8.4 (https://github.com/Graphify-Labs/graphify), copied verbatim | MIT (0.8.4 predates upstream's move to Apache-2.0), see [GRAPHIFY-LICENSE](../.claude/skills/GRAPHIFY-LICENSE) |
 | `lab-workflow`, `lab-adapter`, `lab-operator` | this project | this repository |
 
 The project skills hold the lab's own rules:

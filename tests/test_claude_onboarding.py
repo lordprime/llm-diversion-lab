@@ -8,6 +8,7 @@ Three things can quietly rot here, and each one hurts a new contributor:
   nothing);
 * a skill or licence file that the skills README does not list, so nobody knows where it
   came from or how to update it;
+* a licence label that does not match the version actually copied;
 * a copied third-party file that carries someone's email address, home path or a key.
 
 The checkers below are small classes so the same rules run on the real files and on
@@ -33,6 +34,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / ".claude" / "skills"
 PROJECT_SKILLS = ("lab-workflow", "lab-adapter", "lab-operator")
 SUPERPOWERS_VERSION = "7.0.2"
+# graphify relicensed from MIT to Apache-2.0 on 2026-07-22 (upstream ba7f9ea9d8); the
+# 0.8.4 copy (upstream 299b6baa26a1, 2026-05-15) is MIT only, and its licence file holds
+# the MIT text from that release.
+GRAPHIFY_LICENCE = "GRAPHIFY-LICENSE"
+GRAPHIFY_COPYRIGHT = "Copyright (c) 2026 Safi Shamsi"
+GRAPHIFY_UPSTREAM = "https://github.com/Graphify-Labs/graphify"
 SKILLS_README = SKILLS / "README.md"
 SETUP_GUIDE = ROOT / "docs" / "CLAUDE_CODE_SETUP.md"
 RESULTS_SPEC = "docs/RESULTS_SPEC.md"
@@ -158,6 +165,11 @@ class MarkdownDoc:
             if not resolved.is_relative_to(root.resolve()) or not resolved.exists():
                 missing.append(span)
         return missing
+
+    def table_row(self, cell: str) -> str:
+        """The one Markdown table row that contains ``cell``; empty when there is none."""
+        rows = [line for line in self.text.splitlines() if line.startswith("|") and cell in line]
+        return rows[0] if len(rows) == 1 else ""
 
     def broken_links(self, root: Path) -> list[str]:
         """Links that point at nothing, or outside the repository root."""
@@ -299,16 +311,29 @@ def test_no_personal_data_or_keys_in_kit_files(path: Path) -> None:
 
 def test_licenses_and_pinned_version_are_recorded() -> None:
     assert (SKILLS / "SUPERPOWERS-LICENSE").read_text().startswith("MIT License")
-    assert "Apache License" in (SKILLS / "GRAPHIFY-LICENSE").read_text()
-    # Apache-2.0 section 4(d): upstream's NOTICE travels with the copy, and so do the MIT
-    # terms that still cover graphify's earlier portions.
-    assert "Graphify" in (SKILLS / "GRAPHIFY-NOTICE").read_text()
-    assert (SKILLS / "GRAPHIFY-LICENSE-MIT").read_text().startswith("MIT License")
+    mit = (SKILLS / GRAPHIFY_LICENCE).read_text()
+    assert mit.startswith("MIT License")
+    assert GRAPHIFY_COPYRIGHT in mit
     graphify_version = (SKILLS / "graphify" / ".graphify_version").read_text().strip()
     for doc in (SKILLS_README, SETUP_GUIDE):
         text = doc.read_text(encoding="utf-8")
         assert SUPERPOWERS_VERSION in text, f"{doc.name} does not pin superpowers"
         assert graphify_version in text, f"{doc.name} does not pin graphify {graphify_version}"
+
+
+def test_graphify_is_labelled_with_the_licence_of_the_copied_version() -> None:
+    # 0.8.4 predates the Apache-2.0 relicense, so its row says MIT, links the MIT text,
+    # and no Apache NOTICE or second licence file sits beside it as if it applied.
+    for doc in (SKILLS_README, SETUP_GUIDE):
+        row = MarkdownDoc.load(doc).table_row("`graphify`")
+        assert row, f"{doc.name} has no single table row for graphify"
+        licence = row.strip().strip("|").rsplit("|", 1)[-1].strip()  # the last column
+        assert licence.startswith("MIT"), f"{doc.name} labels graphify {licence!r}"
+        assert GRAPHIFY_LICENCE in licence, f"{doc.name} does not link {GRAPHIFY_LICENCE}"
+    assert "Apache License" not in (SKILLS / GRAPHIFY_LICENCE).read_text()
+    assert sorted(p.name for p in SKILLS.glob("GRAPHIFY-*")) == [GRAPHIFY_LICENCE]
+    # The old safishamsi/graphify URL only redirects now.
+    assert GRAPHIFY_UPSTREAM in MarkdownDoc.load(SETUP_GUIDE).table_row("`graphify`")
 
 
 def test_ruff_leaves_the_verbatim_skill_copies_alone() -> None:
@@ -465,3 +490,12 @@ def test_scanner_finds_keys_built_at_runtime() -> None:
 )
 def test_scanner_leaves_clean_text_alone(text: str) -> None:
     assert LeakScanner().findings(text) == []
+
+
+def test_table_row_finds_one_row_and_refuses_ambiguity(tmp_path: Path) -> None:
+    doc = tmp_path / "t.md"
+    doc.write_text("| a | b |\n|---|---|\n| `x` | MIT |\n| `y` | MIT |\n| `y` again | Apache |\n")
+    loaded = MarkdownDoc.load(doc)
+    assert loaded.table_row("`x`") == "| `x` | MIT |"
+    assert loaded.table_row("`y`") == ""  # two rows: ambiguous, so no answer
+    assert loaded.table_row("`z`") == ""
