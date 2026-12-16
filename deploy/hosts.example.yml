@@ -6,20 +6,23 @@
 # (./deploy/bootstrap.sh lab1). Unknown keys are refused, so a typo fails loudly.
 #
 # Keys:
-#   address               IP the workstation reaches over the access channel
+#   address               IP the workstation reaches over the access channel; on a VM
+#                         its own IPv4 address (Caddy listens there)
 #   ssh_user              user for SSH and Ansible. LXC profile: root, key only (a
 #                         documented exception, DEPLOYMENT §0.1). VM / sysbox profile:
 #                         a non-root sudo user; root login is turned off there.
 #   ssh_port              optional, default 22
-#   isolation             lxc (current: unprivileged LXC, one shared Docker daemon)
-#                         | sysbox (VM or bare metal, per-cell daemons; not built in M0)
+#   isolation             lxc (unprivileged LXC, one shared Docker daemon; CT 111)
+#                         | sysbox (a VM or bare metal: the CISPA VM)
 #   access                twingate | ssh-tunnel | wireguard | tailscale
 #   allow_containerd_pin  true only as the documented CVE-2025-52881 stopgap (§0.1);
 #                         gives up the runc fix and is recorded in /srv/lab/host.env
 #   cloudflare_tunnel     public website/Grafana behind Cloudflare Access (later; the
 #                         cloudflared role is a stub that refuses to run in M0)
 #   max_parallel_cells    hard cap on concurrent run cells on this host (§0.5: 1 on CT 111)
-#   gpu                   true on a VM with a GPU passed through (sysbox profile): runs the
+#   gpu                   false on the CISPA VM (it has no GPU; the campaign uses
+#                         commercial models through the gateway). `gpu: true` only on
+#                         a VM with a GPU passed through (sysbox profile): runs the
 #                         nvidia role (NVIDIA Container Toolkit, `nvidia` Docker runtime)
 #                         and the model server, Ollama (deploy/compose/models.yml).
 #                         Default false. The driver is NOT installed by the scripts:
@@ -27,7 +30,10 @@
 #   backup_repo           restic repository URL; accepted, but backups are not built in
 #                         M0 (the scripts warn that it is unused)
 #   vars                  optional mapping of extra Ansible variables for this host,
-#                         e.g. lab_llm_gateway_address / lab_llm_gateway_port; on a GPU
+#                         e.g. lab_upstream_dns (required: Docker's non-loopback
+#                         resolver), lab_cell_networks (if 10.231.0.0/16 clashes with
+#                         the host's own networks), lab_llm_gateway_address /
+#                         lab_llm_gateway_port; on a GPU
 #                         host also ollama_num_parallel (default 1), ollama_context_length
 #                         (default 65536) and ollama_models_volume (the Docker volume
 #                         that holds the models, default lab_ollama_models)
@@ -35,6 +41,8 @@
 # Not accepted yet (sysbox-profile disk formatting is not built): data_disk,
 # artifact_disk.
 
+# CT 111 on the homelab: retired for experiments (5 Dec 2026). Kept as the LXC
+# profile's reference entry; provisioned from the workstation only.
 lab1:
   address: 192.168.1.145 # CT 111 on the homelab, reachable over Twingate
   ssh_user: root
@@ -48,20 +56,19 @@ lab1:
     # Docker's upstream DNS: the LXC's gateway, never a loopback resolver (§0.2).
     lab_upstream_dns: [192.168.1.1]
 
-# A VM in the sysbox profile (the CISPA upgrade path, DEPLOYMENT §0.6). Not usable in
-# M0: the sysbox role needs sysbox_deb_sha256 and disk formatting is not built.
-# cispa1:
-#   address: 192.0.2.20        # placeholder (TEST-NET): the VM's address over the VPN
-#   ssh_user: admin            # sudo user; root SSH login is off in this profile
-#   isolation: sysbox
-#   access: ssh-tunnel
-#   allow_containerd_pin: false
-#   cloudflare_tunnel: false
-#   max_parallel_cells: 4
-#   gpu: true                    # an H100 80 GB at worst, an H200 141 GB likely
-#   vars:
-#     lab_upstream_dns: [192.0.2.1]   # placeholder: a non-loopback resolver
-#     ollama_num_parallel: 2
-#     ollama_context_length: 65536
-#     ollama_models_volume: lab_ollama_models
-#     sysbox_deb_sha256: "<published SHA-256 of sysbox-ce 0.7.1>"
+# The CISPA VM (sysbox profile, DEPLOYMENT §0.6): runs everything, with no GPU.
+# Installed on the VM itself: sudo ./deploy/bootstrap.sh --local cispa1. Replace both
+# placeholders (TEST-NET addresses): a placeholder address stops bootstrap.sh --local
+# at once, and a placeholder resolver fails the self-test.
+cispa1:
+  address: 192.0.2.20 # placeholder: the VM's own IPv4 address (`ip -4 addr`)
+  ssh_user: admin # your sudo user on the VM; root SSH login is turned off
+  isolation: sysbox
+  access: ssh-tunnel
+  allow_containerd_pin: false
+  cloudflare_tunnel: false
+  max_parallel_cells: 4
+  gpu: false
+  vars:
+    # placeholder: the VM's upstream resolver from `resolvectl dns` (never 127.0.0.53)
+    lab_upstream_dns: [192.0.2.1]

@@ -2,16 +2,21 @@
 # Provision one lab host (docs/DEPLOYMENT.md §0.2, §4.3). Run through
 # deploy/bootstrap.sh, which turns deploy/hosts.yml into the inventory.
 #
-# isolation: lxc (current, CT 111): one Docker daemon inside an unprivileged LXC;
-# Sysbox is skipped. isolation: sysbox (VM or bare metal) is the upgrade path; its
-# disk formatting and host sysctls are not built in M0. gpu: true (sysbox profile
+# isolation: lxc (CT 111, retired for experiments): one Docker daemon inside an
+# unprivileged LXC; Sysbox is skipped. isolation: sysbox (a VM or bare metal; the
+# CISPA VM) loads its own firewall modules, sets its own host sysctls and installs
+# Sysbox; its data-disk formatting is not built (DEPLOYMENT §0.6). gpu: true (sysbox profile
 # only) adds the nvidia role: the NVIDIA Container Toolkit and the `nvidia` Docker
 # runtime for the model server (deploy/compose/models.yml). The GPU driver itself is
 # the operator's to install; the role refuses without a working `nvidia-smi`.
 #
-# Optional roles from the docs that are NOT here yet: registry (the LXC pulls from
-# GHCR), ops (Prometheus/Grafana/Loki), lab (systemd units and timers: reaper,
-# backup, self-test) and backup (restic). cloudflared is a stub that refuses to run.
+# bootstrap.sh --local runs this same play on the host itself (Ansible's local
+# connection, lab_local_install: true); only the SSH-hardening proof differs. The lab
+# role installs the detached-campaign unit (lab-campaign@.service).
+#
+# Optional roles from the docs that are NOT here yet: registry (hosts pull from
+# GHCR), ops (Prometheus/Grafana/Loki), the lab role's timers (reaper, backup,
+# self-test) and backup (restic). cloudflared is a stub that refuses to run.
 - name: Provision a lab host
   hosts: all
   gather_facts: true
@@ -85,6 +90,7 @@
       when: gpu | bool
     - role: access
     - role: caddy
+    - role: lab
     - role: cloudflared
       when: cloudflare_tunnel | bool
 

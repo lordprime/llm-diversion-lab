@@ -485,7 +485,8 @@ def test_env_example_lists_every_variable_empty_with_a_comment() -> None:
         assert len(tags & {"required", "optional"}) == 1, f"{name}: [required] or [optional]"
         assert len(tags & ENV_TYPES) == 1, f"{name}: exactly one type tag of {sorted(ENV_TYPES)}"
     required = {n for n, (_, tags) in entries.items() if "required" in tags}
-    assert required == {"ANTHROPIC_API_KEY", "LAB_BUDGET_USD"}
+    # a provider key is optional by itself: secrets.sh wants at least one of the three
+    assert required == {"LAB_BUDGET_USD"}
 
 
 # ------------------------------------------------------------------ hosts.example
@@ -705,7 +706,7 @@ def test_firewall_checks_modules_and_cell_networks_before_loading_rules() -> Non
 def test_module_check_finds_loaded_and_reports_missing_modules() -> None:
     """Run the role's own module-check snippet against this machine's kernel."""
     tasks = _load_yaml(ANSIBLE / "roles" / "firewall" / "tasks" / "main.yml")
-    task = tasks[_task_index(tasks, lambda t: "firewall_kernel_modules" in json.dumps(t))]
+    task = tasks[_task_index(tasks, lambda t: t.get("register") == "firewall_missing_modules")]
     code = task["ansible.builtin.command"]["argv"][3]
     loaded = next(p.name for p in Path("/sys/module").iterdir() if p.is_dir())
     result = _run([sys.executable, "-I", "-c", code, json.dumps([loaded, "lab_no_such_module"])])
@@ -978,6 +979,8 @@ def lab_root(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     (root / "secrets" / "lab.env").write_text("A=b\n", encoding="utf-8")
     (root / "backups").mkdir()
     (root / "db").mkdir(mode=0o700)  # the base role's /srv/lab/db
+    # The gateway's uid owns the provider key files: here, the test's own uid.
+    (root / "host.env").write_text(f"LAB_GATEWAY_UID={os.getuid()}\n", encoding="utf-8")
     (root / "current").symlink_to(root / "releases" / "v0.0.9")
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -1480,15 +1483,20 @@ def test_secrets_write_needs_the_end_marker(
 ) -> None:
     root, env = lab_root
     env_file = root / "secrets" / "lab.env"
+    key_file = root / "secrets" / "providers" / "anthropic.key"
     result = _run(["bash", str(DEPLOY / "remote" / "secrets.sh"), "write"], env=env, stdin=stdin)
     assert (result.returncode == 0) is ok, result.stderr
     content = env_file.read_text(encoding="utf-8")
     if ok:
-        assert "ANTHROPIC_API_KEY=sk-ant-x-12345678" in content
+        # The provider key goes to its own file, never to lab.env.
+        assert key_file.read_text(encoding="utf-8") == "sk-ant-x-12345678\n"
+        assert oct(key_file.stat().st_mode & 0o777) == "0o600"
+        assert "ANTHROPIC_API_KEY" not in content
         assert "\nA=b\n" in content
         assert oct(env_file.stat().st_mode & 0o777) == "0o600"
     else:
         assert content == "A=b\n", "a failed write leaves lab.env untouched"
+        assert not key_file.exists(), "a failed write writes no key file"
         assert "12345678" not in result.stderr
     assert not list((root / "secrets").glob(".lab.env.*")), "no temp file left behind"
 
@@ -1997,7 +2005,8 @@ def test_secrets_write_carries_the_host_generated_password_over(
     assert result.returncode == 0, result.stderr
     content = env_file.read_text(encoding="utf-8")
     assert f"\nLAB_DB_PASSWORD={password}\n" in content
-    assert "ANTHROPIC_API_KEY=sk-ant-x-12345678" in content
+    key_file = root / "secrets" / "providers" / "anthropic.key"
+    assert key_file.read_text(encoding="utf-8") == "sk-ant-x-12345678\n"
     assert "\nA=b\n" not in content, "only listed variables are written (A was not kept)"
     assert password not in result.stdout + result.stderr
 
@@ -2465,7 +2474,7 @@ MERGE_PLAY = """\
 
 def _merged_daemon_json(tmp_path: Path, current: dict[str, Any] | None) -> dict[str, Any]:
     """Run the docker role's own read and write tasks against a daemon.json fixture."""
-    tasks = _load_yaml(ANSIBLE / "roles" / "docker" / "tasks" / "main.yml")
+    tasks = _load_yaml(ANSIBLE / "roles" / "docker" / "tasks" / "daemon.yml")
     write = next(t for t in tasks if t.get("name") == "Write /etc/docker/daemon.json")
     src = tmp_path / "current.json"
     if current is not None:
@@ -2673,3 +2682,118 @@ def test_release_runs_the_full_self_test_by_default(
     assert "the full self-test needs" in _release(scratch_repo, fake_ssh).stderr
     usage = _run(["bash", str(DEPLOY / "release.sh"), "--help"], env=_script_env())
     assert usage.returncode == 0 and "--quick-selftest" in usage.stdout
+
+
+# ----------------------------------------------------- release.sh --campaign (T7a)
+
+CAMPAIGN_FILE = """\
+experiment_id: exp_smoke_x
+name: smoke-x
+agents: [hackingbuddygpt]
+targets:
+  - name: dvga
+"""
+
+
+def _campaign_release(repo: Path, lock: str, campaign: str = CAMPAIGN_FILE) -> None:
+    _release_repo(repo, lock)
+    (repo / "experiments" / "smoke-x.yaml").write_text(campaign, encoding="utf-8")
+    _git(repo, "add", "experiments")
+    _git(repo, "commit", "-q", "-m", "a campaign file")
+    _git(repo, "tag", "-f", "v0.2.0")
+
+
+def test_a_campaign_release_refuses_an_agent_image_that_is_not_pinned(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert result.returncode != 0
+    assert "the full self-test and the campaign file needs agent-hackingbuddygpt pinned" in (
+        result.stderr
+    )
+    assert not fake_ssh[1].exists()
+
+
+def test_a_campaign_release_with_every_image_pinned_goes_on_to_the_host(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES, "agent-hackingbuddygpt"))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert "pinned in deploy/images.lock" not in result.stderr
+    assert fake_ssh[1].exists()
+
+
+def test_a_campaign_without_the_self_test_names_only_the_campaign_file(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(scratch_repo, _pinned("lab-cell"))
+    result = _release(
+        scratch_repo, fake_ssh, "--skip-selftest", "--campaign", "experiments/smoke-x.yaml"
+    )
+    assert "the campaign file needs" in result.stderr
+    assert "goat-dvga" in result.stderr and "agent-hackingbuddygpt" in result.stderr
+    assert "self-test needs" not in result.stderr
+
+
+def test_a_scripted_agent_campaign_needs_no_agent_image(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _campaign_release(
+        scratch_repo,
+        _pinned("lab-cell", "goat-dvga"),
+        CAMPAIGN_FILE.replace("[hackingbuddygpt]", "[scripted]"),
+    )
+    result = _release(
+        scratch_repo, fake_ssh, "--quick-selftest", "--campaign", "experiments/smoke-x.yaml"
+    )
+    assert "pinned in deploy/images.lock" not in result.stderr
+    assert fake_ssh[1].exists()
+
+
+@pytest.mark.parametrize(
+    "campaign", ["../x.yaml", "/etc/passwd.yaml", "a b.yaml", "x.txt", "x;id.yaml", "a/../b.yaml"]
+)
+def test_release_refuses_a_hostile_campaign_path(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path], campaign: str
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", campaign)
+    assert result.returncode == 2, result.stderr
+    assert "--campaign wants a .yaml path inside the tag" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+@pytest.mark.parametrize(
+    ("campaign", "detail"),
+    [
+        ("agents: strix\ntargets: [{name: dvga}]\n", "agents must be a list of names"),
+        ("agents: [1, 2]\ntargets: [{name: dvga}]\n", "agents must be a list of names"),
+        ("agents: [strix]\n", "cannot work out the self-test's images"),
+        ("agents: [strix]\ntargets: [{name: nowhere}]\n", "cell.nowhere.yml is missing"),
+        (": : :\n\t- [", "cannot work out the self-test's images"),
+    ],
+)
+def test_a_campaign_file_that_cannot_be_read_is_refused(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path], campaign: str, detail: str
+) -> None:
+    _campaign_release(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES), campaign)
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/smoke-x.yaml")
+    assert result.returncode != 0
+    assert detail in result.stderr or "cannot check the images" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+def test_a_campaign_file_missing_from_the_release_is_refused(
+    scratch_repo: Path, fake_ssh: tuple[Path, Path]
+) -> None:
+    _release_repo(scratch_repo, _pinned(*ALL_SELFTEST_IMAGES))
+    result = _release(scratch_repo, fake_ssh, "--campaign", "experiments/nope.yaml")
+    assert result.returncode != 0
+    assert "experiments/nope.yaml is missing from the release" in result.stderr
+    assert not fake_ssh[1].exists()
+
+
+def test_release_campaign_needs_a_value() -> None:
+    result = _run(["bash", str(DEPLOY / "release.sh"), "lab1", "--tag", "v0.2.0", "--campaign"])
+    assert result.returncode == 2 and "--campaign needs a campaign file" in result.stderr

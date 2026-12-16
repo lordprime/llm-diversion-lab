@@ -33,7 +33,7 @@
     quiet: true
   when: not ansible_check_mode
 
-- name: Read the host-only settings (verify, never set)
+- name: Read the host-only settings (verified; set only on a VM)
   ansible.builtin.command:
     argv: [sysctl, --values, "{{ item.key }}"]
   changed_when: false
@@ -66,7 +66,9 @@
   ansible.builtin.fail:
     msg: >-
       Host-only kernel settings below the lab's minimum: {{ sysctl_host_low | join(', ') }}.
-      Set them on the Proxmox host in /etc/sysctl.d/99-llm-lab.conf (DEPLOYMENT §0.1).
+      {{ 'Set them on the Proxmox host in /etc/sysctl.d/99-llm-lab.conf (DEPLOYMENT §0.1).'
+      if isolation == 'lxc' else 'This VM set them in /etc/sysctl.d/90-lab.conf, but another
+      file in /etc/sysctl.d overrides them: find it with `sysctl --system`.' }}
   when:
     - sysctl_host_low is defined
     - sysctl_enforce_host_settings | bool

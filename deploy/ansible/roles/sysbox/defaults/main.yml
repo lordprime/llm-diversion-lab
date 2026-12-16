@@ -1,10 +1,17 @@
 ---
-# Sysbox per-cell Docker daemons: the VM / bare-metal upgrade path (isolation:
-# sysbox, DEPLOYMENT §4.3). Never used in the LXC profile, where Sysbox cannot run.
+# Sysbox (isolation: sysbox, a VM or bare metal; DEPLOYMENT §4.3). Never used in the
+# LXC profile, where Sysbox cannot run. The runner does not start cells on the
+# sysbox-runc runtime yet (cells share the host's Docker daemon behind cell-guard, as
+# on the LXC); the runtime is installed so the per-cell daemon backend has it.
 sysbox_version: "0.7.1"
+sysbox_deb_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
 sysbox_deb_url: >-
-  https://downloads.nestybox.com/sysbox/releases/v{{ sysbox_version }}/sysbox-ce_{{
-  sysbox_version }}-0.linux_amd64.deb
-# The published SHA-256 of that .deb. Deliberately empty: copy it from the Sysbox
-# release page when the sysbox profile is first used; the role refuses without it.
-sysbox_deb_sha256: ""
+  https://github.com/nestybox/sysbox/releases/download/v{{ sysbox_version }}/sysbox-ce_{{
+  sysbox_version }}.linux_{{ sysbox_deb_arch }}.deb
+# The SHA-256 of each .deb, from the "Checksums" section of the v0.7.1 release notes
+# on github.com/nestybox/sysbox (the same values as GitHub's own asset digests),
+# copied 5 Dec 2026. Change the version and both sums together in a reviewed commit.
+sysbox_deb_sha256_by_arch:
+  amd64: 9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5
+  arm64: 04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b
+sysbox_deb_sha256: "{{ sysbox_deb_sha256_by_arch[sysbox_deb_arch] }}"

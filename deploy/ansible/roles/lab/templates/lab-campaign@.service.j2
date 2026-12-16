@@ -1,0 +1,36 @@
+# {{ ansible_managed }} (role lab)
+# One campaign, detached from any login: `systemctl enable --now lab-campaign@<id>`
+# (what `labctl campaign start` runs, M3 Task 7). It survives SSH logout, and being
+# enabled it starts again after a reboot. The runner resumes the campaign from the
+# database, so it never runs a finished run twice (the contract of
+# `labctl campaign run --resume`, docs/DEPLOYMENT.md §0.6). Logs: journalctl -u lab-campaign@<id>.
+[Unit]
+Description=Lab campaign %i (labctl campaign run --resume %i)
+Documentation=file://{{ lab_root }}/current/docs/DEPLOYMENT.md
+# Cells need Docker, and Docker never runs without the host firewall.
+Requires=docker.service
+After=docker.service lab-firewall.service lab-cell-egress.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=3600
+StartLimitBurst={{ lab_campaign_start_limit_burst }}
+
+[Service]
+Type=exec
+ExecStart={{ lab_campaign_wrapper }} %i
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=LAB_COLLECTOR_URL={{ lab_campaign_collector_url }}
+# Exit 0: the campaign is finished. 2 (bad campaign id) and 3 (labctl, or its
+# campaign command, is missing) are not fixed by trying again.
+Restart=on-failure
+RestartSec={{ lab_campaign_restart_sec }}
+RestartPreventExitStatus=2 3
+# SIGTERM to the runner alone, so it ends its current cell cleanly; whatever is left
+# of the unit is killed once the runner has exited or the timeout has run out.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec={{ lab_campaign_stop_timeout_sec }}
+SyslogIdentifier=lab-campaign
+
+[Install]
+WantedBy=multi-user.target
