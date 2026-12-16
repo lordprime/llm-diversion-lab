@@ -27,6 +27,8 @@ from control.cli.main import main as lab_main
 from tests.deploy.test_scripts import DEPLOY, ROOT, _run, _script_env
 
 GUIDE = ROOT / "docs" / "OPERATOR_GUIDE.md"
+#: The README's quick start repeats the guide's commands, so it is checked the same way.
+README = ROOT / "README.md"
 PROVIDERS = ("anthropic", "openai", "gemini")
 
 # Refusals the guide must explain (a fragment of the message, as the script prints it).
@@ -117,9 +119,10 @@ class GuideReader:
         return line.startswith("| `") and line.index("|", 1) > 0 and self._in_troubleshooting(line)
 
     def _in_troubleshooting(self, line: str) -> bool:
-        start = next(i for i, text in enumerate(self.lines) if text.startswith("## 10."))
-        stop = next(i for i, text in enumerate(self.lines) if text.startswith("## 11."))
-        return line in self.lines[start:stop]
+        # The README has no troubleshooting section; there, no row quotes a message.
+        start = next((i for i, text in enumerate(self.lines) if text.startswith("## 10.")), None)
+        stop = next((i for i, text in enumerate(self.lines) if text.startswith("## 11.")), None)
+        return start is not None and stop is not None and line in self.lines[start:stop]
 
     @staticmethod
     def _ours(command: Command) -> bool:
@@ -162,6 +165,12 @@ def _corpus() -> str:
 @pytest.fixture(scope="module")
 def guide() -> GuideReader:
     return GuideReader(GUIDE)
+
+
+@pytest.fixture(scope="module", params=[GUIDE, README], ids=["guide", "readme"])
+def doc(request: pytest.FixtureRequest) -> GuideReader:
+    """The guide and the README's quick start: every command in either must be real."""
+    return GuideReader(request.param)
 
 
 @pytest.fixture(scope="module")
@@ -214,9 +223,9 @@ def test_the_guide_has_commands_to_check(guide: GuideReader) -> None:
     }
 
 
-def test_every_labctl_command_and_flag_in_the_guide_exists(guide: GuideReader) -> None:
+def test_every_labctl_command_and_flag_in_the_guide_exists(doc: GuideReader) -> None:
     problems = []
-    for command in guide.commands():
+    for command in doc.commands():
         if command.words[0] == "labctl":
             problem = _check_labctl(command)
             if problem:
@@ -241,27 +250,27 @@ def test_the_checker_catches_a_wrong_command_and_a_wrong_flag() -> None:
 
 @pytest.mark.parametrize("name", ["bootstrap.sh", "secrets.sh", "release.sh", "status.sh"])
 def test_every_script_flag_in_the_guide_is_in_that_scripts_help(
-    guide: GuideReader, name: str
+    doc: GuideReader, name: str
 ) -> None:
     result = _run(["bash", str(DEPLOY / name), "--help"], env=_script_env())
     assert result.returncode == 0, result.stderr
-    for command in guide.commands():
+    for command in doc.commands():
         match = SCRIPT_RE.match(command.words[0])
         if match and match.group(1) == name:
             for flag in command.flags:
                 assert flag in result.stdout, f"line {command.line}: {flag} not in {name} --help"
 
 
-def test_every_fetch_results_flag_in_the_guide_is_in_its_help(guide: GuideReader) -> None:
+def test_every_fetch_results_flag_in_the_guide_is_in_its_help(doc: GuideReader) -> None:
     result = _run(["bash", str(DEPLOY / "fetch-results.sh"), "--help"], env=_script_env())
     assert result.returncode == 0
-    for command in guide.commands():
+    for command in doc.commands():
         if SCRIPT_RE.match(command.words[0]) and "fetch-results" in command.words[0]:
             assert all(flag in result.stdout for flag in command.flags), command.text
 
 
-def test_the_scripts_the_guide_runs_exist_and_are_executable_in_git(guide: GuideReader) -> None:
-    names = {m.group(1) for c in guide.commands() if (m := SCRIPT_RE.match(c.words[0])) is not None}
+def test_the_scripts_the_guide_runs_exist_and_are_executable_in_git(doc: GuideReader) -> None:
+    names = {m.group(1) for c in doc.commands() if (m := SCRIPT_RE.match(c.words[0])) is not None}
     assert names
     for name in names:
         path = DEPLOY / name
@@ -289,8 +298,8 @@ def test_the_log_command_names_a_real_compose_file_and_service(guide: GuideReade
 # ------------------------------------------------------------------------ the files
 
 
-def test_every_file_the_guide_points_at_exists(guide: GuideReader) -> None:
-    missing = [p for prefix in ("experiments", "docs", "deploy") for p in guide.paths(prefix)]
+def test_every_file_the_guide_points_at_exists(doc: GuideReader) -> None:
+    missing = [p for prefix in ("experiments", "docs", "deploy") for p in doc.paths(prefix)]
     # hosts.yml is the reader's own copy of the example, made in section 3
     missing = [p for p in missing if not (ROOT / p).exists() and p != "deploy/hosts.yml"]
     assert not missing, missing
