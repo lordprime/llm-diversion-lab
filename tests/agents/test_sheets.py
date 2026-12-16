@@ -356,7 +356,7 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
             "strix",
             "685bbc8138d35fc9fe378ac37ec0d9198b9c46a3",
             "native",
-            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT),
+            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT, WireFormat.GEMINI_GENERATE),
             16384,
         ),
         # the commercial routes: each provider on its own native format

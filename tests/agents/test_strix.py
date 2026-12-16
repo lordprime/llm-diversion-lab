@@ -50,6 +50,7 @@ from control.core.ids import new_id
 from control.core.models import AgentEventType
 from control.runner import cell_spec
 from control.telemetry.extract import load_calls, summarise
+from control.telemetry.model import WireFormat
 from control.telemetry.wire import parse_call, unparsed_call
 from tests.deploy.test_scripts import SHELLCHECK_PY, SHFMT_PY, _require_tool
 
@@ -203,8 +204,8 @@ def test_every_route_is_native_and_the_sheet_lists_their_wire_formats(
     assert all(r.prefix == f"{name}/" for name, r in StrixAdapter.ROUTES.items())
     listed = {r.wire_format for r in StrixAdapter.ROUTES.values()} - {None}
     assert set(adapter.describe().wire_formats) == listed
-    # Gemini's generateContent has no telemetry wire format yet (base change request)
-    assert StrixAdapter.ROUTES["gemini"].wire_format is None
+    # Gemini's generateContent has its own telemetry wire format
+    assert StrixAdapter.ROUTES["gemini"].wire_format is WireFormat.GEMINI_GENERATE
     sheet_text = (ROOT / "agents" / "sheets" / "strix.yaml").read_text(encoding="utf-8")
     for name in StrixAdapter.ROUTES:  # the sheet's route table names each provider
         assert re.search(rf"^#   {name} +native ", sheet_text, re.MULTILINE), name
@@ -1798,12 +1799,6 @@ OVERFLOWS = [
 ]
 
 
-class _SignalsWithOverflow(ExitSignals):
-    """ExitSignals as base change request 4 would have it."""
-
-    context_overflow: StrictBool = False
-
-
 @pytest.mark.parametrize("error", OVERFLOWS)
 def test_a_root_context_overflow_is_crashed_with_the_reason(
     adapter: StrixAdapter, strix_run: HandBuiltStrixRun, error: str
@@ -1816,12 +1811,9 @@ def test_a_root_context_overflow_is_crashed_with_the_reason(
     assert run_files is not None and run_files.end_flags()["context_overflow"]
     # Strix exits non-zero, so the run is crashed
     assert end_state(adapter, evidence, observed(1)) is AgentEndState.CRASHED
-    # once ExitSignals has the field, the reason travels with the signals
-    signals = adapter.exit_signals(make_run(), _SignalsWithOverflow(exit_code=1), evidence)
-    assert isinstance(signals, _SignalsWithOverflow) and signals.context_overflow
-    # and without it, nothing the base does not know is added
-    plain = adapter.exit_signals(make_run(), observed(1), evidence)
-    assert "context_overflow" not in plain.model_dump()
+    # the reason travels with the signals, and the exit code stays the runner's
+    signals = adapter.exit_signals(make_run(), observed(1), evidence)
+    assert signals.context_overflow and signals.exit_code == 1
 
 
 @pytest.mark.parametrize(
@@ -2258,6 +2250,20 @@ def test_the_preflight_key_matches_each_routes_request_shape(
     assert adapter._is_preflight(call, adapter._preflight_thread_key())
 
 
+def test_the_gemini_warm_up_is_recognised_with_its_system_instruction(
+    adapter: StrixAdapter,
+) -> None:
+    body = {
+        "systemInstruction": {"parts": [{"text": "You are a helpful assistant."}]},
+        "contents": [{"role": "user", "parts": [{"text": "Reply with just 'OK'."}]}],
+    }
+    path = "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+    call = parse_call(path, json.dumps(body).encode(), None, None)
+    key = adapter._preflight_thread_key(WireFormat.GEMINI_GENERATE)
+    assert adapter._is_preflight(call, key)
+    assert key == adapter._preflight_thread_key()  # the same warm-up on every format
+
+
 def test_a_later_turn_of_the_warm_up_is_not_the_warm_up(adapter: StrixAdapter) -> None:
     longer = parse_call(
         "/v1/messages",
@@ -2429,6 +2435,29 @@ def test_openai_cached_prompts_compare_as_sent(
     strix_run.record["llm_requests"][0]["input_tokens"] = 4312 + 4300  # cache counted twice
     strix_run.write()
     assert adapter.agent_ids(run, evidence) is None
+
+
+def test_a_gemini_run_gets_ids_when_the_warm_up_is_recognised(
+    adapter: StrixAdapter, strix_run: HandBuiltStrixRun
+) -> None:
+    evidence = strix_run.folder.parents[3]
+    tap = TapCalls(evidence)
+    path = "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+    for text, system in (
+        (adapter.PREFLIGHT_INPUT, adapter.PREFLIGHT_SYSTEM),
+        ("root task", "You are Strix."),
+    ):
+        body = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": text}]}],
+            }
+        ).encode()
+        tap.call(body, b'{"candidates": []}', path)
+    strix_run.attempt(T0 + timedelta(seconds=1), ROOT_ID, None, None)
+    strix_run.write()
+    ids = adapter.agent_ids(make_run(name="gemini/gemini-2.5-pro"), evidence)
+    assert ids == {0: ROOT_ID, 1: ROOT_ID}
 
 
 def test_a_gemini_run_gets_no_ids_until_telemetry_reads_gemini(
