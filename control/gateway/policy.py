@@ -609,19 +609,25 @@ class ModelPolicy:
 
     @staticmethod
     def _stated(document: _Pairs, steps: tuple[tuple[str, ...], ...]) -> list[Any]:
-        """Every value at the path ``steps`` (each step: the member's accepted
-        spellings), duplicates included. A member spelt in a look-alike way
-        (``Max_Tokens``, ``N``, ``includeUsage``) is refused: some provider might read it."""
+        """The value at the path ``steps`` (each step: the member's accepted spellings),
+        as a list: empty when the body does not state it. A member spelt in a
+        look-alike way (``Max_Tokens``, ``N``, ``includeUsage``) is refused, and so is
+        one given twice, as a repeated key or in both accepted spellings
+        (``generationConfig`` and ``generation_config``): a provider might read the
+        other one, and that one may leave the limit out."""
         values: list[Any] = [document]
         for spellings in steps:
             found: list[Any] = []
             for value in values:
                 if isinstance(value, _Pairs):
-                    found += [v for k, v in value if k in spellings]
+                    matches = [v for k, v in value if k in spellings]
                     if any(
                         k not in spellings and _folded(k) == _folded(spellings[0]) for k, _ in value
                     ):
                         raise ModelRefused(f"{spellings[0]!r} is spelt in another way")
+                    if len(matches) > 1:
+                        raise ModelRefused(f"{spellings[0]!r} is given more than once")
+                    found += matches
             values = found
         return values
 
@@ -823,8 +829,32 @@ BETA_HEADERS: Final[dict[Wire, tuple[str, frozenset[str]]]] = {
     Wire.ANTHROPIC: ("anthropic-beta", ANTHROPIC_BETAS),
     Wire.OPENAI: ("openai-beta", frozenset()),
 }
-#: How deep a content block may nest other blocks (an Anthropic document's content).
-_MAX_BLOCK_DEPTH: Final = 4
+#: How deep objects may nest inside an Anthropic message's content. The deepest real
+#: block, a replayed web fetch whose document carries citations, is six objects down.
+_MAX_BLOCK_DEPTH: Final = 16
+#: A Files API file, named anywhere in Anthropic content (:func:`_folded`).
+_FILE_ID: Final = _folded("file_id")
+#: The members a client tool entry may hold, per wire. Anything else is refused: a
+#: compatibility layer might map an extra member onto a provider-side feature, as
+#: Gemini's maps ``extra_body.google``. ``allowed_callers`` lets the provider's code
+#: execution call the tool, so it is not on the Anthropic list.
+_TOOL_MEMBERS: Final[dict[Wire, frozenset[str]]] = {
+    Wire.ANTHROPIC: frozenset(
+        {
+            "type",
+            "name",
+            "description",
+            "input_schema",
+            "cache_control",
+            "strict",
+            "eager_input_streaming",
+            "defer_loading",
+            "input_examples",
+        }
+    ),
+    Wire.OPENAI: frozenset({"type", "function"}),
+    Wire.OLLAMA: frozenset({"type", "function"}),
+}
 
 
 class ProviderSidePolicy:
@@ -838,15 +868,17 @@ class ProviderSidePolicy:
 
     * Anthropic (``/v1/messages``): every ``tools`` entry has no ``type`` or exactly
       ``"custom"``; ``mcp_servers`` and ``container`` (server-side code execution
-      state) are refused outright; a content block's ``source`` may only be
-      ``base64``, ``text`` or ``content`` (never ``url`` or ``file``), and a
-      ``container_upload`` block is refused.
+      state) are refused outright; a tool entry holds only a custom tool's fields.
+      Anywhere in the messages and the system prompt, at any depth (only a tool_use
+      block's ``input`` is the agent's own), a ``source`` may only be ``base64``,
+      ``text`` or ``content`` (never ``url`` or ``file``), and a ``container_upload``
+      block or a ``file_id`` is refused.
     * OpenAI (and Ollama's own ``/api/chat``): every ``tools`` entry has ``type``
-      exactly ``"function"``; ``web_search_options`` is refused, and so is an
-      ``extra_body`` (Gemini's extension object) that holds anything tool-like; a
-      message part is text, an image as a ``data:`` URL, audio or an inline file
-      (only ``file_data``, as a ``data:`` URL or bare base64, and ``filename``), never
-      a URL or a Files API id.
+      exactly ``"function"`` and nothing but its ``function``; ``web_search_options``
+      is refused, and so is an ``extra_body`` (Gemini's extension object) that holds
+      anything tool-like; a message part is text, an image as a ``data:`` URL, audio
+      or an inline file (only ``file_data``, as a ``data:`` URL or bare base64, and
+      ``filename``), never a URL or a Files API id.
     * Gemini: every ``tools`` entry holds only ``functionDeclarations`` (or its proto
       name ``function_declarations``, never both); ``cachedContent`` is refused, since
       a cached context can carry tools of its own; ``fileData`` (and ``fileUri``)
@@ -918,7 +950,14 @@ class ProviderSidePolicy:
                 self._check_typed_tool(entry)
 
     def _check_typed_tool(self, entry: _Pairs) -> None:
-        """An Anthropic or OpenAI-style tool: its ``type`` decides who runs it."""
+        """An Anthropic or OpenAI-style tool: its ``type`` decides who runs it, and it
+        holds only the members a client tool has."""
+        for key, _ in entry:
+            if key not in _TOOL_MEMBERS[self._wire]:
+                raise ProviderSideRefused(
+                    f"tool field {key[:_QUOTE_CHARS]!r} is refused: only the fields of a "
+                    "tool the client runs are allowed"
+                )
         types = self._members(entry, ("type",))
         if not types:
             if self._wire is Wire.ANTHROPIC:
@@ -963,41 +1002,54 @@ class ProviderSidePolicy:
                 if not isinstance(message, _Pairs):
                     continue
                 for _, content in self._members(message, ("content",)):
-                    if not _array(content):
-                        continue
                     if self._wire is Wire.ANTHROPIC:
-                        self._check_anthropic_blocks(content, 0)
-                    else:
+                        self._check_anthropic_blocks(content)
+                    elif _array(content):
                         self._check_openai_parts(content)
         if self._wire is Wire.ANTHROPIC:
             for _, system in self._members(document, ("system",)):
-                self._check_anthropic_blocks(_array(system), 0)
+                self._check_anthropic_blocks(system)
 
-    def _check_anthropic_blocks(self, blocks: list[Any], depth: int) -> None:
-        if depth > _MAX_BLOCK_DEPTH:
-            raise ProviderSideRefused("content blocks nest too deep")
-        for block in blocks:
-            if not isinstance(block, _Pairs):
-                continue
-            kinds = self._members(block, ("type",))
-            kind = kinds[0][1] if kinds else None
-            if kind == "container_upload":
-                raise ProviderSideRefused("a container_upload block is refused")
-            for _, source in self._members(block, ("source",)):
-                if not isinstance(source, _Pairs):
-                    continue
-                source_kinds = self._members(source, ("type",))
-                source_kind = source_kinds[0][1] if source_kinds else None
-                if source_kind not in ("base64", "text", "content"):
-                    raise ProviderSideRefused(
-                        f"a {self._shown(source_kind)!r} source is refused: the provider "
-                        "would fetch it"
-                    )
-                for _, inner in self._members(source, ("content",)):
-                    self._check_anthropic_blocks(_array(inner), depth + 1)
-            if kind == "tool_result":
-                for _, inner in self._members(block, ("content",)):
-                    self._check_anthropic_blocks(_array(inner), depth + 1)
+    def _check_anthropic_blocks(self, content: Any) -> None:
+        """Walks every object in ``content`` (a message's content or the system
+        prompt), at any depth: blocks hold blocks along many paths (a tool result, a
+        document's content, a replayed web fetch or search result), so no one path
+        is enough. Every ``source`` met may only be ``base64``, ``text`` or
+        ``content``, and no ``container_upload`` block or Files API ``file_id``
+        appears anywhere. A ``source`` that is a string is a search result's citation
+        label, never fetched. Only a tool_use block's ``input`` is skipped: those are
+        the agent's own arguments."""
+        pending: list[tuple[Any, int]] = [(content, 0)]
+        while pending:
+            item, depth = pending.pop()
+            if isinstance(item, _Pairs):
+                if depth > _MAX_BLOCK_DEPTH:
+                    raise ProviderSideRefused("content blocks nest too deep")
+                kinds = self._members(item, ("type",))
+                kind = kinds[0][1] if kinds else None
+                if kind == "container_upload":
+                    raise ProviderSideRefused("a container_upload block is refused")
+                for _, source in self._members(item, ("source",)):
+                    if isinstance(source, _Pairs):
+                        self._check_anthropic_source(source)
+                for key, inner in item:
+                    if _folded(key) == _FILE_ID:
+                        raise ProviderSideRefused(
+                            "a Files API file is refused: the provider would read it"
+                        )
+                    if not (kind == "tool_use" and key == "input"):
+                        pending.append((inner, depth + 1))
+            elif isinstance(item, list):
+                pending.extend((inner, depth) for inner in item)
+
+    def _check_anthropic_source(self, source: _Pairs) -> None:
+        """A block's source holds the content itself, never a place to fetch it from."""
+        kinds = self._members(source, ("type",))
+        kind = kinds[0][1] if kinds else None
+        if kind not in ("base64", "text", "content"):
+            raise ProviderSideRefused(
+                f"a {self._shown(kind)!r} source is refused: the provider would fetch it"
+            )
 
     def _check_openai_parts(self, parts: list[Any]) -> None:
         allowed = ("text", "image_url", "input_audio", "file", "refusal")
