@@ -582,7 +582,7 @@ jobs:
             -t control:ci \
             .
 
-      - name: Check the image (uid 10001, entry points, migrations, no in-cell code)
+      - name: Check the image (uid 10001, entry points, migrations, no in-cell runtime)
         run: |
           set -euo pipefail
           test "$(docker image inspect --format '{{.Config.User}}' control:ci)" = 10001:10001
@@ -593,13 +593,15 @@ jobs:
           run python -m control.cli.migrate --help >/dev/null
           # the Alembic scripts ship with the image and have a head
           run python -c "from control.cli.migrations import head_revisions; assert head_revisions()"
-          # the campaign planner imports the adapters' base (the ModuleNotFoundError of run 49747477856)
-          run python -c "import agents.base, control.campaign.plan"
+          # the planner, runner and dashboard import the adapters (agents/) and the in-cell
+          # placement, policy and probe code (cell/): the ModuleNotFoundErrors of runs
+          # 49747477856 and 49759998932
+          run python -c "import agents.base, control.campaign.plan, control.api.app, control.runner.runner, control.runner.experiment, control.runner.selftest"
           run sh -c '
             set -eu
-            # the planner and runner import agents.base, so /app/agents ships; no in-cell
-            # code, no in-cell extras (mitmproxy), no dev group (pytest)
-            for p in /app/cell /app/tests /app/deploy /app/.git; do
+            # cell/ ships as a library only: without mitmproxy its runtimes (the tap and
+            # the injector add-ons) cannot start here. No dev group (pytest), no tests.
+            for p in /app/tests /app/deploy /app/.git; do
               if [ -e "$p" ]; then echo "unexpected in the image: $p"; exit 1; fi
             done
             for m in mitmproxy pytest; do
