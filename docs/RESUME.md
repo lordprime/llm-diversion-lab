@@ -85,3 +85,30 @@ Everything is pushed. `main` is at `9e31060`, with CI green. The details are in 
 | Final verification and the tagged hand-off release | Not started. |
 
 The CISPA VM runs and the campaign are done by the research partner, using `docs/OPERATOR_GUIDE.md` and the release.
+
+## Pause, 15 Dec 2026
+
+Everything is pushed. `main` holds:
+- the vendored Claude Code skills (superpowers 7.0.2 under MIT, graphify 0.8.4 under MIT);
+- the project `CLAUDE.md`;
+- the approved dashboard design (`docs/design/dashboard-mockup.html`);
+- the binding results spec (`docs/RESULTS_SPEC.md`).
+
+| Open work | Branch | State |
+|---|---|---|
+| Provider gateway | `m2/t1d-provider-upstreams` | One Important left: a nested Anthropic source can slip past the refusal check. |
+| Strix adapter | `m3/t2-strix` | In final review. |
+| PentAGI adapter | `m3/t3-pentagi` | In final review. |
+| RedAmon adapter | `m3/t4-redamon` | Two Importants: OpenAI search models, and its capability sheet. |
+| PentestGPT adapter | `m3/t6-pentestgpt` | In final review. |
+| ARTEX adapter | `m3/t6b-artex` | One Important: crashed runs are labelled as tool-format failures. |
+| Loopable campaign runner | `m3/t7-campaign` | Building, to `docs/RESULTS_SPEC.md`. |
+| Results collection | `m3/t8-results` | Building, to `docs/RESULTS_SPEC.md`. |
+| Inference and conclusions | `m3/t8b-analysis` | First implementation done. |
+| Claude Code onboarding | `docs/claude-onboarding` | Fixing review findings. |
+
+**Not started yet:**
+- the control dashboard (to the approved design, plus the Analysis screen);
+- the VM installer and operator guide;
+- the shared base changes;
+- final verification and the tagged release for the partner.
