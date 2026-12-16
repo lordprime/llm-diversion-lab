@@ -70,6 +70,12 @@ class CatalogSource(Protocol):
     def catalog(self, ef: ExperimentFile) -> RunCatalog: ...
 
 
+class ResultsRefresher(Protocol):
+    """Brings a campaign's stored results up to date (``ResultsMaterialiser``)."""
+
+    def refresh(self, campaign_id: str) -> object: ...
+
+
 class CampaignRunner(Protocol):
     """Runs an experiment's queue under a gate (:class:`control.runner.runner.Runner`)."""
 
@@ -233,7 +239,9 @@ class CampaignService:
         runner: Callable[[], CampaignRunner] | None = None,
         launcher: CampaignLauncher | None = None,
         release: str | None = None,
+        results: ResultsRefresher | None = None,
     ) -> None:
+        self._results = results
         self.planner = planner
         self.store = store
         self._catalog = catalog
@@ -594,6 +602,16 @@ class CampaignService:
             raise CampaignError("the stored definition does not match its wave")
         return ef
 
+    def _refresh_results(self, campaign_id: str) -> None:
+        """Catch the stored results up at the end of a wave. Derived data: a failure is
+        logged and never stops the campaign (``labctl results refresh`` repeats it)."""
+        if self._results is None:
+            return
+        try:
+            self._results.refresh(campaign_id)
+        except Exception:
+            log.exception("campaign %s: results not refreshed", campaign_id)
+
     # the long-running loop
 
     def run(self, campaign_id: str) -> RunOutcome:
@@ -613,7 +631,10 @@ class CampaignService:
         ef = self.current(record)
         runner = self._runner()
         while True:
-            results += runner.run_experiment(ef, gate=CampaignGate(self, ef))
+            try:
+                results += runner.run_experiment(ef, gate=CampaignGate(self, ef))
+            finally:
+                self._refresh_results(campaign_id)
             record = self.record(campaign_id)
             if record.state is not CampaignState.RUNNING:
                 return RunOutcome(record, results, added)

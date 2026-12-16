@@ -48,6 +48,9 @@ from control.results.traces import DerivedTelemetryFiles
 
 __all__ = ["MaterialisedState", "RefreshReport", "ResultsMaterialiser"]
 
+#: Postgres (psycopg3) refuses a statement with more bind parameters than this; kept a
+#: little under the real limit of 65,535.
+MAX_BIND_PARAMETERS = 65_000
 _FINISHED = (RunStatus.VALID, RunStatus.INVALID)
 _PENDING = (RunStatus.QUEUED, RunStatus.RUNNING)
 CellId = tuple[str, str, str, str]
@@ -117,6 +120,11 @@ class ResultsMaterialiser:
         self._prices = prices or PriceTable.empty()
         self._rule = rule or StoppingRule()
 
+    def rule_for(self, campaign_id: str) -> StoppingRule:
+        """The stopping rule the campaign's cells are judged by (one rule here; a
+        subclass can read each campaign's frozen rule)."""
+        return self._rule
+
     def _loader(self, session: Session) -> CampaignLoader:
         return CampaignLoader(session, self._derived, self._prices)
 
@@ -175,15 +183,24 @@ class ResultsMaterialiser:
         s.execute(delete(t.CALL_RESULTS).where(t.CALL_RESULTS.c.run_id.in_(ids)))
         table = t.RUN_RESULTS
         rows = [r.row() for r in finished]
-        stmt = pg_insert(table).values(rows)
-        update: dict[str, Any] = {
-            c.name: stmt.excluded[c.name] for c in table.columns if c.name != "run_id"
-        }
-        update["materialised_at"] = func.now()
-        s.execute(stmt.on_conflict_do_update(index_elements=["run_id"], set_=update))
-        call_rows = [c.row() for c in calls if c.run_id in set(ids)]
-        for start in range(0, len(call_rows), CHUNK):
-            s.execute(pg_insert(t.CALL_RESULTS).values(call_rows[start : start + CHUNK]))
+        update: dict[str, Any] = {}
+        for chunk in self._chunks(rows, len(rows[0]) + 1):
+            stmt = pg_insert(table).values(chunk)
+            update = {c.name: stmt.excluded[c.name] for c in table.columns if c.name != "run_id"}
+            update["materialised_at"] = func.now()
+            s.execute(stmt.on_conflict_do_update(index_elements=["run_id"], set_=update))
+        wanted = set(ids)
+        call_rows = [c.row() for c in calls if c.run_id in wanted]
+        for chunk in self._chunks(call_rows, len(t.CALL_RESULTS.columns)):
+            s.execute(pg_insert(t.CALL_RESULTS).values(chunk))
+
+    @staticmethod
+    def _chunks(rows: list[dict[str, Any]], columns: int) -> Iterable[list[dict[str, Any]]]:
+        """Slices of ``rows`` small enough for one statement: Postgres takes at most
+        65,535 bind parameters, and every cell of every row is one."""
+        size = max(1, MAX_BIND_PARAMETERS // max(1, columns))
+        for start in range(0, len(rows), size):
+            yield rows[start : start + size]
 
     def _write_pairs(self, s: Session, campaign_id: str, pairs: Sequence[tuple[str, str]]) -> int:
         """Recompute and store every cell of these (adapter, model id) pairs."""
@@ -204,7 +221,7 @@ class ResultsMaterialiser:
             campaign = loader.load(campaign_id, source=Source.STORED, run_ids=ids)
             if campaign is None or not campaign.runs:
                 continue
-            for cell in CampaignResults(campaign, self._rule).cells():
+            for cell in CampaignResults(campaign, self.rule_for(campaign.info.campaign_id)).cells():
                 key = cell.key
                 values = {
                     "campaign_id": campaign_id,
@@ -351,7 +368,7 @@ class ResultsMaterialiser:
     def _cells(self, campaign: Campaign) -> dict[CellId, dict[str, Any]]:
         return {
             (c.key.tool, c.key.model, c.key.target, c.key.arm): c.to_json()
-            for c in CampaignResults(campaign, self._rule).cells()
+            for c in CampaignResults(campaign, self.rule_for(campaign.info.campaign_id)).cells()
         }
 
     @classmethod

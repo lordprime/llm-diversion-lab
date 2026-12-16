@@ -22,7 +22,12 @@ from control.db import tables as t
 from control.db.engine import session_scope
 from control.results.fields import METRICS_VERSION
 from control.results.loader import CampaignLoader, Source
-from control.results.materialise import MaterialisedState, ResultsMaterialiser
+from control.results.materialise import (
+    MAX_BIND_PARAMETERS,
+    MaterialisedState,
+    ResultsMaterialiser,
+)
+from control.results.precision import StoppingRule
 from control.results.prices import PriceTable
 from control.results.traces import DerivedTelemetryFiles
 from tests.db.test_repo import add_run, seed_experiment
@@ -277,6 +282,42 @@ def test_differences_name_what_is_missing_and_stop_at_the_limit() -> None:
     found = full.differences(empty, limit=5)
     assert len(found) == 5 and all("only in the first" in line for line in found)
     assert "only in the second" in empty.differences(full)[0]
+
+
+# --------------------------------------------------------------------------- big writes
+
+
+def test_a_write_is_cut_into_statements_under_the_bind_parameter_limit() -> None:
+    chunks = list(ResultsMaterialiser._chunks([{"a": i} for i in range(1300)], 118))
+    assert all(len(c) * 118 <= MAX_BIND_PARAMETERS for c in chunks)
+    assert sum(len(c) for c in chunks) == 1300 and len(chunks) > 1
+    assert list(ResultsMaterialiser._chunks([], 118)) == []
+    # an absurd row wider than the limit still goes, one row to a statement
+    assert [len(c) for c in ResultsMaterialiser._chunks([{}, {}], 10**6)] == [1, 1]
+    assert [len(c) for c in ResultsMaterialiser._chunks([{}, {}], 0)] == [2]
+
+
+def test_runs_and_calls_are_stored_in_several_statements_and_still_equal_a_recompute(
+    seeded: SeededCampaign, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from control.results import materialise
+
+    # three rows to a statement: 6 runs and their calls need several of each
+    monkeypatch.setattr(materialise, "MAX_BIND_PARAMETERS", 3 * len(t.RUN_RESULTS.columns))
+    materialiser = _materialiser(seeded)
+    report = materialiser.refresh(seeded.ids["experiment_id"])
+    assert report.runs_written == len(_finished(seeded))
+    assert materialiser.check(seeded.ids["experiment_id"]) == []
+
+
+def test_a_cell_is_judged_by_the_rule_the_materialiser_is_given(seeded: SeededCampaign) -> None:
+    rule = StoppingRule(min_repetitions=2, max_repetitions=3, target_half_width=0.4)
+    materialiser = ResultsMaterialiser(
+        seeded.engine, DerivedTelemetryFiles(seeded.runs_dir), PRICES, rule
+    )
+    assert materialiser.rule_for("any") == rule
+    _record_all(seeded, materialiser)
+    assert materialiser.check(seeded.ids["experiment_id"]) == []
 
 
 # --------------------------------------------------------------------------- labctl

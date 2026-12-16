@@ -316,6 +316,7 @@ def service(
     *,
     runner: Callable[[], Any] | None = None,
     launcher: FakeLauncher | None = None,
+    results: Any = None,
 ) -> CampaignService:
     return CampaignService(
         planner=tree.planner(),
@@ -324,6 +325,7 @@ def service(
         runner=runner,
         launcher=launcher,
         release="v-test",
+        results=results,
     )
 
 
