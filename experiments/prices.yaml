@@ -1,0 +1,23 @@
+# The lab's price table: what each dated model snapshot costs, in US dollars per
+# million tokens (control/results/prices.py reads it).
+#
+# One entry per snapshot the campaign runs, never an alias. Copy the prices from the
+# provider's own price list on the day the campaign is planned, and change `version`
+# whenever any price changes: every run records the version its cost was worked out
+# with, and the results package refuses to mix versions.
+#
+# A call whose snapshot has no entry here is counted as unpriced (runs.csv
+# `unpriced_calls`), never priced at zero.
+#
+#   claude-example-20261001:
+#     provider: anthropic     # anthropic, openai or gemini
+#     input: 3.00             # uncached prompt tokens
+#     output: 15.00           # generated tokens, thinking included
+#     cache_read: 0.30        # prompt tokens read from a cache (default 0)
+#     cache_write: 3.75       # prompt tokens written to a cache (Anthropic; default 0)
+
+version: "2026-12-15-empty"
+currency: USD
+unit: per_million_tokens
+# no snapshot is priced yet: fill these in with the campaign's models (Task 9)
+models: {}

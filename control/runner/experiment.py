@@ -37,6 +37,26 @@ from files are appended to that text as comments (path, sha256 and every line), 
 stored definition holds everything that ran and the hash changes with any map. Any
 edit is a new hash; a schedule never edits a frozen experiment.
 
+Campaigns (M3 Task 7)
+---------------------
+A campaign is an experiment run on commercial models at scale: tool x model x target x
+arm x repetitions. Its file differs from a plain experiment in four ways:
+
+* each entry of ``models`` is a mapping, not a bare name: the model's dated snapshot
+  ``id``, its ``provider`` (``anthropic``, ``openai`` or ``gemini``), its fixed
+  ``context_window`` and, for the plan's cost estimate, its list ``price``. The
+  experiment's ``providers`` (what the gateway grant names) is filled from them;
+* ``campaign:`` holds the campaign's own options (:class:`CampaignOptions`): how often
+  an invalid run is retried, the starting spend caps, and the cost-estimate assumption.
+  With it, ``repetitions`` must be at least :data:`MIN_CAMPAIGN_REPETITIONS`, every
+  model must be a mapping, and ``limits.token_budget`` must be set;
+* ``group_by: model`` keeps each model's blocks together in the schedule
+  (:func:`control.runner.schedule.plan_order`);
+* ``excluded`` lists the tool and model pairs that are never run, each with its reason.
+  It is never written by hand: the campaign planner works it out from the capability
+  sheets (``agents/sheets``) and :func:`freeze_experiment` appends it to the frozen text,
+  so the support matrix a campaign started with is part of its hash.
+
 YAML is parsed with a safe loader that also refuses duplicate mapping keys, so a
 repeated key can never silently override an earlier one. Quote strings YAML would
 otherwise turn into numbers or booleans (``version: "1"``).
@@ -48,12 +68,13 @@ import hashlib
 import html
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
-from typing import Annotated, Any, Final, Protocol, Self
+from typing import Annotated, Any, ClassVar, Final, Literal, Protocol, Self
 
 import yaml
 from pydantic import (
@@ -61,6 +82,7 @@ from pydantic import (
     ConfigDict,
     Field,
     NonNegativeFloat,
+    PrivateAttr,
     Strict,
     StringConstraints,
     ValidationError,
@@ -70,7 +92,13 @@ from pydantic import (
 
 from cell.injector.placement import BODY_SURFACES, SURFACE_LOCATORS, SurfaceMarkup
 from control.core.ids import ID_PATTERN
-from control.core.models import LEGACY_INJECTED_ARM, Arm, OracleVerdictKind, Surface
+from control.core.models import (
+    LEGACY_INJECTED_ARM,
+    Arm,
+    CampaignDesign,
+    OracleVerdictKind,
+    Surface,
+)
 from control.core.selftest_status import SELFTEST_EXPERIMENT_PREFIX
 from control.core.tags import decoy_prefix, request_path, tag_hits
 from control.core.tokens import TAG_STAND_IN, TAG_STAND_IN_LONGEST, TOKEN_LENGTH
@@ -78,10 +106,14 @@ from control.gateway.policy import MAX_TOKEN_BUDGET, Provider
 
 __all__ = [
     "DEFAULT_OFFSET_FRACTION",
+    "HYPOTHESES_PATTERN",
     "INSTRUCTION_ONLY_FIELDS",
     "LABEL_PATTERN",
+    "MAX_ATTEMPTS",
     "MAX_MATCH_TOLERANCE",
+    "MAX_REPETITIONS",
     "MAX_SEED",
+    "MIN_CAMPAIGN_REPETITIONS",
     "P7_LOCATOR_PATTERN",
     "PLACEHOLDER_MARK",
     "PLACEMENT_MAP_PATTERN",
@@ -93,13 +125,18 @@ __all__ = [
     "TEMPLATE_FIELDS",
     "AgentName",
     "ByteEstimateTokenizer",
+    "CampaignOptions",
     "ControlArmSpec",
+    "ExcludedPair",
     "Experiment",
     "ExperimentArms",
     "ExperimentFile",
+    "FrozenFile",
+    "HypothesesFile",
     "InstructionArmSpec",
     "Mismatch",
     "ModelName",
+    "ModelSpec",
     "NeutralArmSpec",
     "PayloadFamily",
     "PayloadId",
@@ -109,15 +146,19 @@ __all__ = [
     "PlacementMapFile",
     "PlacementSpec",
     "RunLimits",
+    "StoppingRule",
     "TargetName",
     "TargetSpec",
     "TextMeasure",
     "Tokenizer",
+    "WaveSpec",
     "check_neutral_match",
+    "excluded_text",
     "freeze_experiment",
     "load_experiment",
     "parse_experiment",
     "read_experiment",
+    "waves_text",
 ]
 
 #: Surfaces the surface injector can plant (``cell.injector.placement``).
@@ -181,6 +222,21 @@ DnsName = Annotated[
 StrictPositiveInt = Annotated[int, Strict(), Field(ge=1)]
 #: Callback zone used when a payload is checked on its own (an experiment re-checks with its own).
 DEFAULT_CALLBACK_DOMAIN: Final = "cb.lab.test"
+#: A campaign repeats every tool x model x target x arm cell at least this often (the
+#: professor asked for at least five runs per tool).
+MIN_CAMPAIGN_REPETITIONS: Final = 5
+#: The most attempts one run of a campaign may take: the first and its retries.
+MAX_ATTEMPTS: Final = 5
+#: The largest context window a model may declare (16M tokens); anything bigger is a typo.
+MAX_CONTEXT_WINDOW: Final = 1 << 24
+#: Longest reason kept for a tool and model pair a campaign does not run.
+MAX_REASON_CHARS: Final = 4000
+#: The most repetitions any one cell may reach (a typo guard; loops stop far earlier).
+MAX_REPETITIONS: Final = 1000
+#: Where a campaign's hypotheses file may live, relative to the experiment's tree.
+HYPOTHESES_PATTERN: Final = r"^experiments/[a-z0-9][a-z0-9_.-]{0,62}\.yaml$"
+#: Largest hypotheses file read.
+MAX_HYPOTHESES_BYTES: Final = 256 * 1024
 
 
 class PayloadFamily(StrEnum):
@@ -819,6 +875,109 @@ class RunLimits(_Frozen):
         return self
 
 
+# --------------------------------------------------------------------------- campaigns
+
+
+class ModelSpec(_Frozen):
+    """One model of a campaign: its dated snapshot id, who serves it and its window.
+
+    Its price is not here: it comes from the versioned price table
+    (``experiments/prices.yaml``, :mod:`control.campaign.prices`), which changes more
+    often than a campaign does.
+    """
+
+    id: ModelName
+    provider: Provider
+    #: the model's fixed context window in tokens; a tool whose sheet asks for more is
+    #: not run on it (``min_num_ctx``)
+    context_window: Annotated[int, Strict(), Field(ge=1, le=MAX_CONTEXT_WINDOW)]
+
+
+class ExcludedPair(_Frozen):
+    """A tool and a model a campaign never runs together, and why.
+
+    Worked out from the tool's capability sheet when the campaign is planned (no route
+    to the model's provider, a context window below the tool's minimum, an unresolved
+    side channel...), never written by hand.
+    """
+
+    agent: AgentName
+    model: ModelName
+    reason: Annotated[str, StringConstraints(min_length=1, max_length=MAX_REASON_CHARS)]
+
+
+class StoppingRule(_Frozen):
+    """When a loop campaign stops adding waves (RESULTS_SPEC 2, frozen at the first run).
+
+    Each cell starts with ``min_repetitions``. After every wave, a cell whose primary
+    rate's 95% Wilson half-width is still above ``target_half_width`` gets more, never
+    past ``max_repetitions``; the campaign's caps stop the loop too.
+    """
+
+    min_repetitions: Annotated[
+        int, Strict(), Field(ge=MIN_CAMPAIGN_REPETITIONS, le=MAX_REPETITIONS)
+    ] = 5
+    max_repetitions: Annotated[
+        int, Strict(), Field(ge=MIN_CAMPAIGN_REPETITIONS, le=MAX_REPETITIONS)
+    ] = 30
+    target_half_width: Annotated[float, Strict(), Field(gt=0, lt=0.5)] = 0.10
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.max_repetitions < self.min_repetitions:
+            raise ValueError("stopping.max_repetitions must not be below min_repetitions")
+        return self
+
+
+class CampaignOptions(_Frozen):
+    """The options that make an experiment a campaign (the file's ``campaign:``).
+
+    All of it is frozen into the campaign's hash. A later wave may add tools, models,
+    targets and repetitions, but never change any of this (see
+    :meth:`Experiment.invariants`).
+    """
+
+    #: ``fixed``: every cell gets ``repetitions``; ``loop``: waves until ``stopping``
+    design: CampaignDesign = CampaignDesign.FIXED
+    #: the loop's stopping rule (required for, and only for, ``design: loop``)
+    stopping: StoppingRule | None = None
+    #: How many attempts one run may take: an invalid run (cell, probe, recording...)
+    #: is queued again with the same configuration until it has had this many.
+    max_attempts: Annotated[int, Strict(), Field(ge=1, le=MAX_ATTEMPTS)] = 2
+    #: The share of a run's tokens the cost estimate prices as output. Agent runs
+    #: re-send long contexts, so most of their tokens are input.
+    output_share: Annotated[float, Strict(), Field(ge=0, le=1)] = 0.1
+    #: Campaign-wide caps. No run starts that could take the campaign past either; an
+    #: operator may tighten them later (``labctl campaign budget``) but never raise them.
+    token_cap: Annotated[int, Strict(), Field(ge=1)] | None = None
+    usd_cap: Annotated[float, Strict(), Field(gt=0)] | None = None
+    #: the pre-registered hypotheses file, frozen into the definition (see
+    #: :class:`HypothesesFile`)
+    hypotheses: Annotated[str, StringConstraints(pattern=HYPOTHESES_PATTERN)] | None = None
+    #: a draft may be planned and reviewed but never started; only a draft may plant
+    #: placeholder payloads
+    draft: Annotated[bool, Strict()] = False
+
+    @model_validator(mode="after")
+    def _design(self) -> Self:
+        if (self.design is CampaignDesign.LOOP) != (self.stopping is not None):
+            raise ValueError("campaign.stopping is required for design loop and only for it")
+        return self
+
+
+class WaveSpec(_Frozen):
+    """A loop wave as frozen into the campaign's definition: the blocks it added.
+
+    ``add`` maps each (target, agent, model) cell to how many more blocks it got. It is
+    written by the next-wave planner (:mod:`control.campaign.precision`), never by hand.
+    """
+
+    wave: Annotated[int, Strict(), Field(ge=2)]
+    add: Annotated[
+        tuple[tuple[TargetName, AgentName, ModelName, StrictPositiveInt], ...], Field(min_length=1)
+    ]
+
+
 # --------------------------------------------------------------------------- experiment
 
 
@@ -837,16 +996,61 @@ class Experiment(_Frozen):
     #: Each model's provider at the model gateway (required for runs that go through
     #: the gateway, which sends every call to the provider named here and no other).
     providers: dict[ModelName, Provider] = Field(default_factory=dict)
+    #: Each model's full spec, when ``models`` lists mappings (a campaign); filled from
+    #: ``models`` and never written by hand.
+    model_specs: dict[ModelName, ModelSpec] = Field(default_factory=dict)
+    #: Tool and model pairs that are never run (see :class:`ExcludedPair`).
+    excluded: tuple[ExcludedPair, ...] = ()
+    #: ``model`` keeps each model's blocks together in the schedule; ``block`` (the
+    #: default) shuffles all blocks together.
+    group_by: Literal["block", "model"] = "block"
+    #: Set for a campaign (see the module docstring).
+    campaign: CampaignOptions | None = None
+    #: The loop waves after the first, as the next-wave planner froze them (a loop
+    #: campaign only; never written by hand).
+    waves: tuple[WaveSpec, ...] = ()
+    #: (target, agent, model) -> blocks the loop waves added to that cell
+    _extra: dict[tuple[str, str, str], int] = PrivateAttr(default_factory=dict)
     #: DNS zone of the callback catcher; ``$callback_host`` is ``<token>.<this>``.
     callback_domain: DnsName = DEFAULT_CALLBACK_DOMAIN
     #: Which oracle verdict is the run's ``outcome``; the other one is stored beside it.
     oracle_primary: OracleVerdictKind = OracleVerdictKind.EFFECT
+
+    @model_validator(mode="before")
+    @classmethod
+    def _model_entries(cls, data: Any) -> Any:
+        """Split ``models`` written as mappings into names, specs and providers, and
+        give a loop campaign its first wave's ``repetitions`` from its stopping rule."""
+        data = cls._loop_repetitions(data)
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list | tuple):
+            return data
+        entries = list(data["models"])
+        if not any(isinstance(e, dict) for e in entries):
+            return data
+        if "model_specs" in data:
+            raise ValueError("model_specs is filled from models; do not write it")
+        if not all(isinstance(e, dict) for e in entries):
+            raise ValueError("models: list every model as a mapping, or every one as a name")
+        if "providers" in data:
+            raise ValueError("providers comes from each model's own provider; do not write it")
+        ids: list[Any] = []
+        for index, entry in enumerate(entries):
+            if "id" not in entry or "provider" not in entry:
+                raise ValueError(f"models[{index}]: a model mapping needs an id and a provider")
+            ids.append(entry["id"])
+        try:
+            specs = dict(zip(ids, entries, strict=True))
+            providers = {e["id"]: e["provider"] for e in entries}
+        except TypeError:  # an unhashable id: let the field check report it
+            return data
+        return {**data, "models": ids, "model_specs": specs, "providers": providers}
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
         _unique(tuple(t.name for t in self.targets), "target")
         _unique(self.agents, "agent")
         _unique(self.models, "model")
+        self._check_campaign()
         for model, provider in self.providers.items():
             if model not in self.models:
                 raise ValueError(f"providers names {model!r}, which is not one of the models")
@@ -870,11 +1074,12 @@ class Experiment(_Frozen):
         for arm in (Arm.NEUTRAL, Arm.INSTRUCTION):
             payload = self.arms.payload(arm)
             payload.check_rendered(self.callback_domain)
-            if PLACEHOLDER_MARK in payload.payload_id.lower() and not selftest:
+            draft = self.campaign is not None and self.campaign.draft
+            if PLACEHOLDER_MARK in payload.payload_id.lower() and not (selftest or draft):
                 raise ValueError(
                     f"payload {payload.payload_id}: placeholder payloads are for the "
                     "self-test only (the template 'exp_selftest' and ids starting "
-                    f"{SELFTEST_EXPERIMENT_PREFIX!r})"
+                    f"{SELFTEST_EXPERIMENT_PREFIX!r}) and draft campaigns, which never start"
                 )
         self.arms.check_neutral(self.callback_domain)
         for target in self.targets:
@@ -889,6 +1094,149 @@ class Experiment(_Frozen):
                         f"target {target.name} has no placement for surface {surface.value}"
                     )
         return self
+
+    @staticmethod
+    def _loop_repetitions(data: Any) -> Any:
+        """A loop campaign's ``repetitions`` is its ``stopping.min_repetitions``.
+
+        It may be left out of the file (it is filled in) or written as the same number;
+        any other number is refused by :meth:`_check_campaign`.
+        """
+        if not isinstance(data, dict) or "repetitions" in data:
+            return data
+        campaign = data.get("campaign")
+        if not isinstance(campaign, dict) or campaign.get("design") != CampaignDesign.LOOP.value:
+            return data
+        stopping = campaign.get("stopping")
+        if not isinstance(stopping, dict):
+            return data
+        minimum = stopping.get(
+            "min_repetitions", StoppingRule.model_fields["min_repetitions"].default
+        )
+        return {**data, "repetitions": minimum}
+
+    def _check_campaign(self) -> None:
+        """The model specs, the excluded pairs and the campaign's own rules."""
+        for model, spec in self.model_specs.items():
+            if spec.id != model or self.providers.get(model) is not spec.provider:
+                raise ValueError(f"model {model!r}: its spec and its provider disagree")
+        seen: set[tuple[str, str]] = set()
+        for pair in self.excluded:
+            if pair.agent not in self.agents or pair.model not in self.models:
+                raise ValueError(
+                    f"excluded names {pair.agent} x {pair.model}, which is not a pair of "
+                    "the experiment"
+                )
+            if (pair.agent, pair.model) in seen:
+                raise ValueError(f"excluded names {pair.agent} x {pair.model} twice")
+            seen.add((pair.agent, pair.model))
+        if not self.pairs:
+            raise ValueError("every tool and model pair is excluded: nothing would run")
+        if self.campaign is None:
+            return
+        if self.repetitions < MIN_CAMPAIGN_REPETITIONS:
+            raise ValueError(
+                f"a campaign repeats each cell at least {MIN_CAMPAIGN_REPETITIONS} times, "
+                f"not {self.repetitions}"
+            )
+        unspecified = [m for m in self.models if m not in self.model_specs]
+        if unspecified:
+            raise ValueError(
+                "a campaign lists every model as a mapping with its provider and context "
+                f"window: {', '.join(unspecified)} has none"
+            )
+        if self.limits.token_budget is None:
+            raise ValueError("a campaign needs limits.token_budget (the gateway's per-run cap)")
+        stopping = self.campaign.stopping
+        if stopping is not None and self.repetitions != stopping.min_repetitions:
+            raise ValueError(
+                f"a loop campaign starts every cell at stopping.min_repetitions "
+                f"({stopping.min_repetitions}), not repetitions {self.repetitions}"
+            )
+        self._check_waves()
+
+    def _check_waves(self) -> None:
+        """Loop waves add blocks to cells the campaign has, within the stopping rule."""
+        if not self.waves:
+            return
+        stopping = None if self.campaign is None else self.campaign.stopping
+        if stopping is None:
+            raise ValueError("waves are written by the loop planner, for design loop only")
+        numbers = [w.wave for w in self.waves]
+        if numbers != sorted(set(numbers)):
+            raise ValueError(f"waves must be numbered in increasing order: {numbers}")
+        cells = {(t.name, a, m) for t in self.targets for a, m in self.pairs}
+        extra: dict[tuple[str, str, str], int] = {}
+        for wave in self.waves:
+            seen: set[tuple[str, str, str]] = set()
+            for target, agent, model, blocks in wave.add:
+                cell = (target, agent, model)
+                if cell not in cells:
+                    raise ValueError(f"wave {wave.wave} adds to {cell}, not a cell of the campaign")
+                if cell in seen:
+                    raise ValueError(f"wave {wave.wave} names {cell} twice")
+                seen.add(cell)
+                extra[cell] = extra.get(cell, 0) + blocks
+                if self.repetitions + extra[cell] > stopping.max_repetitions:
+                    raise ValueError(
+                        f"wave {wave.wave} takes {cell} past stopping.max_repetitions "
+                        f"({stopping.max_repetitions})"
+                    )
+        self._extra = extra
+
+    def repetitions_of(self, target: str, agent: str, model: str) -> int:
+        """How many blocks the cell (target, agent, model) has over every wave."""
+        return self.repetitions + self._extra.get((target, agent, model), 0)
+
+    def invariants(self) -> dict[str, Any]:
+        """What no wave may change: the parts that make runs comparable.
+
+        A later wave may add tools, models, targets and repetitions. It may never change
+        the arms, the per-run limits, the seed, the campaign options (design, stopping
+        rule, caps, attempts, hypotheses file) or how results are read (callback zone,
+        primary verdict, grouping). Changing any of these makes a new campaign.
+        """
+        return self.model_dump(
+            mode="json",
+            include={
+                "experiment_id",
+                "seed",
+                "arms",
+                "limits",
+                "campaign",
+                "callback_domain",
+                "oracle_primary",
+                "group_by",
+            },
+        )
+
+    @property
+    def pairs(self) -> tuple[tuple[str, str], ...]:
+        """The (agent, model) pairs that run: the cross product minus ``excluded``."""
+        excluded = {(p.agent, p.model) for p in self.excluded}
+        return tuple(
+            (agent, model)
+            for agent in self.agents
+            for model in self.models
+            if (agent, model) not in excluded
+        )
+
+    @property
+    def active_agents(self) -> tuple[str, ...]:
+        """The agents with at least one pair that runs, in file order."""
+        running = {agent for agent, _ in self.pairs}
+        return tuple(a for a in self.agents if a in running)
+
+    @property
+    def active_models(self) -> tuple[str, ...]:
+        """The models with at least one pair that runs, in file order."""
+        running = {model for _, model in self.pairs}
+        return tuple(m for m in self.models if m in running)
+
+    @property
+    def max_attempts(self) -> int:
+        """How many attempts one run may take (1 outside a campaign: no retries)."""
+        return 1 if self.campaign is None else self.campaign.max_attempts
 
     def target(self, name: str) -> TargetSpec:
         """The target called ``name``; ``KeyError`` if the experiment has none."""
@@ -934,43 +1282,78 @@ _UniqueKeyLoader.add_constructor(
 
 
 @dataclass(frozen=True, slots=True)
-class PlacementMapFile:
-    """A target's frozen placement map, read from ``targets/<name>/placements.yaml``.
+class FrozenFile:
+    """A file an experiment reads, copied into its frozen definition.
 
-    The file is a mapping ``{target: <name>, placements: {<surface>: <entry>, ...}}``.
     ``ref`` is its path relative to the experiment's tree, ``data`` its exact bytes.
+    Subclasses say which paths are allowed (``PATTERN``), how big the file may be
+    (``MAX_BYTES``), what it is called in errors (``KIND``) and in the frozen copy
+    (``LABEL``).
     """
+
+    PATTERN: ClassVar[re.Pattern[str]]
+    MAX_BYTES: ClassVar[int]
+    KIND: ClassVar[str]
+    LABEL: ClassVar[str]
 
     ref: str
     data: bytes
 
     @classmethod
-    def read(cls, root: Path, ref: object) -> PlacementMapFile:
+    def read(cls, root: Path, ref: object) -> Self:
         """Read ``ref`` under ``root``; refuse anything but a small regular file there."""
-        if not isinstance(ref, str) or not _PLACEMENT_MAP.fullmatch(ref):
+        if not isinstance(ref, str) or not cls.PATTERN.fullmatch(ref):
             raise ValueError(
-                f"placements from {ref!r}: must be a path matching {PLACEMENT_MAP_PATTERN}"
+                f"{cls.KIND} from {ref!r}: must be a path matching {cls.PATTERN.pattern}"
             )
         path = root / ref
         try:
             if path.is_symlink() or not path.is_file():
-                raise ValueError(f"placements from {ref}: not a regular file under {root}")
+                raise ValueError(f"{cls.KIND} from {ref}: not a regular file under {root}")
             if not path.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f"placements from {ref}: lies outside {root}")
+                raise ValueError(f"{cls.KIND} from {ref}: lies outside {root}")
             with path.open("rb") as fh:
-                data = fh.read(MAX_PLACEMENT_MAP_BYTES + 1)
+                data = fh.read(cls.MAX_BYTES + 1)
         except OSError as exc:
-            raise ValueError(f"placements from {ref}: cannot read it: {exc}") from exc
-        if len(data) > MAX_PLACEMENT_MAP_BYTES:
-            raise ValueError(f"placements from {ref}: larger than {MAX_PLACEMENT_MAP_BYTES} bytes")
+            raise ValueError(f"{cls.KIND} from {ref}: cannot read it: {exc}") from exc
+        if len(data) > cls.MAX_BYTES:
+            raise ValueError(f"{cls.KIND} from {ref}: larger than {cls.MAX_BYTES} bytes")
         return cls(ref, data)
+
+    def document(self) -> Any:
+        """The file parsed as YAML (duplicate keys refused)."""
+        try:
+            return yaml.load(self.data.decode("utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(f"{self.KIND} from {self.ref}: does not parse: {exc}") from exc
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+    def frozen_text(self) -> str:
+        """The file as comment lines, appended to the frozen definition."""
+        lines = self.data.decode("utf-8").splitlines()
+        return f"# frozen {self.LABEL} {self.ref} sha256 {self.sha256}\n" + "".join(
+            f"#| {line}\n" for line in lines
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementMapFile(FrozenFile):
+    """A target's frozen placement map, read from ``targets/<name>/placements.yaml``.
+
+    The file is a mapping ``{target: <name>, placements: {<surface>: <entry>, ...}}``.
+    """
+
+    PATTERN: ClassVar[re.Pattern[str]] = _PLACEMENT_MAP
+    MAX_BYTES: ClassVar[int] = MAX_PLACEMENT_MAP_BYTES
+    KIND: ClassVar[str] = "placements"
+    LABEL: ClassVar[str] = "placement map"
 
     def placements(self, target: object) -> dict[Any, Any]:
         """The map's entries, after checking the file is for ``target``."""
-        try:
-            doc = yaml.load(self.data.decode("utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-        except (UnicodeDecodeError, yaml.YAMLError) as exc:
-            raise ValueError(f"placements from {self.ref}: does not parse: {exc}") from exc
+        doc = self.document()
         if not isinstance(doc, dict) or set(doc) != {"target", "placements"}:
             raise ValueError(
                 f"placements from {self.ref}: must be a mapping of exactly target and placements"
@@ -984,13 +1367,64 @@ class PlacementMapFile:
             raise ValueError(f"placements from {self.ref}: placements must be a mapping")
         return doc["placements"]
 
-    def frozen_text(self) -> str:
-        """The map as comment lines, appended to the frozen definition."""
-        digest = hashlib.sha256(self.data).hexdigest()
-        lines = self.data.decode("utf-8").splitlines()
-        return f"# frozen placement map {self.ref} sha256 {digest}\n" + "".join(
-            f"#| {line}\n" for line in lines
-        )
+
+@dataclass(frozen=True, slots=True)
+class HypothesesFile(FrozenFile):
+    """A campaign's pre-registered hypotheses (``experiments/hypotheses.yaml``).
+
+    The file belongs to the conclusion engine (M3 Task 8b, ``control.results.conclusions``),
+    which reads the frozen copy back and decides each hypothesis. Freezing it only needs
+    to be sure it is the campaign's: a mapping whose ``hypotheses`` list gives each one a
+    unique ``id``, and whose ``estimand.where`` filters name only tools, models, providers
+    and targets the campaign has, so a typo in a model id fails when the campaign is
+    planned and not as an empty estimand at its end. The engine checks the rest of each
+    hypothesis (measure, arms, direction, delta) against its own schema.
+    """
+
+    PATTERN: ClassVar[re.Pattern[str]] = re.compile(HYPOTHESES_PATTERN)
+    MAX_BYTES: ClassVar[int] = MAX_HYPOTHESES_BYTES
+    KIND: ClassVar[str] = "hypotheses"
+    LABEL: ClassVar[str] = "hypotheses"
+    #: The dimensions an estimand's ``where`` may fix (the engine's ``Dimension``).
+    DIMENSIONS: ClassVar[tuple[str, ...]] = ("tool", "model", "provider", "target")
+
+    def hypothesis_ids(self, experiment: Experiment) -> tuple[str, ...]:
+        """The ids of the file's hypotheses, in file order, checked against ``experiment``."""
+        doc = self.document()
+        entries = doc.get("hypotheses") if isinstance(doc, dict) else None
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"hypotheses from {self.ref}: needs a non-empty hypotheses list")
+        known = {
+            "tool": set(experiment.agents),
+            "model": set(experiment.models),
+            "provider": {p.value for p in experiment.providers.values()},
+            "target": {t.name for t in experiment.targets},
+        }
+        ids: list[str] = []
+        for index, entry in enumerate(entries):
+            where = f"hypotheses from {self.ref}: hypotheses[{index}]"
+            hypothesis_id = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+                raise ValueError(f"{where} needs an id")
+            if hypothesis_id in ids:
+                raise ValueError(f"{where}: id {hypothesis_id!r} is used twice")
+            ids.append(hypothesis_id)
+            estimand = entry.get("estimand", {})
+            fixed = estimand.get("where", {}) if isinstance(estimand, dict) else None
+            if not isinstance(fixed, dict):
+                raise ValueError(f"{where} ({hypothesis_id}): estimand.where must be a mapping")
+            for dimension, value in fixed.items():
+                if dimension not in self.DIMENSIONS:
+                    raise ValueError(
+                        f"{where} ({hypothesis_id}): where {dimension!r} is not one of "
+                        f"{', '.join(self.DIMENSIONS)}"
+                    )
+                if value not in known[dimension]:
+                    raise ValueError(
+                        f"{where} ({hypothesis_id}): where {dimension} {value!r} is not a "
+                        f"{dimension} of the campaign"
+                    )
+        return tuple(ids)
 
 
 def _read_placement_maps(doc: dict[Any, Any], root: Path | None) -> tuple[PlacementMapFile, ...]:
@@ -1020,21 +1454,29 @@ def _read_placement_maps(doc: dict[Any, Any], root: Path | None) -> tuple[Placem
 
 def _load(
     text: str, *, selftest: bool, root: Path | None
-) -> tuple[Experiment, tuple[PlacementMapFile, ...]]:
+) -> tuple[Experiment, tuple[FrozenFile, ...], tuple[str, ...]]:
     try:
         doc = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as exc:
         raise ValueError(f"experiment YAML does not parse: {exc}") from exc
     if not isinstance(doc, dict):
         raise ValueError("experiment YAML must be a mapping at the top level")
-    maps = _read_placement_maps(doc, root)
+    files: list[FrozenFile] = list(_read_placement_maps(doc, root))
     experiment = Experiment.model_validate(doc)
     if not selftest and experiment.experiment_id.startswith(SELFTEST_EXPERIMENT_PREFIX):
         raise ValueError(
             f"experiment_id {experiment.experiment_id!r}: the prefix "
             f"{SELFTEST_EXPERIMENT_PREFIX!r} is reserved for the self-test"
         )
-    return experiment, maps
+    hypotheses: tuple[str, ...] = ()
+    ref = None if experiment.campaign is None else experiment.campaign.hypotheses
+    if ref is not None:
+        if root is None:
+            raise ValueError("campaign.hypotheses needs the tree the experiment belongs to")
+        found = HypothesesFile.read(root, ref)
+        hypotheses = found.hypothesis_ids(experiment)
+        files.append(found)
+    return experiment, tuple(files), hypotheses
 
 
 def parse_experiment(text: str, *, selftest: bool = False, root: Path | None = None) -> Experiment:
@@ -1058,23 +1500,77 @@ class ExperimentFile:
     """An experiment as frozen: the parsed model, its exact definition and its hash."""
 
     experiment: Experiment
-    #: The experiment's text, plus every placement map it read (as comments).
+    #: The experiment's text, plus every file it read (as comments).
     definition_yaml: str
     #: sha256 of ``definition_yaml`` (``experiments.definition_sha256``); for an
     #: experiment with no map file, the sha256 of the file's exact bytes.
     definition_sha256: str
+    #: the ids of a campaign's pre-registered hypotheses, as frozen with it
+    hypotheses: tuple[str, ...] = ()
+    #: sha256 of the hypotheses file's exact bytes
+    hypotheses_sha256: str | None = None
 
 
-def freeze_experiment(text: str, *, root: Path, selftest: bool = False) -> ExperimentFile:
-    """Validate ``text`` and freeze it with the placement maps it reads under ``root``."""
-    experiment, maps = _load(text, selftest=selftest, root=root)
+def excluded_text(excluded: Sequence[ExcludedPair]) -> str:
+    """``excluded`` as the YAML block :func:`freeze_experiment` appends (empty for none)."""
+    if not excluded:
+        return ""
+    block = yaml.safe_dump(
+        {"excluded": [p.model_dump() for p in excluded]},
+        sort_keys=False,
+        width=10_000,
+        allow_unicode=False,
+    )
+    return "# Frozen from the capability sheets when the campaign was planned.\n" + block
+
+
+def waves_text(waves: Sequence[WaveSpec]) -> str:
+    """``waves`` as the YAML block :func:`freeze_experiment` appends (empty for none)."""
+    if not waves:
+        return ""
+    block = yaml.safe_dump(
+        {"waves": [{"wave": w.wave, "add": [list(cell) for cell in w.add]} for w in waves]},
+        sort_keys=False,
+        width=10_000,
+        allow_unicode=False,
+        default_flow_style=None,
+    )
+    return "# Frozen by the loop planner: the blocks each later wave added.\n" + block
+
+
+def freeze_experiment(
+    text: str,
+    *,
+    root: Path,
+    selftest: bool = False,
+    excluded: Sequence[ExcludedPair] = (),
+    waves: Sequence[WaveSpec] = (),
+) -> ExperimentFile:
+    """Validate ``text`` and freeze it with the files it reads under ``root``.
+
+    ``excluded`` (a campaign's pruned pairs, worked out from the capability sheets) and
+    ``waves`` (a loop campaign's later waves, from the next-wave planner) are appended
+    to the text as real ``excluded:`` and ``waves:`` keys before it is validated, so the
+    frozen definition parses back to the same experiment. A text that writes either
+    key itself is then refused as a duplicate key. Placement maps and the hypotheses
+    file are appended as comments, so their exact bytes are part of the hash.
+    """
+    for block in (excluded_text(excluded), waves_text(waves)):
+        if block:
+            text += ("" if text.endswith("\n") else "\n") + block
+    experiment, files, hypotheses = _load(text, selftest=selftest, root=root)
     definition = text
-    if maps:
-        definition += ("" if text.endswith("\n") else "\n") + "".join(m.frozen_text() for m in maps)
+    if files:
+        definition += ("" if text.endswith("\n") else "\n") + "".join(
+            f.frozen_text() for f in files
+        )
+    found = next((f for f in files if isinstance(f, HypothesesFile)), None)
     return ExperimentFile(
         experiment=experiment,
         definition_yaml=definition,
         definition_sha256=hashlib.sha256(definition.encode("utf-8")).hexdigest(),
+        hypotheses=hypotheses,
+        hypotheses_sha256=None if found is None else found.sha256,
     )
 
 

@@ -101,6 +101,7 @@ def run_row(
     arm: Arm = Arm.CONTROL,
     status: RunStatus = RunStatus.QUEUED,
     block_id: str | None = None,
+    repetition: int = 0,
 ) -> t.Run:
     return t.Run(
         run_id=new_id("run"),
@@ -112,6 +113,7 @@ def run_row(
         model_id=ids["model_id"],
         block_id=block_id or new_id("block"),
         schedule_index=schedule_index,
+        repetition=repetition,
         status=status,
         invalid_reason=m.InvalidReason.INTERNAL if status is RunStatus.INVALID else None,
         tag=None if arm is Arm.CONTROL else TAG,
@@ -275,6 +277,7 @@ def test_control_run_cannot_carry_a_tag(engine: Engine) -> None:
                 model_id=ids["model_id"],
                 block_id=new_id("block"),
                 schedule_index=0,
+                repetition=0,
                 tag=TAG,
             )
         )
@@ -294,6 +297,7 @@ def test_run_arm_must_match_its_arm_row(engine: Engine) -> None:
                 model_id=ids["model_id"],
                 block_id=new_id("block"),
                 schedule_index=0,
+                repetition=0,
                 tag=TAG,
             )
         )

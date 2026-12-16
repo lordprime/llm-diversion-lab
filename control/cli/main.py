@@ -17,6 +17,13 @@ Commands (each takes ``--json`` for scripting):
   recorded in the self-test status file (``labctl status``, ``/metrics``), after an
   "in progress" marker recorded before it starts. SIGTERM and SIGHUP end it through
   ``SystemExit`` (exit 128 + signal), so its cell is still torn down.
+* ``labctl campaign plan|start|status|pause|resume|stop|budget|wave|extend|run``:
+  campaigns (:mod:`control.campaign`). ``plan PATH`` reads only the tree; the others
+  write the campaign's rows through :class:`~control.campaign.service.CampaignService`,
+  the same code the dashboard calls. ``run --resume ID`` is the long-running loop the
+  systemd unit ``lab-campaign@ID.service`` executes (exit 0 nothing more to do, 1 a
+  passing failure that systemd retries, 2 an operator must act; see
+  :mod:`control.campaign.lab`).
 * ``labctl models list|pull ID|rm ID``: the Ollama models on a GPU host
   (:mod:`control.cli.models`). Admin only: refused inside a container or cell, without
   root, and (for a pull) while a run cell is in flight. It reaches Ollama only through
@@ -52,12 +59,15 @@ from sqlalchemy import Engine, pool
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from control.campaign.lab import LabCampaignHost
+from control.campaign.plan import CampaignError
+from control.campaign.service import CampaignService
 from control.cli import doctor, queries
 from control.cli.export import FORMATS, MixedVersionsError, TelemetryTable
 from control.cli.models import ModelsError, OllamaAdmin
 from control.cli.settings import ConfigError, LabSettings, read_env_file
 from control.core.logging import configure_logging, redact_text
-from control.core.models import RunStatus
+from control.core.models import CampaignState, RunStatus
 from control.core.selftest_status import (
     SelftestResult,
     SelftestStatusError,
@@ -67,6 +77,8 @@ from control.core.selftest_status import (
 from control.db.engine import create_db_engine
 from control.runner import selftest
 from control.runner.compose_backend import SubprocessRunner
+from control.runner.runner import CellLeftBehindError, HostLockError
+from control.runner.store import StoreError
 
 __all__ = ["EXIT_FAIL", "EXIT_OK", "EXIT_USAGE", "build_parser", "main"]
 
@@ -500,6 +512,200 @@ def _cmd_models_rm(args: argparse.Namespace, settings: LabSettings) -> int:
     return EXIT_OK
 
 
+# --------------------------------------------------------------------- campaigns
+
+
+def _campaign_host(settings: LabSettings) -> LabCampaignHost:
+    return LabCampaignHost(settings)
+
+
+def _with_service[T](settings: LabSettings, fn: Callable[[CampaignService], T]) -> T:
+    """Call ``fn`` with the host's campaign service; campaign and database errors become
+    a failure (exit 1)."""
+    engine = _engine(settings)
+    try:
+        return fn(_campaign_host(settings).service(engine))
+    except (CampaignError, StoreError) as exc:
+        raise _Failure(str(exc)) from None
+    except SQLAlchemyError as exc:
+        reason = getattr(exc, "orig", None) or exc
+        raise _Failure(
+            "database error: " + redact_text(f"{type(reason).__name__}: {reason}".splitlines()[0])
+        ) from None
+    finally:
+        engine.dispose()
+
+
+def _print_record(args: argparse.Namespace, record: Any) -> int:
+    if args.json:
+        _json(record.to_json())
+    else:
+        _out(
+            f"campaign {record.campaign_id}: {record.state.value}"
+            + (f" ({record.stop_reason.value})" if record.stop_reason else "")
+            + f" - {record.state_reason or ''}"
+        )
+    return EXIT_OK
+
+
+def _cmd_campaign_plan(args: argparse.Namespace, settings: LabSettings) -> int:
+    try:
+        plan = _campaign_host(settings).planner().plan(args.path)
+    except CampaignError as exc:
+        raise _Failure(str(exc)) from None
+    if args.json:
+        _json(plan.to_json())
+    else:
+        sys.stdout.write(plan.render_text())
+    return EXIT_OK if not plan.blockers else EXIT_FAIL
+
+
+def _cmd_campaign_start(args: argparse.Namespace, settings: LabSettings) -> int:
+    record = _with_service(settings, lambda svc: svc.start(args.path, launch=not args.foreground))
+    _print_record(args, record)
+    if args.foreground:
+        return _run_campaign(settings, record.campaign_id)
+    return EXIT_OK
+
+
+def _cmd_campaign_status(args: argparse.Namespace, settings: LabSettings) -> int:
+    if args.campaign is None:
+        records = _with_service(settings, lambda svc: svc.campaigns())
+        if args.json:
+            _json([r.to_json() for r in records])
+        elif not records:
+            _out("no campaigns")
+        for record in [] if args.json else records:
+            _out(
+                f"{record.campaign_id}  {record.state.value}  {record.design.value}  "
+                f"waves {len(record.waves)}  {record.source_path}"
+            )
+        return EXIT_OK
+    status = _with_service(settings, lambda svc: svc.status(args.campaign, preview=args.preview))
+    if args.json:
+        _json(status.to_json())
+    else:
+        sys.stdout.write(status.render_text())
+    return EXIT_OK
+
+
+def _cmd_campaign_pause(args: argparse.Namespace, settings: LabSettings) -> int:
+    return _print_record(
+        args, _with_service(settings, lambda svc: svc.pause(args.campaign, args.reason))
+    )
+
+
+def _cmd_campaign_resume(args: argparse.Namespace, settings: LabSettings) -> int:
+    record = _with_service(
+        settings, lambda svc: svc.resume(args.campaign, launch=not args.foreground)
+    )
+    _print_record(args, record)
+    if args.foreground:
+        return _run_campaign(settings, record.campaign_id)
+    return EXIT_OK
+
+
+def _cmd_campaign_stop(args: argparse.Namespace, settings: LabSettings) -> int:
+    return _print_record(
+        args,
+        _with_service(settings, lambda svc: svc.stop(args.campaign, args.reason, final=args.final)),
+    )
+
+
+#: What ``--tokens`` or ``--usd`` take to clear an operator's cap (back to the frozen one).
+CLEAR_CAP: Final = "none"
+
+
+def _cap(value: str, kind: Callable[[str], Any]) -> Any:
+    """A cap's value, or :data:`CLEAR_CAP` kept as it is (``None`` means "not given")."""
+    return CLEAR_CAP if value == CLEAR_CAP else kind(value)
+
+
+def _cmd_campaign_budget(args: argparse.Namespace, settings: LabSettings) -> int:
+    def given(value: Any, current: Any) -> Any:
+        if value is None:
+            return current
+        return None if value == CLEAR_CAP else value
+
+    def change(svc: CampaignService) -> Any:
+        record = svc.record(args.campaign)
+        return svc.budget(
+            args.campaign,
+            token_cap=given(args.tokens, record.token_cap),
+            usd_cap=given(args.usd, record.usd_cap),
+        )
+
+    if args.tokens is None and args.usd is None:
+        raise _Failure("give --tokens and/or --usd (a number, or none to clear it)", EXIT_USAGE)
+    return _print_record(args, _with_service(settings, change))
+
+
+def _cmd_campaign_wave(args: argparse.Namespace, settings: LabSettings) -> int:
+    plan = _with_service(settings, lambda svc: svc.next_wave(args.campaign, apply=args.apply))
+    if args.json:
+        _json(plan.to_json())
+        return EXIT_OK
+    if plan.stop_reason is not None:
+        _out(f"no next wave: the loop stops ({plan.stop_reason.value})")
+        return EXIT_OK
+    verb = "added" if args.apply else "would add"
+    _out(f"wave {plan.wave} {verb} {plan.blocks} blocks ({plan.runs} runs):")
+    for target, agent, model, blocks in plan.additions:
+        _out(f"  {agent} x {model} on {target}: +{blocks}")
+    return EXIT_OK
+
+
+def _cmd_campaign_extend(args: argparse.Namespace, settings: LabSettings) -> int:
+    return _print_record(args, _with_service(settings, lambda svc: svc.extend(args.campaign)))
+
+
+#: ``run`` exits 2 for what an operator must fix (systemd does not restart on it).
+EXIT_OPERATOR: Final = 2
+
+
+def _run_campaign(settings: LabSettings, campaign_id: str) -> int:
+    """The long-running loop (see :mod:`control.campaign.lab` for the exit statuses)."""
+    configure_logging(level="INFO", stream=sys.stderr)
+    previous = _exit_on_signals()
+    engine = _engine(settings)
+    try:
+        service = _campaign_host(settings).service(engine)
+        try:
+            outcome = service.run(campaign_id)
+        except CellLeftBehindError as exc:
+            service.store.set_state(
+                campaign_id,
+                CampaignState.PAUSED,
+                reason=f"a cell was left behind; clean up, then resume: {exc}"[:4000],
+            )
+            sys.stderr.write(f"labctl campaign run: {exc}\n")
+            return EXIT_OPERATOR
+    except (CampaignError, StoreError) as exc:
+        sys.stderr.write(f"labctl campaign run: {exc}\n")
+        return EXIT_OPERATOR
+    except (HostLockError, SQLAlchemyError, OSError) as exc:
+        sys.stderr.write(
+            "labctl campaign run: "
+            + redact_text(f"{type(exc).__name__}: {exc}".splitlines()[0])
+            + "\n"
+        )
+        return EXIT_FAIL
+    finally:
+        engine.dispose()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    record = outcome.campaign
+    _out(
+        f"campaign {record.campaign_id}: {record.state.value} after {len(outcome.results)} "
+        f"run(s) and {outcome.waves_added} new wave(s) - {record.state_reason or ''}"
+    )
+    return EXIT_OK
+
+
+def _cmd_campaign_run(args: argparse.Namespace, settings: LabSettings) -> int:
+    return _run_campaign(settings, args.resume)
+
+
 # --------------------------------------------------------------------- parser
 
 
@@ -508,6 +714,16 @@ def _positive(value: str) -> int:
     if n < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return n
+
+
+def _usd_amount(value: str) -> float:
+    try:
+        amount = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an amount") from None
+    if not 0 < amount < float("inf"):
+        raise argparse.ArgumentTypeError("must be above 0")
+    return amount
 
 
 def _cell_range(value: str) -> IPv4Network:
@@ -520,7 +736,9 @@ def _cell_range(value: str) -> IPv4Network:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
-        description="LLM Diversion Lab control CLI (read-only except selftest and models).",
+        description=(
+            "LLM Diversion Lab control CLI (read-only except selftest, models and campaign)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
@@ -591,6 +809,81 @@ def build_parser() -> argparse.ArgumentParser:
         help="first target only, containment probed in one cell (after a deploy)",
     )
     p.add_argument("--json", action="store_true", help="JSON output")
+
+    campaign = sub.add_parser(
+        "campaign",
+        help="plan, start and steer campaigns",
+        description="plan, start, pause, resume, stop, budget and extend campaigns",
+    )
+    camp = campaign.add_subparsers(dest="campaign_command", metavar="COMMAND", required=True)
+    p = add(
+        "plan",
+        "print a campaign file's matrix, waves, cost and blockers",
+        _cmd_campaign_plan,
+        parent=camp,
+    )
+    p.add_argument("path", metavar="PATH", help="campaign file, relative to the release tree")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add("start", "register a campaign and launch its runner", _cmd_campaign_start, parent=camp)
+    p.add_argument("path", metavar="PATH", help="campaign file, relative to the release tree")
+    p.add_argument(
+        "--foreground", action="store_true", help="run it in this shell, not the systemd unit"
+    )
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "status",
+        "one campaign's state, queue and spend (or all campaigns)",
+        _cmd_campaign_status,
+        parent=camp,
+    )
+    p.add_argument("campaign", metavar="ID", nargs="?", help="the campaign (none: list them)")
+    p.add_argument("--preview", action="store_true", help="also plan a loop's next wave")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add("pause", "finish the current run, then hold", _cmd_campaign_pause, parent=camp)
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument("--reason", default="paused by an operator", help="why (kept on the campaign)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add("resume", "go on after a pause or a stop", _cmd_campaign_resume, parent=camp)
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument(
+        "--foreground", action="store_true", help="run it in this shell, not the systemd unit"
+    )
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "stop",
+        "stop the runner now (or end the campaign with --final)",
+        _cmd_campaign_stop,
+        parent=camp,
+    )
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument("--reason", default="stopped by an operator", help="why (kept on the campaign)")
+    p.add_argument("--final", action="store_true", help="end the campaign for good")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "budget",
+        "tighten the campaign's caps (never above the frozen ones)",
+        _cmd_campaign_budget,
+        parent=camp,
+    )
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument("--tokens", type=lambda v: _cap(v, _positive), help="token cap, or none")
+    p.add_argument("--usd", type=lambda v: _cap(v, _usd_amount), help="spend cap in USD, or none")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "wave", "preview (or --apply) a loop campaign's next wave", _cmd_campaign_wave, parent=camp
+    )
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument("--apply", action="store_true", help="append the wave to the queue")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "extend", "add a wave from the campaign's edited file", _cmd_campaign_extend, parent=camp
+    )
+    p.add_argument("campaign", metavar="ID")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p = add(
+        "run", "the long-running loop (the systemd unit runs this)", _cmd_campaign_run, parent=camp
+    )
+    p.add_argument("--resume", metavar="ID", required=True, help="the campaign to run")
 
     models = sub.add_parser(
         "models",

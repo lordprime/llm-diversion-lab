@@ -25,6 +25,8 @@ from tests.db.test_repo import add_run, seed_experiment
 
 EXPECTED_TABLES = {
     "experiments",
+    "campaigns",
+    "campaign_waves",
     "arms",
     "targets",
     "agents",
@@ -92,9 +94,9 @@ def _tables(url: str) -> set[str]:
 
 
 #: The migration chain from base to head: one line, no branches, each revision on its
-#: predecessor (the gateway's grants came as 0012, after the three arms, and its
-#: providers and token budget as 0013).
-EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 14)]
+#: predecessor (the gateway's grants came as 0012, after the three arms, its
+#: providers and token budget as 0013, and the campaigns' control rows as 0014).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 15)]
 
 
 def test_the_migrations_form_one_linear_chain() -> None:
@@ -414,11 +416,12 @@ CHAIN_MARKS = {
     "0011": ("runs", "block_id"),
     "0012": ("gateway_grants", None),
     "0013": ("gateway_grants", "token_budget"),
+    "0014": ("campaigns", None),
 }
 
 
 def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
-    """0013 -> 0007 one step at a time, then back up: each step adds or removes only
+    """0014 -> 0007 one step at a time, then back up: each step adds or removes only
     its own change, and the database reports exactly the revision it is at."""
     cfg = alembic_config(db_url)
     order = list(CHAIN_MARKS)
@@ -444,7 +447,7 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         assert ("pair_id" in _columns(db_url)) is (revision < "0011")
 
     command.upgrade(cfg, "head")
-    assert_at("0013")
+    assert_at("0014")
     for revision in reversed(["0007", *order[:-1]]):
         command.downgrade(cfg, "-1")
         assert_at(revision)
@@ -458,7 +461,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     refused, and the database stays where it was."""
     cfg = alembic_config(db_url)
     command.upgrade(cfg, "head")
-    for target in ("0014", "0013a", "13", "'; DROP TABLE runs; --"):
+    for target in ("0015", "0014a", "14", "'; DROP TABLE runs; --"):
         with pytest.raises(CommandError):
             command.upgrade(cfg, target)
         with pytest.raises(CommandError):
@@ -466,7 +469,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     with pytest.raises(CommandError):
         command.upgrade(cfg, "+1")
     with pytest.raises(CommandError):
-        command.downgrade(cfg, "-14")
+        command.downgrade(cfg, "-15")
     assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
 
 
@@ -610,3 +613,84 @@ def _columns(url: str, table: str = "runs") -> set[str]:
         return {c["name"] for c in inspect(eng).get_columns(table)}
     finally:
         eng.dispose()
+
+
+def test_the_campaign_migration_backfills_repetitions_and_guards_its_waves(
+    db_url: str,
+) -> None:
+    """0014 gives every run its block's repetition (the block's rank in its cell by
+    schedule position, as the runner worked it out before) and wave 1; stepping below
+    it is refused while any run belongs to a later wave."""
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    engine = create_db_engine(db_url)
+    try:
+        ids = seed_experiment(engine)
+        # three blocks of one cell, inserted out of schedule order
+        late, first, middle = (add_run(engine, ids, schedule_index=index) for index in (6, 0, 3))
+        command.downgrade(cfg, "0013")
+        assert "repetition" not in _columns(db_url, "runs")
+        command.upgrade(cfg, "0014")
+        with session_scope(engine) as s:
+            got = dict(s.execute(text("SELECT run_id, repetition FROM runs")).all())
+            waves = set(s.scalars(text("SELECT wave FROM runs")).all())
+        assert got == {first: 0, middle: 1, late: 2}
+        assert waves == {1}
+        with session_scope(engine) as s:
+            s.execute(update(t.Run).where(t.Run.run_id == late).values(wave=2))
+        with pytest.raises(RuntimeError, match="later campaign wave"):
+            command.downgrade(cfg, "0013")
+        with pytest.raises(IntegrityError), session_scope(engine) as s:
+            s.execute(update(t.Run).where(t.Run.run_id == late).values(wave=0))
+        with pytest.raises(IntegrityError), session_scope(engine) as s:
+            s.execute(update(t.Run).where(t.Run.run_id == late).values(repetition=-1))
+    finally:
+        engine.dispose()
+
+
+def test_a_campaign_row_is_finished_exactly_when_it_has_a_stop_reason(engine: Engine) -> None:
+    ids = seed_experiment(engine)
+    base = {
+        "campaign_id": ids["experiment_id"],
+        "source_path": "experiments/c.yaml",
+        "design": "fixed",
+        "campaign_sha256": "a" * 64,
+    }
+    for bad in (
+        {"state": "finished"},
+        {"state": "running", "stop_reason": "budget"},
+        {"state": "running", "token_cap": 0},
+        {"state": "running", "usd_cap": 0},
+    ):
+        with pytest.raises(IntegrityError), session_scope(engine) as s:
+            s.execute(t.Campaign.__table__.insert().values(**(base | bad)))
+    # the database itself refuses a state or a design the code does not know
+    for column, value in (("state", "sleeping"), ("design", "sometimes")):
+        row = base | {"state": "running", column: value}
+        with pytest.raises(IntegrityError), session_scope(engine) as s:
+            s.execute(
+                text(
+                    "INSERT INTO campaigns (campaign_id, source_path, design, "
+                    "campaign_sha256, state) VALUES (:campaign_id, :source_path, :design, "
+                    ":campaign_sha256, :state)"
+                ),
+                row,
+            )
+    with session_scope(engine) as s:
+        s.execute(t.Campaign.__table__.insert().values(**base, state="running"))
+    for bad_wave in (
+        {"wave": 1, "kind": "loop"},
+        {"wave": 2, "kind": "initial"},
+        {"wave": 1, "kind": "initial", "runs": 4, "blocks": 1},
+        {"wave": 0, "kind": "initial"},
+    ):
+        row = {
+            "campaign_id": ids["experiment_id"],
+            "definition_yaml": "x",
+            "definition_sha256": "b" * 64,
+            "plan_sha256": "c" * 64,
+            "blocks": 1,
+            "runs": 3,
+        } | bad_wave
+        with pytest.raises(IntegrityError), session_scope(engine) as s:
+            s.execute(t.CampaignWave.__table__.insert().values(**row))

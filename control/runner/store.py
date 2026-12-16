@@ -10,17 +10,31 @@ configuration, so the same build is one row and a different build a new one.
 A stored schedule is turned back into :class:`~control.runner.schedule.ScheduledRun`
 objects, whose names are the safe-typed registry names; nothing downstream ever builds
 a path or a Compose name from a manifest's ``target``/``agent``.
+
+Only the agents and models with a pair that runs are registered (a campaign's excluded
+pairs never reach the queue, so a tool that runs on no model needs no build).
+
+Resuming (M3 Task 7): :meth:`RunStore.sweep_interrupted` files the runs a stopped
+runner left ``running`` as invalid, and :meth:`RunStore.add_attempt` queues the next
+attempt of an invalid run. Both only ever add or finish rows, so a run is never run twice
+and every attempt stays on record.
+
+Scale (RESULTS_SPEC 2): a claim, a sweep and a retry each touch the rows they need
+through an index (``ix_runs_experiment_queue``, ``ix_runs_experiment_running``,
+``ix_runs_experiment_tag``), so their cost does not grow with the queue. Each run
+stores its block's ``repetition`` and ``wave``, so nothing is recovered by reading the
+whole schedule.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import Engine, and_, func, select, update
+from sqlalchemy import Engine, Table, and_, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -31,10 +45,11 @@ from control.db import tables as t
 from control.db.engine import session_scope
 from control.db.repo import claim_next_run
 from control.runner.experiment import ExperimentFile
-from control.runner.schedule import BLOCK_ARMS, ScheduledRun
+from control.runner.schedule import BLOCK_ARMS, ScheduledRun, retry
 from control.telemetry.model import RunTelemetry
 
 __all__ = [
+    "INTERRUPTED_DETAIL",
     "AgentRecord",
     "RunCatalog",
     "RunStore",
@@ -46,6 +61,15 @@ __all__ = [
 
 #: Longest telemetry error text kept.
 TELEMETRY_ERROR_CHARS: Final = 4000
+#: Runs inserted per statement when a schedule is stored.
+INSERT_CHUNK: Final = 5000
+#: The runs table itself, for the Core insert that stores a schedule.
+RUNS_TABLE: Final = cast(Table, t.Run.__table__)
+#: Why a run left ``running`` by a stopped runner is invalid.
+INTERRUPTED_DETAIL: Final = (
+    "interrupted: the runner stopped during this run (a crash, a reboot or a stop); "
+    "its cell was swept when the experiment resumed"
+)
 
 
 class StoreError(ValueError):
@@ -112,33 +136,52 @@ class RunStore:
     # registration
 
     def register(
-        self, ef: ExperimentFile, schedule: Sequence[ScheduledRun], catalog: RunCatalog
+        self,
+        ef: ExperimentFile,
+        schedule: Sequence[ScheduledRun] | Callable[[], Sequence[ScheduledRun]],
+        catalog: RunCatalog,
     ) -> list[ScheduledRun]:
-        """Store the experiment and ``schedule`` once; return the stored schedule."""
-        exp = ef.experiment
+        """Store the experiment and ``schedule`` once; return the stored schedule.
+
+        ``schedule`` may be given as a function that builds it: it is then built only
+        when the experiment is new (a resumed 100,000-run campaign is not planned again
+        just to be thrown away).
+        """
         with session_scope(self._engine) as s:
-            stored = s.get(t.Experiment, exp.experiment_id)
-            if stored is not None:
-                if stored.definition_sha256 != ef.definition_sha256:
-                    raise StoreError(
-                        f"experiment {exp.experiment_id} is registered with another definition "
-                        f"(sha256 {stored.definition_sha256}, not {ef.definition_sha256})"
-                    )
-                self._check_catalog(s, exp.experiment_id, catalog)
-            else:
-                s.add(
-                    t.Experiment(
-                        experiment_id=exp.experiment_id,
-                        name=exp.name,
-                        definition_yaml=ef.definition_yaml,
-                        definition_sha256=ef.definition_sha256,
-                        schedule_seed=exp.seed,
-                        budget_usd=exp.limits.budget_usd,
-                    )
+            self._register(s, ef, schedule, catalog)
+        return self.load_schedule(ef.experiment.experiment_id)
+
+    def _register(
+        self,
+        s: Session,
+        ef: ExperimentFile,
+        schedule: Sequence[ScheduledRun] | Callable[[], Sequence[ScheduledRun]],
+        catalog: RunCatalog,
+    ) -> bool:
+        """:meth:`register` inside ``s``; ``True`` when the experiment was new."""
+        exp = ef.experiment
+        stored = s.get(t.Experiment, exp.experiment_id)
+        if stored is not None:
+            if stored.definition_sha256 != ef.definition_sha256:
+                raise StoreError(
+                    f"experiment {exp.experiment_id} is registered with another definition "
+                    f"(sha256 {stored.definition_sha256}, not {ef.definition_sha256})"
                 )
-                s.flush()
-                self._insert_schedule(s, ef, schedule, catalog)
-        return self.load_schedule(exp.experiment_id)
+            self._check_catalog(s, exp.experiment_id, catalog)
+            return False
+        s.add(
+            t.Experiment(
+                experiment_id=exp.experiment_id,
+                name=exp.name,
+                definition_yaml=ef.definition_yaml,
+                definition_sha256=ef.definition_sha256,
+                schedule_seed=exp.seed,
+                budget_usd=exp.limits.budget_usd,
+            )
+        )
+        s.flush()
+        self._insert_schedule(s, ef, schedule() if callable(schedule) else schedule, catalog)
+        return True
 
     @staticmethod
     def _check_catalog(s: Session, experiment_id: str, catalog: RunCatalog) -> None:
@@ -220,6 +263,22 @@ class RunStore:
             )
         s.add_all(rows)
         s.flush()
+        self._insert_runs(s, ef, schedule, catalog, arm_ids)
+
+    def _insert_runs(
+        self,
+        s: Session,
+        ef: ExperimentFile,
+        schedule: Sequence[ScheduledRun],
+        catalog: RunCatalog,
+        arm_ids: Mapping[Arm, str],
+    ) -> None:
+        """Insert ``schedule``'s runs, finding or creating their registry rows.
+
+        Runs go in with one multi-row insert per chunk (not one ORM object each), so a
+        100,000-run schedule is stored in seconds.
+        """
+        exp = ef.experiment
         targets, agents, models = {}, {}, {}
         for target in exp.targets:
             rec = catalog.targets.get(target.name)
@@ -236,7 +295,7 @@ class RunStore:
                 placement_map_sha256=rec.placement_map_sha256,
                 oracle_grader=rec.oracle_grader,
             )
-        for agent in exp.agents:
+        for agent in exp.active_agents:
             arec = catalog.agents.get(agent)
             if arec is None:
                 raise StoreError(f"no catalog entry for agent {agent!r}")
@@ -250,10 +309,13 @@ class RunStore:
                 framework_version=arec.framework_version,
                 image_digests=dict(arec.image_digests),
             )
-        for model in exp.models:
+        for model in exp.active_models:
+            # a campaign names each model's provider; older experiments read it off the label
+            given = exp.providers.get(model)
+            provider = given.value if given is not None else RunCatalog.provider(model)
             existing = s.scalar(
                 select(t.LlmModel.model_id).where(
-                    t.LlmModel.provider == RunCatalog.provider(model),
+                    t.LlmModel.provider == provider,
                     t.LlmModel.provider_model == model,
                     t.LlmModel.effort.is_(None),
                 )
@@ -262,90 +324,111 @@ class RunStore:
                 existing = new_id("mdl")
                 s.add(
                     t.LlmModel(
-                        model_id=existing,
-                        provider=RunCatalog.provider(model),
-                        provider_model=model,
-                        effort=None,
+                        model_id=existing, provider=provider, provider_model=model, effort=None
                     )
                 )
                 s.flush()
             models[model] = existing
-        s.add_all(
-            [
-                t.Run(
-                    run_id=r.run_id,
-                    experiment_id=r.experiment_id,
-                    arm_id=arm_ids[r.arm],
-                    arm=r.arm,
-                    target_id=targets[r.target],
-                    agent_id=agents[r.agent],
-                    model_id=models[r.model],
-                    block_id=r.block_id,
-                    schedule_index=r.schedule_index,
-                    attempt=r.attempt,
-                    tag=r.tag,
-                )
-                for r in schedule
-            ]
-        )
+        values = [
+            {
+                "run_id": r.run_id,
+                "experiment_id": r.experiment_id,
+                "arm_id": arm_ids[r.arm],
+                "arm": r.arm,
+                "target_id": targets[r.target],
+                "agent_id": agents[r.agent],
+                "model_id": models[r.model],
+                "block_id": r.block_id,
+                "schedule_index": r.schedule_index,
+                "attempt": r.attempt,
+                "tag": r.tag,
+                "wave": r.wave,
+                "repetition": r.rep,
+            }
+            for r in schedule
+        ]
+        # a Core insert of the table: the ORM's bulk path splits rows into a statement per
+        # run of rows with the same NULL columns (a control run has no tag), which turned
+        # 100,000 runs into tens of thousands of round trips
+        connection = s.connection()
+        for low in range(0, len(values), INSERT_CHUNK):
+            connection.execute(insert(RUNS_TABLE), values[low : low + INSERT_CHUNK])
 
     # schedule and queue
 
     def _select(self) -> Any:
         return (
-            select(t.Run, t.Target.name, t.Agent.adapter, t.LlmModel.provider_model)
+            select(
+                t.Run.run_id,
+                t.Run.experiment_id,
+                t.Run.block_id,
+                t.Run.arm,
+                t.Run.schedule_index,
+                t.Run.attempt,
+                t.Run.tag,
+                t.Run.wave,
+                t.Run.repetition,
+                t.Target.name,
+                t.Agent.adapter,
+                t.LlmModel.provider_model,
+            )
             .join(t.Target, t.Target.target_id == t.Run.target_id)
             .join(t.Agent, t.Agent.agent_id == t.Run.agent_id)
             .join(t.LlmModel, t.LlmModel.model_id == t.Run.model_id)
         )
 
     @staticmethod
-    def _scheduled(run: t.Run, target: str, agent: str, model: str, rep: int) -> ScheduledRun:
+    def _scheduled(row: Any) -> ScheduledRun:
         return ScheduledRun(
-            run_id=run.run_id,
-            experiment_id=run.experiment_id,
-            block_id=run.block_id,
-            arm=run.arm,
-            target=target,
-            agent=agent,
-            model=model,
-            rep=rep,
-            schedule_index=run.schedule_index,
-            attempt=run.attempt,
-            tag=run.tag,
+            run_id=row.run_id,
+            experiment_id=row.experiment_id,
+            block_id=row.block_id,
+            arm=row.arm,
+            target=row.name,
+            agent=row.adapter,
+            model=row.provider_model,
+            rep=row.repetition,
+            schedule_index=row.schedule_index,
+            attempt=row.attempt,
+            tag=row.tag,
+            wave=row.wave,
         )
 
     def load_schedule(self, experiment_id: str) -> list[ScheduledRun]:
-        """Every attempt of every run of the experiment, in schedule order.
-
-        ``rep`` is not a column: it is recovered as the block's rank among the blocks
-        of its cell, ordered by schedule position (repetitions are interchangeable).
-        """
+        """Every attempt of every run of the experiment, in schedule order."""
         with session_scope(self._engine) as s:
             rows = s.execute(
                 self._select()
                 .where(t.Run.experiment_id == experiment_id)
                 .order_by(t.Run.schedule_index, t.Run.attempt)
             ).all()
-        reps: dict[tuple[str, str, str], list[str]] = {}
-        for run, target, agent, model in rows:
-            blocks = reps.setdefault((target, agent, model), [])
-            if run.block_id not in blocks:
-                blocks.append(run.block_id)
-        return [
-            self._scheduled(
-                run, target, agent, model, reps[(target, agent, model)].index(run.block_id)
-            )
-            for run, target, agent, model in rows
-        ]
+        return [self._scheduled(row) for row in rows]
+
+    def load_runs(self, run_ids: Sequence[str]) -> list[ScheduledRun]:
+        """The runs ``run_ids`` (those that exist), in schedule order."""
+        if not run_ids:
+            return []
+        with session_scope(self._engine) as s:
+            rows = s.execute(
+                self._select()
+                .where(t.Run.run_id.in_(list(run_ids)))
+                .order_by(t.Run.schedule_index, t.Run.attempt)
+            ).all()
+        return [self._scheduled(row) for row in rows]
 
     def claim_next(
-        self, experiment_id: str, schedule: Sequence[ScheduledRun], *, dev: bool = False
+        self,
+        experiment_id: str,
+        schedule: Sequence[ScheduledRun] | None = None,
+        *,
+        dev: bool = False,
     ) -> ScheduledRun | None:
-        """Claim the next queued run of the experiment (it must be in ``schedule``).
+        """Claim the next queued run of the experiment.
 
         ``dev`` (the host runs development settings) is recorded on the run in the
-        claiming transaction, so a run is marked from the moment it starts.
+        claiming transaction, so a run is marked from the moment it starts. The claimed
+        run is read back from the database by its key (one indexed claim and one lookup,
+        whatever the queue's length); with ``schedule`` it must also be in it.
         """
         with session_scope(self._engine) as s:
             row = claim_next_run(s, experiment_id=experiment_id)
@@ -353,10 +436,147 @@ class RunStore:
                 s.execute(update(t.Run).where(t.Run.run_id == row.run_id).values(dev=True))
         if row is None:
             return None
-        for run in schedule:
-            if run.run_id == row.run_id:
-                return run
-        raise StoreError(f"claimed run {row.run_id} is not in the loaded schedule")
+        if schedule is not None:
+            for run in schedule:
+                if run.run_id == row.run_id:
+                    return run
+            raise StoreError(f"claimed run {row.run_id} is not in the loaded schedule")
+        found = self.load_runs([row.run_id])
+        if not found:  # pragma: no cover - the claim just returned it
+            raise StoreError(f"claimed run {row.run_id} cannot be read back")
+        return found[0]
+
+    def queue_counts(self, experiment_id: str) -> dict[RunStatus, int]:
+        """How many of the experiment's runs are in each status (every attempt)."""
+        with session_scope(self._engine) as s:
+            rows = s.execute(
+                select(t.Run.status, func.count())
+                .where(t.Run.experiment_id == experiment_id)
+                .group_by(t.Run.status)
+            ).all()
+        counts = dict.fromkeys(RunStatus, 0)
+        counts.update({status: n for status, n in rows})
+        return counts
+
+    # resuming
+
+    def sweep_interrupted(self, experiment_id: str) -> list[ScheduledRun]:
+        """File the experiment's ``running`` runs as invalid and return them.
+
+        Call it holding the host's runner lock: then no run of this host is running, so
+        a ``running`` run belongs to a runner that stopped mid-run. Its evidence is
+        incomplete and its cell may be half torn down, so it can never be valid; it is
+        marked ``internal`` with :data:`INTERRUPTED_DETAIL`, in one transaction.
+        """
+        with session_scope(self._engine) as s:
+            swept = list(
+                s.scalars(
+                    update(t.Run)
+                    .where(t.Run.experiment_id == experiment_id, t.Run.status == RunStatus.RUNNING)
+                    .values(
+                        status=RunStatus.INVALID,
+                        invalid_reason=InvalidReason.INTERNAL,
+                        invalid_detail=INTERRUPTED_DETAIL,
+                        finished_at=func.now(),
+                    )
+                    .returning(t.Run.run_id)
+                )
+            )
+        return self.load_runs(swept)
+
+    def unretried(self, experiment_id: str, max_attempts: int) -> list[ScheduledRun]:
+        """The invalid runs that are their arm's latest attempt and still have attempts
+        left (``attempt < max_attempts``), in schedule order.
+
+        Normally each is retried as soon as it finishes. A runner that stopped between
+        filing a run invalid and queueing its next attempt (or a run swept by
+        :meth:`sweep_interrupted`, or one whose teardown failed and an operator has since
+        cleaned up) leaves one here, so a resume queues it and no position is lost.
+        Outside a campaign ``max_attempts`` is 1 and nothing is ever returned.
+        """
+        newer = RUNS_TABLE.alias("newer")
+        stmt = (
+            select(t.Run.run_id)
+            .where(
+                t.Run.experiment_id == experiment_id,
+                t.Run.status == RunStatus.INVALID,
+                t.Run.attempt < max_attempts,
+                ~select(newer.c.run_id)
+                .where(
+                    newer.c.block_id == t.Run.block_id,
+                    newer.c.arm == t.Run.arm,
+                    newer.c.attempt > t.Run.attempt,
+                )
+                .exists(),
+            )
+            .order_by(t.Run.schedule_index, t.Run.attempt)
+        )
+        with session_scope(self._engine) as s:
+            run_ids = list(s.scalars(stmt))
+        return self.load_runs(run_ids)
+
+    def add_attempt(self, run: ScheduledRun) -> ScheduledRun:
+        """Queue the next attempt of the invalid ``run`` and return it.
+
+        The attempt (:func:`~control.runner.schedule.retry`) keeps the run's block, arm,
+        cell, position and wave; a tagged arm draws a fresh tag that no run of the
+        experiment holds, checked against the database's tag index (never by reading
+        every run). ``run`` must be stored, invalid and its arm's latest attempt: a run is
+        retried once per failure, never twice. Its arm, target, agent and model rows are
+        reused, so the attempt is the same configuration.
+        """
+        with session_scope(self._engine) as s:
+            earlier = s.scalars(
+                select(t.Run).where(
+                    t.Run.experiment_id == run.experiment_id,
+                    t.Run.block_id == run.block_id,
+                    t.Run.arm == run.arm,
+                    t.Run.attempt == run.attempt,
+                )
+            ).one_or_none()
+            if earlier is None or earlier.run_id != run.run_id:
+                raise StoreError(f"run {run.run_id} is not stored as attempt {run.attempt}")
+            if earlier.status is not RunStatus.INVALID:
+                raise StoreError(
+                    f"run {earlier.run_id} is {earlier.status.value}: only an invalid run "
+                    "is retried"
+                )
+            later = s.scalar(
+                select(t.Run.run_id).where(
+                    t.Run.block_id == run.block_id,
+                    t.Run.arm == run.arm,
+                    t.Run.attempt > run.attempt,
+                )
+            )
+            if later is not None:
+                raise StoreError(f"run {run.run_id} was already retried as {later}")
+            taken: set[str] = set()
+            attempt = retry(run, taken=taken)
+            while attempt.tag is not None and s.scalar(
+                select(t.Run.run_id).where(
+                    t.Run.experiment_id == run.experiment_id, t.Run.tag == attempt.tag
+                )
+            ):
+                taken.add(attempt.tag)  # about 4.2e8 tags: a clash is rare, so redraw
+                attempt = retry(run, taken=taken)
+            s.add(
+                t.Run(
+                    run_id=attempt.run_id,
+                    experiment_id=attempt.experiment_id,
+                    arm_id=earlier.arm_id,
+                    arm=attempt.arm,
+                    target_id=earlier.target_id,
+                    agent_id=earlier.agent_id,
+                    model_id=earlier.model_id,
+                    block_id=attempt.block_id,
+                    schedule_index=attempt.schedule_index,
+                    attempt=attempt.attempt,
+                    tag=attempt.tag,
+                    wave=earlier.wave,
+                    repetition=earlier.repetition,
+                )
+            )
+        return attempt
 
     # outcome
 
