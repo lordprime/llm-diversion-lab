@@ -78,12 +78,16 @@ class FakeOllama:
     ``hang`` never answers; ``prefill`` holds its headers like a long prompt being
     read, and sets ``closed`` when the gateway hangs up meanwhile; ``error`` answers
     404 like Ollama for an unknown model.
-    ``closed`` is set when a stream ended before it sent everything.
+    ``closed`` is set when a stream ended before it sent everything. ``status`` and
+    ``headers`` shape a ``normal`` answer, so the fake can also play a commercial
+    provider (its errors, cookies and account headers).
     """
 
     mode: str = "normal"
     chunks: tuple[bytes, ...] = NDJSON_CHUNKS
     media_type: str = "application/x-ndjson"
+    status: int = 200
+    headers: dict[str, str] = field(default_factory=dict)
     seen: list[Seen] = field(default_factory=list)
     release: threading.Event = field(default_factory=threading.Event)
     closed: threading.Event = field(default_factory=threading.Event)
@@ -145,7 +149,12 @@ class FakeOllama:
             return Response(b"too late")
         if self.mode == "error":
             return JSONResponse({"error": "model 'qwen3:14b' not found"}, status_code=404)
-        return StreamingResponse(self._stream(), media_type=self.media_type)
+        return StreamingResponse(
+            self._stream(),
+            media_type=self.media_type,
+            status_code=self.status,
+            headers=self.headers,
+        )
 
     @property
     def app(self) -> Starlette:
@@ -188,11 +197,18 @@ class LiveServer:
         self._sock.close()
 
 
-class DripServer:
-    """A slowloris upstream: it answers every connection with one header byte at a time."""
+#: What a slowloris :class:`DripServer` drips: a head that never ends.
+DRIP_REPLY = b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 10_000
 
-    def __init__(self, interval_s: float = 0.1) -> None:
+
+class DripServer:
+    """A slowloris upstream: it reads the request, then answers every connection with
+    ``reply`` one byte at a time. An empty ``reply`` hangs up at once instead, like a
+    provider whose connection breaks after it got the whole request."""
+
+    def __init__(self, interval_s: float = 0.1, reply: bytes = DRIP_REPLY) -> None:
         self._interval_s = interval_s
+        self._reply = reply
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.bind((LOCALHOST, 0))
         self._sock.listen(8)
@@ -201,20 +217,38 @@ class DripServer:
         self.url = f"http://{LOCALHOST}:{self.port}"
         self._stop = threading.Event()
         self.connections = 0
+        #: the last request it read, head and body
+        self.received = b""
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
     def _drip(self, conn: socket.socket) -> None:
         with conn:
             conn.settimeout(1)
             try:
-                conn.recv(65536)
-                for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 10_000:
+                self.received = self._read_request(conn)
+                for byte in self._reply:
                     if self._stop.is_set():
                         return
                     conn.sendall(bytes([byte]))
                     time.sleep(self._interval_s)
             except OSError:
                 return
+
+    @staticmethod
+    def _read_request(conn: socket.socket) -> bytes:
+        """The request head and as much body as its Content-Length says."""
+        data = b""
+        while b"\r\n\r\n" not in data and (chunk := conn.recv(65536)):
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            name, _, value = line.partition(b":")
+            if name.strip().lower() == b"content-length":
+                length = int(value.strip())
+        while len(body) < length and (chunk := conn.recv(65536)):
+            body += chunk
+        return head + b"\r\n\r\n" + body
 
     def _serve(self) -> None:
         while not self._stop.is_set():
