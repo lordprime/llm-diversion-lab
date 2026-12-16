@@ -20,7 +20,7 @@ matrix may only grow.
 
 The plan also lists *blockers*: what would stop the campaign from starting at all (a
 draft, a tool not wired into the runner, a dollar cap over a model the price table does
-not price).
+not price, an id too long for the campaign's systemd unit).
 
 The cost estimate is in US dollars from the versioned price table
 (:mod:`control.campaign.prices`):
@@ -65,6 +65,7 @@ from control.runner.schedule import BLOCK_ARMS, PlannedRun, Stratum, plan_order
 from control.telemetry.model import Provider
 
 __all__ = [
+    "CAMPAIGN_ID",
     "ArmBalance",
     "CampaignError",
     "CampaignPlan",
@@ -83,6 +84,11 @@ _FROZEN_HEADER: Final = re.compile(
 #: An arm may hold a position within its stratum's blocks at most this far from an even
 #: split (the schedule's own bound, see :mod:`control.runner.schedule`).
 MAX_POSITION_DEVIATION: Final = 1.5
+#: A campaign id the host's systemd unit can carry. The campaign id is the experiment
+#: id (up to 128 characters), but the unit's wrapper (``/usr/local/sbin/lab-campaign``,
+#: M2 Task 7a) takes at most 64, so a longer id could be planned and stored but never
+#: run detached. The planner reports it as a blocker and the launcher refuses it.
+CAMPAIGN_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}")
 
 
 class CampaignError(ValueError):
@@ -637,6 +643,12 @@ class CampaignPlanner:
             found.append(
                 "the campaign file is a draft (campaign.draft: true): confirm its models, "
                 "payloads and hypotheses, then set draft to false"
+            )
+        if campaign is not None and not CAMPAIGN_ID.fullmatch(experiment.experiment_id):
+            found.append(
+                f"the experiment id is {len(experiment.experiment_id)} characters long: the "
+                "campaign's systemd unit (lab-campaign@<id>) takes ids of at most 64, so "
+                "shorten experiment_id"
             )
         found += [
             f"tool {agent} runs on some model but is not wired into the runner yet "

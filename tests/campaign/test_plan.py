@@ -345,6 +345,18 @@ def test_blockers_name_every_reason_a_campaign_cannot_start(tree: CampaignTree) 
     assert "BLOCKED" in plan.render_text()
 
 
+@pytest.mark.parametrize(("length", "blocked"), [(1, False), (64, False), (65, True), (128, True)])
+def test_an_id_the_systemd_unit_cannot_carry_is_a_blocker(
+    tree: CampaignTree, length: int, blocked: bool
+) -> None:
+    # experiment ids go up to 128 characters; the unit's wrapper takes at most 64
+    tree.write(campaign_doc(experiment_id="e" * length))
+    blockers = tree.planner().plan(tree.FILE).blockers
+    assert any("systemd unit" in b for b in blockers) is blocked
+    if blocked:
+        assert f"{length} characters" in " ".join(blockers)
+
+
 def test_a_priced_campaign_with_a_spend_cap_has_no_price_blocker(tree: CampaignTree) -> None:
     tree.prices()
     tree.write(campaign_doc(campaign={"usd_cap": 100.0}))

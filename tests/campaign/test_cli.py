@@ -244,14 +244,18 @@ class _Commands:
         return CommandResult(tuple(argv), self.returncode, b"", self.stderr)
 
 
-def test_the_launcher_starts_and_stops_the_campaigns_unit() -> None:
+def test_the_launcher_enables_the_unit_on_start_and_disables_it_on_stop() -> None:
+    # enabled, the campaign starts again after a reboot; disabled, a stopped one stays down
     commands = _Commands()
     launcher = SystemdLauncher(commands)
     launcher.start("exp_x")
     launcher.stop("exp_x")
     unit = CAMPAIGN_UNIT.format("exp_x")
     assert unit == "lab-campaign@exp_x.service"
-    assert commands.argv == [["systemctl", "start", unit], ["systemctl", "stop", unit]]
+    assert commands.argv == [
+        ["systemctl", "enable", "--now", unit],
+        ["systemctl", "disable", "--now", unit],
+    ]
 
 
 def test_a_failed_start_says_how_to_run_the_campaign_by_hand() -> None:
@@ -262,10 +266,30 @@ def test_a_failed_start_says_how_to_run_the_campaign_by_hand() -> None:
 
 def test_a_failed_stop_is_only_logged(caplog: pytest.LogCaptureFixture) -> None:
     SystemdLauncher(_Commands(1)).stop("exp_x")
-    assert "systemctl stop" in caplog.text
+    assert "systemctl disable --now" in caplog.text
 
 
-@pytest.mark.parametrize("bad", ["", "exp x", "../../etc", "exp_x;reboot", "exp_x\n"])
+def test_the_longest_id_the_units_wrapper_takes_is_launched() -> None:
+    commands = _Commands()
+    SystemdLauncher(commands).start("e" * 64)
+    assert commands.argv == [["systemctl", "enable", "--now", CAMPAIGN_UNIT.format("e" * 64)]]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "exp x",
+        "../../etc",
+        "exp_x;reboot",
+        "exp_x\n",
+        "-exp_x",  # would read as an option to systemctl
+        "exp.x",  # the wrapper takes dots, experiment ids do not
+        "e" * 65,  # a valid experiment id the wrapper refuses (exit 2)
+        "e" * 10_000,
+        "exp_\u00e9",
+    ],
+)
 def test_the_launcher_refuses_anything_but_a_campaign_id(bad: str) -> None:
     commands = _Commands()
     with pytest.raises(CampaignError, match="not a campaign id"):
