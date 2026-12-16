@@ -12,6 +12,7 @@ campaign files against the layout the guide relies on.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shlex
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import yaml
 
 from control.cli import doctor
 from control.cli.main import build_parser
+from control.cli.main import main as lab_main
 from tests.deploy.test_scripts import DEPLOY, ROOT, _run, _script_env
 
 GUIDE = ROOT / "docs" / "OPERATOR_GUIDE.md"
@@ -63,6 +65,7 @@ REFUSALS = (
 
 # Words that come from Docker or are put together at print time, so no source has them.
 RENDERED_BY_OTHERS = frozenset({"unauthorized", "self-test FAILED"})
+KNOWN_RELEASE_GAPS = ("is not wired into the runner yet", "has no price in the price table")
 SCRIPT_RE = re.compile(r"^(?:\./)?deploy/([a-z-]+\.sh)\b")
 PLACEHOLDER_RE = re.compile(r"<[^>]*>|\bN\b|\bM\b|\.\.\.")
 
@@ -342,6 +345,26 @@ def test_each_smoke_campaign_is_a_small_capped_control_neutral_instruction_block
         assert (ROOT / target["placements"]["from"]).is_file()
     for agent in data["agents"]:
         assert (ROOT / "agents" / "sheets" / f"{agent}.yaml").is_file()
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_campaign_planner_accepts_each_smoke_file_apart_from_known_release_gaps(
+    provider: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The planner loads the file and finds 15 runs. The only blockers it may name are the
+    two a release closes (an agent spec in the runner, a price for the model); anything
+    else is a mistake in the smoke file."""
+    code = lab_main(["campaign", "plan", f"experiments/smoke-{provider}.yaml", "--json"])
+    plan = json.loads(capsys.readouterr().out)
+    assert code in (0, 1) and plan["runs"] == 15
+    other = [
+        b
+        for b in plan["blockers"]
+        if "is not wired into the runner yet" not in b
+        and "has no price in the price table" not in b
+    ]
+    assert not other, other
+    assert plan["runs_by_provider"] == {provider: 15}
 
 
 def test_the_guide_names_each_smoke_file_and_campaign_id(guide: GuideReader) -> None:

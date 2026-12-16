@@ -485,7 +485,8 @@ def test_env_example_lists_every_variable_empty_with_a_comment() -> None:
         assert len(tags & {"required", "optional"}) == 1, f"{name}: [required] or [optional]"
         assert len(tags & ENV_TYPES) == 1, f"{name}: exactly one type tag of {sorted(ENV_TYPES)}"
     required = {n for n, (_, tags) in entries.items() if "required" in tags}
-    assert required == {"ANTHROPIC_API_KEY", "LAB_BUDGET_USD"}
+    # a provider key is optional by itself: secrets.sh wants at least one of the three
+    assert required == {"LAB_BUDGET_USD"}
 
 
 # ------------------------------------------------------------------ hosts.example

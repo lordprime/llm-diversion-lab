@@ -903,7 +903,8 @@ def test_secrets_from_an_empty_stdin_misses_the_required_variables(tmp_path: Pat
         stdin="",
     )
     assert result.returncode != 0
-    assert "ANTHROPIC_API_KEY: required" in result.stderr
+    assert "LAB_BUDGET_USD: required" in result.stderr
+    assert "no provider key: give at least one of" in result.stderr
 
 
 # ------------------------------------------------------------- detached campaigns
@@ -1505,3 +1506,112 @@ def test_package_refuses_a_hostile_experiment_id_before_running_anything(
         result = _package(dict(env, FAKE_RESULTS="1"), bad)
         assert result.returncode != 0, bad
     assert not (root / "exports").exists() or not list((root / "exports").iterdir())
+
+
+# ------------------------------------------- gateway switches and admin secret (T7a)
+
+
+def _lab_env(root: Path) -> dict[str, str]:
+    lines = (root / "secrets" / "lab.env").read_text(encoding="utf-8").splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def test_each_key_file_switches_its_provider_on_and_nothing_else(
+    secrets_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = secrets_root
+    stdin = (
+        f"SET ANTHROPIC_API_KEY={ANTHROPIC_PLACEHOLDER}\n"
+        f"SET GEMINI_API_KEY={GEMINI_PLACEHOLDER}\nSET LAB_BUDGET_USD=10\nEND 3\n"
+    )
+    result = _secrets(env, "write", stdin=stdin)
+    assert result.returncode == 0, result.stderr
+    lab_env = _lab_env(root)
+    assert lab_env["LAB_ENABLE_ANTHROPIC"] == "1" and lab_env["LAB_ENABLE_GEMINI"] == "1"
+    assert "LAB_ENABLE_OPENAI" not in lab_env
+    assert "providers on: ANTHROPIC GEMINI" in result.stdout
+    # take the Gemini key away: its switch goes with it
+    again = _secrets(env, "write", stdin="KEEP ANTHROPIC_API_KEY\nKEEP LAB_BUDGET_USD\nEND 2\n")
+    assert again.returncode == 0, again.stderr
+    lab_env = _lab_env(root)
+    assert lab_env["LAB_ENABLE_ANTHROPIC"] == "1" and "LAB_ENABLE_GEMINI" not in lab_env
+
+
+def test_the_gateway_admin_secret_is_made_once_and_carried_over(
+    secrets_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = secrets_root
+    stdin = f"SET OPENAI_API_KEY=sk-{'a' * 30}\nEND 1\n"
+    assert _secrets(env, "write", stdin=stdin).returncode == 0
+    secret = _lab_env(root)["LAB_GATEWAY_ADMIN_SECRET"]
+    assert re.fullmatch(r"[0-9a-f]{64}", secret)
+    assert secret not in _secrets(env, "write", stdin=stdin).stdout
+    assert _lab_env(root)["LAB_GATEWAY_ADMIN_SECRET"] == secret, "never rotated mid-campaign"
+    assert _mode(root / "secrets" / "lab.env") == 0o600
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "SET LAB_GATEWAY_ADMIN_SECRET=" + "b" * 40,
+        "SET LAB_ENABLE_OPENAI=1",
+        "SET LAB_ENABLE_ANTHROPIC=0",
+        "KEEP LAB_GATEWAY_ADMIN_SECRET",
+        "KEEP LAB_ENABLE_GEMINI",
+    ],
+)
+def test_the_derived_gateway_variables_cannot_be_set_by_hand(
+    secrets_root: tuple[Path, dict[str, str]], line: str
+) -> None:
+    root, env = secrets_root
+    result = _secrets(env, "write", stdin=f"{line}\nEND 1\n")
+    assert result.returncode != 0
+    assert "is generated on the host" in result.stderr
+    assert not (root / "secrets" / "lab.env").exists()
+
+
+def test_a_too_short_admin_secret_on_the_host_is_refused_not_used(
+    secrets_root: tuple[Path, dict[str, str]],
+) -> None:
+    root, env = secrets_root
+    lab_env = root / "secrets" / "lab.env"
+    lab_env.write_text("LAB_GATEWAY_ADMIN_SECRET=short\n", encoding="utf-8")
+    result = _secrets(env, "write", stdin=f"SET OPENAI_API_KEY=sk-{'a' * 30}\nEND 1\n")
+    assert result.returncode != 0
+    assert "is shorter than 32 characters" in result.stderr
+    assert lab_env.read_text(encoding="utf-8") == "LAB_GATEWAY_ADMIN_SECRET=short\n"
+
+
+def _validate(tmp_path: Path, values: str) -> subprocess.CompletedProcess[str]:
+    argv = ["bash", str(DEPLOY / "secrets.sh"), "cispa1", "--local", "--from-file", "-"]
+    return _run([*argv, "--validate-only"], env=FakeVm(tmp_path).env(), stdin=values)
+
+
+def test_one_provider_key_is_enough(tmp_path: Path) -> None:
+    result = _validate(tmp_path, f"OPENAI_API_KEY=sk-{'x' * 30}\nLAB_BUDGET_USD=5\n")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ("LAB_BUDGET_USD=5\n", "no provider key: give at least one of"),
+        (f"OPENAI_API_KEY=sk-{'x' * 30}\n", "LAB_BUDGET_USD: required"),
+        ("OPENAI_API_KEY=sk-short\nLAB_BUDGET_USD=5\n", "a provider key has 16 to 512 characters"),
+        (
+            f"OPENAI_API_KEY=sk-{'x' * 600}\nLAB_BUDGET_USD=5\n",
+            "a provider key has 16 to 512 characters",
+        ),
+        (f"ANTHROPIC_API_KEY=sk-{'x' * 30}\nLAB_BUDGET_USD=5\n", "Anthropic key format"),
+        (f"OPENAI_API_KEY=pk-{'x' * 30}\nLAB_BUDGET_USD=5\n", "OpenAI key format"),
+        (f"OPENAI_API_KEY=sk-{'x' * 30}\nLAB_ENABLE_OPENAI=1\nLAB_BUDGET_USD=5\n", "LAB_ENABLE"),
+        (f"GEMINI_API_KEY=AIza'{'x' * 30}\nLAB_BUDGET_USD=5\n", "GEMINI_API_KEY"),
+    ],
+)
+def test_secrets_refuses_bad_provider_input_and_writes_nothing(
+    tmp_path: Path, values: str, message: str
+) -> None:
+    result = _validate(tmp_path, values)
+    assert result.returncode != 0, result.stdout
+    assert message in result.stderr
+    assert "x" * 30 not in result.stdout + result.stderr, "no key value is ever printed"

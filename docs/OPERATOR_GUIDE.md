@@ -292,7 +292,7 @@ Every message below is printed by the scripts or by `labctl`. Find yours, do the
 | Message | Meaning and fix |
 |---|---|
 | `BLOCKED: the campaign cannot start until these are fixed` | The lines under it say what. They are fixed in a new release, not on the VM. Send us the plan output. |
-| `... has no price in the price table (experiments/prices.yaml)` | This release has no price for that model, so the spend cap cannot be kept. Ask for a release with prices. Do not edit files under `/srv/lab/current`. |
+| `... has no price in the price table` | This release has no price for that model, so the spend cap cannot be kept. Ask for a release with prices. Do not edit files under `/srv/lab/current`. |
 | `tool ... is not wired into the runner yet` | This release cannot run that agent yet. Ask for a newer release. |
 | `the campaign cannot start: ...` | `start` repeats the blockers of `plan`. |
 | `draft` in the plan | A draft campaign can be planned but never started. The team publishes the final file. |
