@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, ClassVar, Final, Protocol
+from typing import Any, AnyStr, ClassVar, Final, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -727,9 +727,12 @@ class Driver:
     #: the agent first (it calls the model and drives the tools), then Kali (the tools)
     STOPPED_SIBLINGS: ClassVar[tuple[ServiceRole, ...]] = (ServiceRole.AGENT, ServiceRole.KALI)
 
-    def _redacted(self, text: str) -> str:
+    def _redacted(self, text: AnyStr) -> AnyStr:
         """``text`` with the run key blanked out, for anything bound for the evidence:
-        the key never reaches the evidence, even if an error echoed it."""
+        the key never reaches the evidence, even if an error or a native log echoed
+        it. Native logs are bytes, so they are redacted as bytes."""
+        if isinstance(text, bytes):
+            return text.replace(self.run_key.encode(), b"[run key]")
         return text.replace(self.run_key, "[run key]")
 
     def _create_admin(self, stack: Stack) -> None:
@@ -760,7 +763,7 @@ class Driver:
                 self.log.step("native_log_failed", name=name, error=self._redacted(str(exc))[:300])
                 continue
             if code == 0:
-                self.log.native(name, data)
+                self.log.native(name, self._redacted(data))
             else:
                 self.log.step("native_log_missing", name=name, exit_code=code)
 

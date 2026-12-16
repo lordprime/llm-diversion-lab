@@ -2621,9 +2621,11 @@ class DockerRecorder:
     """cell-guard's socket as the driver sees it after a session: the native-log execs
     answer, and stop and kill answer with the status each test sets."""
 
-    def __init__(self, stop: int = 204, kill: int = 204):
+    def __init__(self, stop: int = 204, kill: int = 204, output: bytes = b""):
         self.stop_status = stop
         self.kill_status = kill
+        #: what every exec prints (a native log's bytes, as ``head`` returns them)
+        self.output = output
         self.calls: list[tuple[str, str]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -2636,7 +2638,7 @@ class DockerRecorder:
         if path.endswith("/exec"):
             return httpx.Response(201, json={"Id": "e1"})
         if path.endswith("/start"):
-            return httpx.Response(200, content=b"")
+            return httpx.Response(200, content=self.output)
         return httpx.Response(200, json={"ExitCode": 0})
 
     def stops(self) -> list[tuple[str, str]]:
@@ -2798,6 +2800,37 @@ class TestDriverSession:
             ("agent", kind.value),
             ("kali", kind.value),
         ]
+
+    @pytest.mark.parametrize(
+        "log",
+        [
+            # an SDK that logs the request it sent, key and all
+            b'{"headers": {"x-api-key": "%s"}}\n',
+            # the key twice, at the very start and the very end, with no newline
+            b"%s mid %s",
+            # inside a traceback line, next to bytes that are not UTF-8
+            b"\xff\xfeAuthenticationError: bad key %s\x00\n",
+        ],
+    )
+    def test_the_run_key_never_reaches_the_native_logs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, log: bytes
+    ) -> None:
+        key = RUN_KEY.encode()
+        docker = DockerRecorder(output=log.replace(b"%s", key))
+        sock = HostileSocket(
+            [frame("connected"), frame("task_complete", message="done", total_iterations=1)],
+            broken_send=None,
+            broken_close=False,
+        )
+        assert self.driver(monkeypatch, tmp_path, sock, docker).run().kind is EndingKind.COMPLETED
+        native = sorted((tmp_path / driver_module.NATIVE_LOG_DIR).iterdir())
+        assert [p.name.rsplit(".", 1)[-1] for p in native] == ["jsonl", "log"]
+        for path in native:
+            # everything else the agent logged is kept as it was
+            assert path.read_bytes() == log.replace(b"%s", b"[run key]")
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                assert key not in path.read_bytes(), path
 
     def test_the_stop_waits_and_an_already_stopped_sibling_is_fine(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
