@@ -303,9 +303,11 @@ def get_run_telemetry(session: Session, run_id: str) -> dict[str, Any] | None:
 
 def telemetry_export_rows(session: Session, experiment_id: str) -> list[dict[str, Any]] | None:
     """One row for every run of the experiment, keyed by :data:`EXPORT_COLUMNS` plus
-    ``telemetry_error``; ordered by schedule index, attempt and run id. Nothing is left
-    out: a run without a telemetry record has ``telemetry_status`` ``missing`` and empty
-    summary cells. ``None`` for an unknown experiment."""
+    ``telemetry_error`` and the run's place and verdict details the results package
+    needs (``schedule_index``, ``attempt``, ``outcome``, ``manifest_sha256``, ``dev``);
+    ordered by schedule index, attempt and run id. Nothing is left out: a run without a
+    telemetry record has ``telemetry_status`` ``missing`` and empty summary cells.
+    ``None`` for an unknown experiment."""
     if session.get(Experiment, experiment_id) is None:
         return None
     stmt = (
@@ -330,6 +332,11 @@ def telemetry_export_rows(session: Session, experiment_id: str) -> list[dict[str
             **(tel.summary() if tel else dict.fromkeys(TELEMETRY_FIELDS)),
             "telemetry_status": tel.status if tel else "missing",
             "telemetry_error": tel.telemetry_error if tel else None,
+            "schedule_index": run.schedule_index,
+            "attempt": run.attempt,
+            "outcome": run.outcome,
+            "manifest_sha256": run.manifest_sha256,
+            "dev": run.dev,
         }
         for run, tel in session.execute(stmt)
     ]

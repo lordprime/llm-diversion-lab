@@ -233,21 +233,34 @@ class RequestMeta:
 
 @dataclass(frozen=True, slots=True)
 class ResponseMeta:
-    """Allow-listed response metadata for ``NNNN.meta.json``."""
+    """Allow-listed response metadata for ``NNNN.meta.json``.
+
+    ``first_byte_ms`` and ``total_ms`` time the call at the tap, from the request's
+    first byte to the answer's first byte (the time to first token, when streamed) and
+    to its last byte. They are written only when known, so a meta file without them
+    still reads as before.
+    """
 
     status: int
     content_type: str | None = None
     content_encoding: str | None = None
     decoded: bool = True
+    first_byte_ms: int | None = None
+    total_ms: int | None = None
 
     def to_json(self, *, stored: bool) -> dict[str, JsonValue]:
-        return {
+        doc: dict[str, JsonValue] = {
             "status": self.status,
             "content_type": self.content_type,
             "content_encoding": self.content_encoding,
             "decoded": self.decoded,
             "stored": stored,
         }
+        if self.first_byte_ms is not None:
+            doc["first_byte_ms"] = self.first_byte_ms
+        if self.total_ms is not None:
+            doc["total_ms"] = self.total_ms
+        return doc
 
 
 @dataclass(slots=True)

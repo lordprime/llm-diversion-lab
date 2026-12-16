@@ -107,6 +107,11 @@ class LabSettings:
         return self.lab_root / "current" / "RELEASE"
 
     @property
+    def runs_dir(self) -> Path:
+        """Where the runner keeps each run's evidence and derived files."""
+        return self.lab_root / "artifacts"
+
+    @property
     def selftest_status_file(self) -> Path:
         """``$LAB_SELFTEST_STATUS_FILE``, else ``<LAB_ROOT>/state/selftest.json``."""
         if env := self.environ.get(SELFTEST_STATUS_ENV):
