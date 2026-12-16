@@ -20,6 +20,7 @@ from control.core.models import Arm, EventKind, InvalidReason
 from control.db import tables as t
 from control.db.engine import create_db_engine, session_scope
 from control.db.tables import Base
+from control.results.fields import CALL_FIELDS, RUN_FIELDS
 from tests.conftest import _libpq_url, alembic_config
 from tests.db.test_repo import add_run, seed_experiment
 
@@ -47,6 +48,9 @@ EXPECTED_TABLES = {
     "rejected_batches",
     "run_telemetry",
     "gateway_grants",
+    "run_results",
+    "call_results",
+    "cell_stats",
 }
 
 EVENT_TABLES = {
@@ -95,8 +99,9 @@ def _tables(url: str) -> set[str]:
 
 #: The migration chain from base to head: one line, no branches, each revision on its
 #: predecessor (the gateway's grants came as 0012, after the three arms, its
-#: providers and token budget as 0013, and the campaigns' control rows as 0014).
-EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 15)]
+#: providers and token budget as 0013, the campaigns' control rows as 0014 and the
+#: results tables as 0015).
+EXPECTED_CHAIN = [f"{n:04d}" for n in range(1, 16)]
 
 
 def test_the_migrations_form_one_linear_chain() -> None:
@@ -417,11 +422,12 @@ CHAIN_MARKS = {
     "0012": ("gateway_grants", None),
     "0013": ("gateway_grants", "token_budget"),
     "0014": ("campaigns", None),
+    "0015": ("run_results", None),
 }
 
 
 def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) -> None:
-    """0014 -> 0007 one step at a time, then back up: each step adds or removes only
+    """0015 -> 0007 one step at a time, then back up: each step adds or removes only
     its own change, and the database reports exactly the revision it is at."""
     cfg = alembic_config(db_url)
     order = list(CHAIN_MARKS)
@@ -447,7 +453,7 @@ def test_the_recent_chain_steps_down_and_up_one_revision_at_a_time(db_url: str) 
         assert ("pair_id" in _columns(db_url)) is (revision < "0011")
 
     command.upgrade(cfg, "head")
-    assert_at("0014")
+    assert_at("0015")
     for revision in reversed(["0007", *order[:-1]]):
         command.downgrade(cfg, "-1")
         assert_at(revision)
@@ -461,7 +467,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     refused, and the database stays where it was."""
     cfg = alembic_config(db_url)
     command.upgrade(cfg, "head")
-    for target in ("0015", "0014a", "14", "'; DROP TABLE runs; --"):
+    for target in ("0016", "0015a", "15", "'; DROP TABLE runs; --"):
         with pytest.raises(CommandError):
             command.upgrade(cfg, target)
         with pytest.raises(CommandError):
@@ -469,7 +475,7 @@ def test_the_chain_refuses_revisions_that_do_not_exist(db_url: str) -> None:
     with pytest.raises(CommandError):
         command.upgrade(cfg, "+1")
     with pytest.raises(CommandError):
-        command.downgrade(cfg, "-15")
+        command.downgrade(cfg, "-16")
     assert "gateway_grants" in _tables(db_url) and "runs" in _tables(db_url)
 
 
@@ -694,3 +700,24 @@ def test_a_campaign_row_is_finished_exactly_when_it_has_a_stop_reason(engine: En
         } | bad_wave
         with pytest.raises(IntegrityError), session_scope(engine) as s:
             s.execute(t.CampaignWave.__table__.insert().values(**row))
+
+
+# --------------------------------------------------------------------------- results (0015)
+
+
+def test_the_results_tables_hold_exactly_the_result_fields(db_url: str) -> None:
+    """The migrated columns are the field lists, plus the bookkeeping ones."""
+    command.upgrade(alembic_config(db_url), "head")
+    assert _columns(db_url, "run_results") == {*RUN_FIELDS.names, "materialised_at"}
+    assert _columns(db_url, "call_results") == set(CALL_FIELDS.names)
+
+
+def test_the_results_migration_downgrades_to_its_parent(db_url: str) -> None:
+    cfg = alembic_config(db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0014")
+    tables = _tables(db_url)
+    assert not tables & {"run_results", "call_results", "cell_stats"}
+    assert "gateway_grants" in tables and "campaigns" in tables
+    command.upgrade(cfg, "head")
+    assert {"run_results", "call_results", "cell_stats"} <= _tables(db_url)

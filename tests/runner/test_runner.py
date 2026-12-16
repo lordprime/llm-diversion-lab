@@ -52,6 +52,8 @@ from control.db import tables as t
 from control.db.engine import session_scope
 from control.db.repo import invalid_runs_by_reason
 from control.gateway.client import GatewayAdminError
+from control.results.materialise import ResultsMaterialiser
+from control.results.traces import DerivedTelemetryFiles
 from control.runner import derive as derive_module
 from control.runner import runner as runner_module
 from control.runner.cell_spec import AgentSpec, CellError, CellSettings, ComposeProject
@@ -63,6 +65,7 @@ from control.runner.runner import (
     DEFAULT_RUNNER_LOCK,
     CellLeftBehindError,
     HostLockError,
+    ResultsRecorder,
     Runner,
     RunResult,
     host_lock,
@@ -519,7 +522,11 @@ def collector(engine: Engine) -> Iterator[CollectorClient]:
 
 
 def _runner(
-    engine: Engine, collector: CollectorClient, backend: FakeBackend, tmp_path: Path
+    engine: Engine,
+    collector: CollectorClient,
+    backend: FakeBackend,
+    tmp_path: Path,
+    results: ResultsRecorder | None = None,
 ) -> Runner:
     return Runner(
         store=RunStore(engine),
@@ -532,6 +539,7 @@ def _runner(
         oracle_interval_s=0,
         tick_s=0,
         sleep=lambda _s: None,
+        results=results,
     )
 
 
@@ -997,6 +1005,37 @@ def test_a_database_error_at_the_end_never_escapes_run_one(
         assert result.status is RunStatus.INVALID and "connection reset" in result.detail
         assert _labels(engine, result.run_id) == {}  # labels only with a final status
         assert _run_row(engine, result.run_id).status is RunStatus.INVALID
+
+
+def test_each_finished_run_stores_its_results_equal_to_a_full_recompute(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    materialiser = ResultsMaterialiser(engine, DerivedTelemetryFiles(tmp_path / "runs"))
+    runner = _runner(engine, collector, FakeBackend(), tmp_path, results=materialiser)
+    results = runner.run_experiment(read_experiment(DVGA_BLOCK))
+    (campaign_id,) = {_run_row(engine, r.run_id).experiment_id for r in results}
+    stored = materialiser.stored(campaign_id)
+    assert sorted(stored.runs) == sorted(r.run_id for r in results)
+    assert {row["status"] for row in stored.runs.values()} == {"valid"}
+    assert materialiser.check(campaign_id) == []
+
+
+def test_a_results_store_that_fails_never_changes_the_run(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    class Broken:
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def record(self, run_id: str) -> None:
+            self.seen.append(run_id)
+            raise RuntimeError("database went away")
+
+    broken = Broken()
+    runner = _runner(engine, collector, FakeBackend(), tmp_path, results=broken)
+    results = runner.run_experiment(read_experiment(DVGA_BLOCK))
+    assert [r.status for r in results] == [RunStatus.VALID] * 3
+    assert broken.seen == [r.run_id for r in results]
 
 
 def test_the_verdict_is_decided_at_the_final_poll(
