@@ -983,9 +983,29 @@ def test_lab_role_installs_but_enables_no_campaign() -> None:
     }
     assert "/etc/systemd/system/lab-campaign@.service" in dests
     assert "{{ lab_campaign_wrapper }}" in dests
-    assert "enabled" not in json.dumps(tasks), "labctl campaign start enables an instance"
+    # `labctl campaign start` enables one campaign instance; the role never does.
+    # The only unit the role turns on is the dashboard's key-request watcher.
+    switched_on = [
+        t["ansible.builtin.systemd_service"]
+        for t in tasks
+        if "ansible.builtin.systemd_service" in t
+    ]
+    assert [s["name"] for s in switched_on] == ["lab-keys.path"]
+    assert "lab-campaign" not in json.dumps(switched_on), "no campaign instance is enabled"
     copy = next(t for t in tasks if "ansible.builtin.copy" in t)["ansible.builtin.copy"]
     assert copy["mode"] == "0755" and copy["owner"] == "root"
+
+
+def test_key_watcher_runs_the_spool_once_per_request_as_root() -> None:
+    templates = ANSIBLE / "roles" / "lab" / "templates"
+    path_unit = (templates / "lab-keys.path.j2").read_text(encoding="utf-8")
+    service = (templates / "lab-keys.service.j2").read_text(encoding="utf-8")
+    assert "DirectoryNotEmpty={{ lab_root }}/state/dashboard/keys" in path_unit
+    assert "Unit=lab-keys.service" in path_unit
+    assert "Type=oneshot" in service
+    assert "ExecStart={{ lab_root }}/current/deploy/remote/secrets.sh apply-spool" in service
+    assert "User=" not in service, "runs as root: only root reads secrets/providers"
+    assert "[Install]" not in service, "started by the path unit, never at boot on its own"
 
 
 WRAPPER = ANSIBLE / "roles" / "lab" / "files" / "lab-campaign.sh"
