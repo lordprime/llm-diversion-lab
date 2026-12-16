@@ -34,6 +34,7 @@ guide (with a test) when it is wrong.
 
 ## When something fails on the host
 
-Ask the operator for `labctl status`, `labctl run <run id>` and the failing step's output.
+Ask the operator for `labctl status`, `labctl run show <run id>` (and
+`labctl run telemetry <run id>` when the numbers look wrong) and the failing step's output.
 Reproduce on a branch with a test, fix it through the normal loop (`lab-workflow`), and
 ship it in the next tagged release. Never patch the lab host by hand.

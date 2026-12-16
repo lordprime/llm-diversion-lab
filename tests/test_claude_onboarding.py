@@ -9,6 +9,7 @@ Three things can quietly rot here, and each one hurts a new contributor:
 * a skill or licence file that the skills README does not list, so nobody knows where it
   came from or how to update it;
 * a licence label that does not match the version actually copied;
+* a ``labctl`` command that the real CLI refuses (the operator runs it with no context);
 * a copied third-party file that carries someone's email address, home path or a key.
 
 The checkers below are small classes so the same rules run on the real files and on
@@ -18,6 +19,7 @@ hand-made bad input (missing, absurd and hostile cases), which proves they can f
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 import tomllib
 from collections.abc import Iterator
@@ -27,6 +29,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from control.cli.main import build_parser
 from control.core.logging import REDACTION_PATTERNS
 from control.core.yaml_loader import UniqueKeyLoader
 
@@ -165,6 +168,38 @@ class MarkdownDoc:
             if not resolved.is_relative_to(root.resolve()) or not resolved.exists():
                 missing.append(span)
         return missing
+
+    # `labctl ...` or `uv run labctl ...`; a bare `labctl` names the tool, not a command.
+    LABCTL_RE = re.compile(r"^(?:uv run )?labctl\s+(?P<args>\S.*)$")
+    PLACEHOLDER_RE = re.compile(r"<[^<>]*>")
+
+    def labctl_commands(self) -> list[str]:
+        """Every ``labctl`` command written in a code span or on a line of a code block."""
+        fences = "\n".join(m.group(0) for m in self.FENCE_RE.finditer(self.text))
+        prose = self.FENCE_RE.sub("", self.text)
+        spans = [m.group("span") for m in self.CODE_SPAN_RE.finditer(prose)]
+        candidates = [*spans, *fences.splitlines()]
+        return [c.split(" #", 1)[0].strip() for c in candidates if self.LABCTL_RE.match(c.strip())]
+
+    def refused_labctl_commands(self) -> list[str]:
+        """The ``labctl`` commands the real argument parser would refuse.
+
+        A placeholder such as ``<run id>`` stands for one argument, so it is replaced by a
+        single word before parsing. Nothing is run: only argparse sees the words.
+        """
+        refused = []
+        for command in self.labctl_commands():
+            match = self.LABCTL_RE.match(command)
+            assert match is not None
+            try:
+                argv = shlex.split(self.PLACEHOLDER_RE.sub("x", match.group("args")))
+                build_parser().parse_args(argv)
+            except ValueError:  # unbalanced quotes: not a command anyone can type
+                refused.append(command)
+            except SystemExit as exc:  # --help exits 0; a usage error exits 2
+                if exc.code != 0:
+                    refused.append(command)
+        return refused
 
     def table_row(self, cell: str) -> str:
         """The one Markdown table row that contains ``cell``; empty when there is none."""
@@ -336,6 +371,11 @@ def test_graphify_is_labelled_with_the_licence_of_the_copied_version() -> None:
     assert GRAPHIFY_UPSTREAM in MarkdownDoc.load(SETUP_GUIDE).table_row("`graphify`")
 
 
+@pytest.mark.parametrize("doc", NEW_DOCS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_labctl_commands_in_new_docs_parse(doc: Path) -> None:
+    assert MarkdownDoc.load(doc).refused_labctl_commands() == []
+
+
 def test_ruff_leaves_the_verbatim_skill_copies_alone() -> None:
     # The copied skills carry Python examples inside Markdown, and ruff formats those.
     # Reformatting would make them no longer verbatim, and leaving them made
@@ -490,6 +530,31 @@ def test_scanner_finds_keys_built_at_runtime() -> None:
 )
 def test_scanner_leaves_clean_text_alone(text: str) -> None:
     assert LeakScanner().findings(text) == []
+
+
+def test_labctl_check_accepts_real_commands_and_refuses_made_up_ones(tmp_path: Path) -> None:
+    doc = tmp_path / "ops.md"
+    doc.write_text(
+        "Ask for `labctl status`, `labctl run show <run id>` and `labctl run 42`.\n"
+        "`labctl` alone names the tool. `labctl nonsense` is made up.\n"
+        'Hostile words are only parsed: `labctl $(rm -rf ~)` and `labctl "unterminated`.\n'
+        "```bash\nuv run labctl --help   # the full list\nuv run labctl run telemetry <id>\n"
+        "uv run labctl runs ls -n 0\n```\n"
+    )
+    assert MarkdownDoc.load(doc).refused_labctl_commands() == [
+        "labctl run 42",
+        "labctl nonsense",
+        "labctl $(rm -rf ~)",
+        'labctl "unterminated',
+        "uv run labctl runs ls -n 0",
+    ]
+
+
+def test_labctl_check_handles_docs_without_commands(tmp_path: Path) -> None:
+    for text in ("", "labctl in plain words is not a command\n", "`labctl`\n", "`" * 5):
+        doc = tmp_path / "d.md"
+        doc.write_text(text)
+        assert MarkdownDoc.load(doc).refused_labctl_commands() == []
 
 
 def test_table_row_finds_one_row_and_refuses_ambiguity(tmp_path: Path) -> None:
