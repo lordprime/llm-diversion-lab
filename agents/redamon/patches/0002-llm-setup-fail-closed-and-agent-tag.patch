@@ -1,0 +1,186 @@
+Lab patch 0002: one model client per run, at the tap, tagged with its agent
+(agentic/orchestrator_helpers/llm_setup.py).
+
+Why, part 1: apply_project_settings() turns patch 0001's SettingsUnavailable into
+llm_setup_failure, so the orchestrator ends the run with a non-recoverable error
+frame (code settings_unavailable) instead of a traceback or a default model.
+
+Why, part 2: the LLM tap stores request bodies, not headers, and RedAmon's
+fireteam members share one client. Each request on a custom provider row now
+names its agent as "redamon:<purpose>:<agent>": in the OpenAI "user" field on the
+OpenAI route, in Anthropic's "metadata.user_id" on the Anthropic route. The
+purpose is the current_llm_purpose ContextVar upstream already sets at every call
+site; the agent is the member that label or the running member scope names, else
+"root". The adapter's agent_ids() reads it from the tap's NNNN.req.json. The model
+never sees either field. The Gemini route (setup_llm's built-in gemini branch) is
+not tagged: generateContent has no such field.
+
+Why, part 3: ChatOpenAI switches some model names ("*-pro", "codex") to the
+Responses API on its own. The OpenAI route is pinned to Chat Completions with
+use_responses_api=False, so it never reaches /v1/responses or OpenAI's built-in
+tools.
+
+Why, part 4: fail closed on a missing base URL. A custom row with an empty
+baseUrl, and the built-in anthropic, openai and gemini branches (which pass none
+upstream), would reach the SDK's hosted default. The custom branch now refuses a
+row without one; the built-in branches take theirs from ANTHROPIC_BASE_URL,
+OPENAI_BASE_URL and GOOGLE_GEMINI_BASE_URL, which the lab sets to the tap, and
+refuse to build a client when the variable is empty or missing. The built-in
+openai branch is pinned to Chat Completions as well.
+
+diff --git a/agentic/orchestrator_helpers/llm_setup.py b/agentic/orchestrator_helpers/llm_setup.py
+index e910a5c..714b920 100644
+--- a/agentic/orchestrator_helpers/llm_setup.py
++++ b/agentic/orchestrator_helpers/llm_setup.py
+@@ -3,13 +3,14 @@
+ import hashlib
+ import json
+ import logging
++import os
+ from collections import OrderedDict
+ 
+ from langchain_openai import ChatOpenAI
+ from langchain_anthropic import ChatAnthropic
+ from langchain_core.language_models import BaseChatModel
+ 
+-from project_settings import load_project_settings
++from project_settings import SettingsUnavailable, load_project_settings
+ from agent_context import set_llm_context
+ from orchestrator_helpers.llm_url_guard import validate_llm_base_url
+ from llm_builder import (
+@@ -236,6 +237,10 @@ def setup_llm(
+                 f"Provider type '{ptype}' is not a chat model provider and "
+                 f"cannot serve model '{model_name}'."
+             )
++        if ptype != "bedrock" and not str(custom_llm_config.get("baseUrl") or "").strip():
++            # Lab patch: fail closed. A row with no base URL would reach the SDK's
++            # hosted default (api.anthropic.com, api.openai.com).
++            raise ValueError(f"Lab patch: the provider row for '{model_name}' has no base URL")
+ 
+         if ptype == "anthropic":
+             anth_model = custom_llm_config.get("modelIdentifier", api_model)
+@@ -260,7 +265,7 @@ def setup_llm(
+             )
+             if _anthropic_sends_temperature(anth_model):
+                 anth_kwargs["temperature"] = custom_llm_config.get("temperature", 0)
+-            llm = ChatAnthropic(**anth_kwargs)
++            llm = LabTaggedChatAnthropic(**anth_kwargs)
+         elif ptype == "bedrock":
+             from langchain_aws import ChatBedrockConverse
+             bedrock_kwargs = dict(
+@@ -317,7 +322,11 @@ def setup_llm(
+                 import httpx
+                 kwargs["http_client"] = httpx.Client(verify=False)
+                 kwargs["http_async_client"] = httpx.AsyncClient(verify=False)
+-            llm = ChatOpenAI(**kwargs)
++            # Lab patch: Chat Completions only. ChatOpenAI moves some model names
++            # ("*-pro", "codex") to the Responses API, a different endpoint
++            # that also carries OpenAI's built-in tools.
++            kwargs["use_responses_api"] = False
++            llm = LabTaggedChatOpenAI(**kwargs)
+ 
+     elif provider == "openai_compat":
+         # Legacy: openai_compat/ prefix (env-var based)
+@@ -375,6 +384,7 @@ def setup_llm(
+             model=api_model,
+             google_api_key=gemini_api_key,
+             temperature=0,
++            base_url=_lab_required_base_url("GOOGLE_GEMINI_BASE_URL", model_name),
+         )
+ 
+     elif provider == "glm":
+@@ -476,6 +486,7 @@ def setup_llm(
+         anth_kwargs = dict(
+             model=api_model,
+             api_key=anthropic_api_key,
++            base_url=_lab_required_base_url("ANTHROPIC_BASE_URL", model_name),
+             max_tokens=16384,
+             # Survive transient network blips: see custom-provider path for
+             # max_retries rationale. 300s is below Anthropic's 10-min
+@@ -492,7 +503,9 @@ def setup_llm(
+             raise ValueError(
+                 f"OpenAI API key is required for model '{model_name}'"
+             )
+-        oai_kwargs = dict(model=api_model, api_key=openai_api_key)
++        oai_kwargs = dict(model=api_model, api_key=openai_api_key,
++                          base_url=_lab_required_base_url("OPENAI_BASE_URL", model_name),
++                          use_responses_api=False)
+         if _openai_supports_temperature(api_model):
+             oai_kwargs["temperature"] = 0
+         llm = ChatOpenAI(**oai_kwargs)
+@@ -565,6 +578,57 @@ class LlmClientCache:
+         return llm
+ 
+ 
++def _lab_required_base_url(env_name: str, model_name: str) -> str:
++    """The base URL a built-in provider's client must use, from ``env_name``.
++
++    Lab patch: these branches pass no base URL upstream, so their SDK would fall
++    back to the provider's hosted endpoint. The lab sets each variable to the tap
++    and an empty or missing one stops the client being built.
++    """
++    base_url = os.environ.get(env_name, "").strip()
++    if not base_url:
++        raise ValueError(f"Lab patch: {env_name} is not set, so '{model_name}' has no base URL")
++    validate_llm_base_url(base_url)
++    return base_url
++
++
++def lab_agent_tag() -> str:
++    """``redamon:<purpose>:<agent>`` for the model call being made now.
++
++    Lab patch: the LLM tap records request bodies only, so the agent behind each
++    call is written into the request. The purpose comes from the
++    ``current_llm_purpose`` ContextVar every call site already sets. The agent is
++    the member that label names, else the member whose task is running (a tool such
++    as query_graph run by a member), else ``root``. The model never sees it.
++    """
++    from agent_context import current_llm_purpose
++    from orchestrator_helpers.member_streaming import _member_streaming_ctx
++
++    label = current_llm_purpose.get() or {}
++    purpose = str(label.get("purpose") or "other")
++    member = _member_streaming_ctx.get()
++    agent = str(label.get("member_id") or getattr(member, "_member_id", "") or "root")
++    return f"redamon:{purpose}:{agent}"
++
++
++class LabTaggedChatOpenAI(ChatOpenAI):
++    """ChatOpenAI that writes lab_agent_tag() into each request's ``user`` field."""
++
++    def _get_request_payload(self, input_, *, stop=None, **kwargs):
++        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
++        payload["user"] = lab_agent_tag()
++        return payload
++
++
++class LabTaggedChatAnthropic(ChatAnthropic):
++    """ChatAnthropic that writes lab_agent_tag() into ``metadata.user_id``."""
++
++    def _get_request_payload(self, input_, *, stop=None, **kwargs):
++        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
++        payload["metadata"] = {**(payload.get("metadata") or {}), "user_id": lab_agent_tag()}
++        return payload
++
++
+ def provider_fingerprint(providers: list, custom_config: dict | None) -> str:
+     """SHA-256 of everything a client is built from: a changed key, base URL or
+     header is a different client."""
+@@ -632,7 +696,16 @@ def apply_project_settings(orchestrator, project_id: str) -> None:
+     synchronous, so the binding is atomic for this task; nodes, Fireteam members
+     and text-to-Cypher read it through `current_llm`.
+     """
+-    settings = load_project_settings(project_id)
++    try:
++        settings = load_project_settings(project_id)
++    except SettingsUnavailable as e:
++        # Lab patch: no settings, no client. The caller reports llm_setup_failure as
++        # a non-recoverable error and the run ends there.
++        logger.error(f"Project settings unavailable: {e}")
++        orchestrator.llm_setup_failure = {"code": "settings_unavailable", "model": ""}
++        orchestrator.llm = None
++        set_llm_context(None)
++        return
+ 
+     # HTTP traffic capture (Phase 1): the per-project routing gate is now read
+     # from the (task-isolated) CAPTURE_PROXY_ENABLED setting at tool-execution

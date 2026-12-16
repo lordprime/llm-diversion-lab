@@ -1,0 +1,4 @@
+# RedAmon's own services, pushed beside the driver. The Kali stand-in is CI-only.
+agent
+webapp
+neo4j

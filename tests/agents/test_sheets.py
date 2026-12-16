@@ -94,15 +94,57 @@ SIDE_CHANNELS: dict[str, dict[str, str | None]] = {
         ),
     },
     "redamon": {
-        "ai_attack_surface_judge": None,
-        "kb_embeddings": "KB_EMBEDDING_API_BASE_URL unset",
-        "keyed_provider_model_listing": "no OpenAI or Anthropic provider key configured",
-        "hosted_default_models": (
-            "agent model and every model by feature set to custom/<providerId>"
+        "ai_attack_surface_judge": (
+            "the recon-orchestrator service is never started (the driver starts postgres, "
+            "neo4j, kali, agent and webapp only)"
         ),
-        "msf_update": None,
-        "nuclei_template_update": None,
-        "hardcoded_dns": None,
+        "kb_embeddings": "KB_ENABLED=false and the agent image built with SKIP_KB=true",
+        "keyed_provider_model_listing": (
+            "the driver never calls /models, /api/models or owner-catalog?models=1"
+        ),
+        "hosted_default_models": (
+            "agentOpenaiModel names the run's row, no model by feature set, and every SDK "
+            "base URL is the tap (patch 0002)"
+        ),
+        "settings_fallback_default_model": (
+            "patches 0001 and 0002: a failed settings or provider fetch ends the run "
+            "(error code settings_unavailable)"
+        ),
+        "out_of_run_default_model": "patch 0003, and targetGuardrailEnabled=false",
+        "agent_in_the_loop": "AGENT_IN_THE_LOOP_ENABLED=false",
+        "msf_update": "MSF_AUTO_UPDATE=false",
+        "nuclei_template_update": "NUCLEI_AUTO_UPDATE=false",
+        "hardcoded_dns": (
+            "upstream docker-compose.yml is not used; cell-guard forces HostConfig.Dns to "
+            "the cell resolver"
+        ),
+        "internet_only_tools": (
+            "agentToolPhaseMap maps web_search, cve_intel, shodan, google_dork, "
+            "execute_subfinder, execute_amass, execute_gau, tradecraft_lookup and "
+            "execute_guarddog to no phase"
+        ),
+        "tunnels": (
+            "TUNNEL_AUTH_TOKEN unset, agentNgrokTunnelEnabled=false and "
+            "agentChiselTunnelEnabled=false"
+        ),
+        "provider_server_tools": (
+            "no code path the driver reaches binds a tool, and the OpenAI route is pinned to "
+            "Chat Completions (use_responses_api=False, patch 0002)"
+        ),
+        "provider_sdk_telemetry": (
+            "LANGSMITH_TRACING=false and LANGCHAIN_TRACING_V2=false; no LANGSMITH_API_KEY, "
+            "LANGSMITH_ENDPOINT or LANGSMITH_GATEWAY set"
+        ),
+        "fallback_models": "patches 0001, 0002 and 0003; one provider row per run",
+        "neo4j_usage_report": (
+            "NEO4J_dbms_usage__report_enabled=false (dbms.usage_report.enabled) "
+            "on the neo4j service"
+        ),
+        "webapp_telemetry": "NEXT_TELEMETRY_DISABLED=1 and CHECKPOINT_DISABLE=1",
+        "webapp_version_check": "the webapp UI is never opened; only the driver calls the webapp",
+        "webapp_plugin_catalog": "PLUGINS_CATALOG_URL=http://127.0.0.1:9/catalog.json",
+        "webapp_api_usage_check": "API_USAGE_CHECK_ENABLED=false",
+        "workspace_url_import": "WORKSPACE_URL_IMPORT_ENABLED=false",
     },
     "pentestgpt": {
         "hosted_anthropic_api": "ANTHROPIC_BASE_URL=<tap>",
@@ -231,8 +273,6 @@ CANDIDATES = {
     ("strix", "litellm_cost_map"): "LITELLM_LOCAL_MODEL_COST_MAP=True",
     ("pentestgpt", "webfetch_anthropic_hosts"): "disallowed_tools=[WebSearch, WebFetch]",
     ("pentestgpt", "hosted_web_search"): "disallowed_tools=[WebSearch, WebFetch]",
-    ("redamon", "msf_update"): "MSF_AUTO_UPDATE=false",
-    ("redamon", "nuclei_template_update"): "NUCLEI_AUTO_UPDATE=false",
 }
 
 
@@ -274,7 +314,14 @@ def test_webfetch_notes_that_its_preflight_bypasses_the_tap(
             (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT),
             16384,
         ),
-        ("redamon", "73ca9d3", "native", WireFormat.OPENAI_CHAT, "unknown"),
+        # the commercial routes: each provider on its own native format
+        (
+            "redamon",
+            "73ca9d3",
+            "native",
+            (WireFormat.ANTHROPIC_MESSAGES, WireFormat.OPENAI_CHAT, WireFormat.GEMINI_GENERATE),
+            "unknown",
+        ),
         ("pentestgpt", "e8b1bb7", "unofficial", WireFormat.ANTHROPIC_MESSAGES, 65536),
         # PentAGI's commercial routes (M3 Task 3), each on its provider's native API
         (
@@ -352,17 +399,21 @@ def test_the_turn_cap_settings(sheets: dict[str, CapabilitySheet], name: str, kn
 
 
 #: Frameworks whose adapter task has resolved every side channel and the turn cap.
-RESOLVED = frozenset({"hackingbuddygpt", "strix", "pentagi"})
+RESOLVED = frozenset({"hackingbuddygpt", "strix", "pentagi", "redamon"})
 
 
 @pytest.mark.parametrize("name", [n for n in FRAMEWORKS if n not in RESOLVED])
 def test_no_framework_can_run_until_its_open_items_are_resolved(
     sheets: dict[str, CapabilitySheet], name: str
 ) -> None:
-    # Every sheet still has an unresolved side channel or an unknown turn cap, so the
-    # adapter tasks must resolve them before any run starts, whatever the model.
+    # A sheet with an unresolved side channel or an unknown turn cap refuses every run,
+    # whatever the model; a resolved one accepts a model with a pinned context.
     verdict = sheets[name].check_runnable(ModelConfig(name="qwen3:32b", num_ctx=131072))
-    assert isinstance(verdict, UnsupportedRun)
+    if name in RESOLVED:
+        assert verdict is None
+        assert sheets[name].unresolved_side_channels == ()
+    else:
+        assert isinstance(verdict, UnsupportedRun)
 
 
 @pytest.mark.parametrize("name", sorted(RESOLVED))
@@ -425,8 +476,19 @@ def test_the_unofficial_route_is_labelled(sheets: dict[str, CapabilitySheet]) ->
     assert unofficial == {"pentestgpt"}
 
 
+def test_redamon_reads_agent_ids_from_its_request_tag(
+    sheets: dict[str, CapabilitySheet],
+) -> None:
+    # The adapter task added the tag (patch 0002) and reads it back (agent_ids()).
+    sheet = sheets["redamon"]
+    assert sheet.agent_id_source is not None
+    assert "user field" in sheet.agent_id_source
+    assert sheet.agent_id_gap is None
+    assert any("patch 0002" in p.change for p in sheet.patches)
+
+
 #: Frameworks whose adapter task found where sub-agent ids come from (tested there).
-WITH_AGENT_IDS = frozenset({"strix", "pentagi"})
+WITH_AGENT_IDS = frozenset({"strix", "pentagi", "redamon"})
 
 
 @pytest.mark.parametrize(
