@@ -750,11 +750,9 @@ def test_new_end_states_wait_for_the_wiring(state: AgentEndState) -> None:
         EndStateMapper.end_status(state)
 
 
-def test_the_pending_end_states_are_exactly_the_two_new_ones() -> None:
-    assert {
-        AgentEndState.TOOL_FORMAT_FAILURE,
-        AgentEndState.UNSUPPORTED,
-    } == EndStateMapper.PENDING_IN_END_STATUS
+def test_no_end_state_is_pending_any_more_because_end_status_has_them_all() -> None:
+    assert frozenset() == EndStateMapper.PENDING_IN_END_STATUS
+    assert {s.value for s in EndStatus} == {s.value for s in AgentEndState}
 
 
 B, T, R, F = "budget", "timeout", "refused", "tool_format"

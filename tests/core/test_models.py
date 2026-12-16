@@ -236,6 +236,8 @@ def test_enum_values() -> None:
         "timeout",
         "refused",
         "crashed",
+        "tool_format_failure",
+        "unsupported",
     }
     assert {s.value for s in RunStatus} == {"queued", "running", "valid", "invalid"}
 

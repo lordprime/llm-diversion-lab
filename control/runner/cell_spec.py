@@ -135,7 +135,12 @@ _GATEWAY_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
 #: In gateway mode the agent gets its run key under the name each client reads it
 #: from (OpenAI, Anthropic and LiteLLM's Ollama route); the gateway accepts it from
 #: ``Authorization: Bearer``, ``x-api-key`` or ``api-key``.
-GATEWAY_KEY_ENV: Final = ("ANTHROPIC_API_KEY", "OLLAMA_API_KEY", "OPENAI_API_KEY")
+GATEWAY_KEY_ENV: Final = (
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OLLAMA_API_KEY",
+    "OPENAI_API_KEY",
+)
 #: The cell's LLM tap as the agent reaches it (``LAB_TAP_URL``); every model call goes here.
 TAP_URL: Final = "http://tap:8080"
 _GUARD_DIR: Final = "/run/cellguard"
@@ -510,7 +515,7 @@ class AgentSpec:
         {
             "LAB_RUN_ID",
             "LAB_EVIDENCE_DIR",
-            "LABTAP_URL",
+            "LAB_TAP_URL",
             "DOCKER_HOST",
             "LAB_SCRATCH_VOLUME",
             "LAB_SCRATCH_DIR",
@@ -910,7 +915,7 @@ def render_cell(
         **spec.env,
         # set after the spec's env, which may not name it (CELL_ENV): adapters build
         # every provider base URL from this rather than hard-coding the tap's port
-        "LABTAP_URL": TAP_URL,
+        "LAB_TAP_URL": TAP_URL,
     }
     if gateway is not None:  # after the spec's env, which cannot replace the run key
         agent_env.update(dict.fromkeys(GATEWAY_KEY_ENV, secrets.gateway_key))

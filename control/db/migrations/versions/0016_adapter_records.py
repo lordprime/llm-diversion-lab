@@ -45,7 +45,9 @@ _OLD_REASONS = (
     "teardown_failed",
     "internal",
 )
-_NEW_REASONS = (*_OLD_REASONS, "unsupported")
+# ``unsupported`` sits before ``internal``, as in InvalidReason, so the CHECK text is
+# the same one create_all builds
+_NEW_REASONS = (*_OLD_REASONS[:-1], "unsupported", "internal")
 _COLUMNS = ("adapter_run", "recorded_settings", "exit_signals", "signalled")
 
 

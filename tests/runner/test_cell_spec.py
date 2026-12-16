@@ -847,7 +847,12 @@ def test_gateway_mode_hands_the_agent_its_run_key(
     # every client's own variable carries the one run key; the spec cannot replace it
     for name in GATEWAY_KEY_ENV:
         assert env[name] == key
-    assert set(GATEWAY_KEY_ENV) == {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OLLAMA_API_KEY"}
+    assert set(GATEWAY_KEY_ENV) == {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OLLAMA_API_KEY",
+    }
     assert env["OTHER"] == "kept"
     # only the agent holds it: no other service, file or the project's repr
     for name, service in _services(project).items():
