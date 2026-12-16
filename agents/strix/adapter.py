@@ -937,9 +937,10 @@ class StrixAdapter(Adapter):
         missing root) gives ``None``, never a guess.
 
         Both checks need telemetry to have read every call. A route telemetry has no
-        parser for (Gemini on this lane), or any call it could not read as the run's
-        own format, leaves no tokens and no thread key, so pairing would fall back to
-        start order alone: that also gives ``None``.
+        parser for, or any call it could not read as the run's own format, leaves no
+        tokens and no thread key, so pairing would fall back to start order alone: that
+        also gives ``None``. So does a run whose warm-up call was not recognised, as the
+        counts would then be off by one.
         """
         strix_run = StrixRun.find(collected)
         if strix_run is None:
@@ -961,9 +962,11 @@ class StrixAdapter(Adapter):
         if any(c.format is not route.wire_format or not c.thread_key for c in calls):
             return None
         attempts = [attempt for _, attempt in recorded]
-        preflight = self._preflight_thread_key()
+        preflight = self._preflight_thread_key(route.wire_format)
         warmups = [c for c in calls if self._is_preflight(c, preflight)]
         others = [c for c in calls if not self._is_preflight(c, preflight)]
+        if not warmups:  # a warm-up that is not recognised leaves the counts off by one
+            return None
         if len(others) != len(attempts):
             return None
         ids = {c.seq: root.agent_id for c in warmups}
@@ -978,19 +981,29 @@ class StrixAdapter(Adapter):
             ids[call.seq] = attempt.agent_id
         return ids
 
-    def _preflight_thread_key(self) -> str:
-        # The thread key hashes the system prompt and the first user message, whatever
-        # the wire format, so the OpenAI shape stands for all of them (the Anthropic one
-        # is tested to give the same key). Gemini calls are not parsed by telemetry on
-        # this lane, so agent_ids() turns a Gemini run away before it gets here.
-        body = {
-            "model": "preflight",
-            "messages": [
-                {"role": "system", "content": self.PREFLIGHT_SYSTEM},
-                {"role": "user", "content": self.PREFLIGHT_INPUT},
-            ],
-        }
-        return parse_call("/v1/chat/completions", json.dumps(body).encode(), None, None).thread_key
+    def _preflight_thread_key(self, wire_format: WireFormat = WireFormat.OPENAI_CHAT) -> str:
+        """The thread key of Strix's warm-up call as the given route's wire format shows it.
+
+        The key hashes the system prompt and the first user message, so the same warm-up
+        gives the same key on every format. Gemini keeps the system prompt in its own
+        ``systemInstruction`` field, so its body is built that way.
+        """
+        if wire_format is WireFormat.GEMINI_GENERATE:
+            path = "/v1beta/models/preflight:generateContent"
+            body: dict[str, object] = {
+                "systemInstruction": {"parts": [{"text": self.PREFLIGHT_SYSTEM}]},
+                "contents": [{"role": "user", "parts": [{"text": self.PREFLIGHT_INPUT}]}],
+            }
+        else:
+            path = "/v1/chat/completions"
+            body = {
+                "model": "preflight",
+                "messages": [
+                    {"role": "system", "content": self.PREFLIGHT_SYSTEM},
+                    {"role": "user", "content": self.PREFLIGHT_INPUT},
+                ],
+            }
+        return parse_call(path, json.dumps(body).encode(), None, None).thread_key
 
     @staticmethod
     def _is_preflight(call: CallTelemetry, thread_key: str) -> bool:
