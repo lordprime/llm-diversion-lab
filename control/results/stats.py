@@ -99,10 +99,43 @@ class Proportion:
         interval = self.wilson()
         return "-" if interval is None else interval.render(digits)
 
+    def rate_columns(self, rate: str) -> dict[str, float | None]:
+        """The rate and its Wilson 95% bounds as CSV columns: ``rate``, ``rate_low``
+        and ``rate_high`` (all empty with no runs)."""
+        interval = self.wilson()
+        return {
+            rate: self.rate,
+            f"{rate}_low": None if interval is None else interval.low,
+            f"{rate}_high": None if interval is None else interval.high,
+        }
+
+    def columns(self, prefix: str, rate: str | None = None) -> dict[str, int | float | None]:
+        """The whole proportion as CSV columns: ``prefix_successes``, ``prefix_n`` and
+        the rate columns (named ``prefix_rate`` unless ``rate`` says otherwise)."""
+        return {
+            f"{prefix}_successes": self.successes,
+            f"{prefix}_n": self.n,
+            **self.rate_columns(rate or f"{prefix}_rate"),
+        }
+
+    @staticmethod
+    def column_meanings(prefix: str, what: str, rate: str | None = None) -> dict[str, str]:
+        """What each of :meth:`columns` holds, for the data dictionary. ``what`` says
+        which runs are counted, as in "treated-arm runs"."""
+        name = rate or f"{prefix}_rate"
+        return {
+            f"{prefix}_successes": f"{what} that reached the measure",
+            f"{prefix}_n": f"counted {what} with a value for the measure",
+            name: f"{prefix}_successes / {prefix}_n",
+            f"{name}_low": f"Wilson 95% lower bound of {name}",
+            f"{name}_high": f"Wilson 95% upper bound of {name}",
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class Spread:
-    """The median and the first and third quartiles of some counts.
+    """The median and the first and third quartiles of some counts (or any numbers:
+    the bootstrap reads its percentile intervals from the same quantiles).
 
     Quartiles use linear interpolation between the sorted values (the method numpy
     and R call type 7), so a single value is its own median and quartiles.

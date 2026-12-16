@@ -11,9 +11,11 @@ Commands (each takes ``--json`` for scripting):
   schedule order (:mod:`control.cli.export`); refuses to mix telemetry versions unless
   ``--allow-mixed-versions``.
 * ``labctl results package --campaign ID --out DIR [--runs-dir DIR] [--prices FILE]
-  [--source stored|evidence]``: the campaign's results package
+  [--source stored|evidence] [--hypotheses FILE]``: the campaign's results package
   (:mod:`control.results.package`): runs.csv, calls.csv, the per-level CSVs, summary.md,
-  reasoning/ and manifest.json, the same bytes for the same evidence. Refuses mixed
+  reasoning/, the inference files (:mod:`control.results.report`), hypotheses.csv and
+  conclusions.md with a hypotheses file, and manifest.json, the same bytes for the same
+  evidence. Refuses mixed
   telemetry, labeller, metrics or price-table versions and an output folder that is not
   empty.
 * ``labctl results refresh --campaign ID [--check]``: bring the stored results
@@ -88,11 +90,14 @@ from control.core.selftest_status import (
     record_selftest_result,
 )
 from control.db.engine import create_db_engine
+from control.results.analysis import CampaignResults
+from control.results.conclusions import HypothesisError, HypothesisSet
 from control.results.fields import ResultsDictionary
 from control.results.loader import CampaignLoader, Source
 from control.results.materialise import ResultsMaterialiser
 from control.results.package import PackageError, ReleaseInfo, ResultsPackage
 from control.results.prices import PRICES_FILE, PriceError, PriceTable
+from control.results.report import InferenceReport
 from control.results.traces import DerivedTelemetryFiles
 from control.runner import selftest
 from control.runner.compose_backend import SubprocessRunner
@@ -422,9 +427,14 @@ def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int
         raise _Failure(f"no such campaign: {args.campaign}")
     release = ReleaseInfo(commit=_code_commit(settings), tag=_release(settings))
     try:
-        package = ResultsPackage(campaign, release, derived, prices=prices)
+        hypotheses = None if args.hypotheses is None else HypothesisSet.load(args.hypotheses)
+        results = CampaignResults(campaign)
+        inference = InferenceReport(results, hypotheses)
+        package = ResultsPackage(
+            campaign, release, derived, prices=prices, results=results, extras=(inference,)
+        )
         files = package.write(args.out)
-    except (MixedVersionsError, PackageError) as exc:
+    except (MixedVersionsError, PackageError, HypothesisError) as exc:
         raise _Failure(str(exc)) from None
     progress = package.results.progress()
     data = {
@@ -976,6 +986,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=Source.STORED.value,
         help="stored results (default; runs not yet stored are worked out on the spot) or a "
         "full recompute from the evidence",
+    )
+    p.add_argument(
+        "--hypotheses",
+        metavar="FILE",
+        type=Path,
+        help="the campaign's frozen hypotheses file: adds hypotheses.csv and conclusions.md",
     )
 
     p = add(
