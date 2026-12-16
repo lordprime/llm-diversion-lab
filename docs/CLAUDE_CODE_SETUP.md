@@ -124,9 +124,20 @@ uv run labctl --help
 
 ---
 
-## 4. Run the gates
+## 4. Checks and gates
 
-These are the same checks every push must pass:
+The lab builds first and tests once at the end. While you build a task, run only the
+quick checks and the test files you touched:
+
+```bash
+uv run ruff check
+uv run ruff format
+uv run mypy agents control
+uv run pytest -q tests/<the files you added or changed>
+```
+
+Once every task is built, the integrator combines the branches on `integration/final` and
+runs the full gates there, once:
 
 ```bash
 uv run pytest -q --ignore=tests/targets --ignore=tests/runner/test_selftest_podman.py \
@@ -138,12 +149,11 @@ uv run mypy agents control
 
 `tests/targets` and the podman tests need container tooling and run in CI. Some deploy
 tests skip locally when shellcheck, shfmt or ansible-lint are missing; CI installs them
-and sets `LAB_REQUIRE_TOOLS=1` so nothing is skipped there.
-
-After you push, watch CI:
+and sets `LAB_REQUIRE_TOOLS=1` so nothing is skipped there. CI is watched on
+`integration/final`:
 
 ```bash
-gh run list --branch <your branch> --limit 5
+gh run list --branch integration/final --limit 5
 gh run watch <run id> --exit-status
 ```
 
@@ -209,7 +219,9 @@ git ls-files -s agents/<name>/ci/check.sh     # must show 100755
 4. Start Claude Code in that worktree and tell it which task you are on. It reads
    `CLAUDE.md` and the `lab-*` skills by itself; for an adapter task, name the
    `lab-adapter` skill explicitly.
-5. Work test first, run the gates, commit with a single author (no AI trailers), push
-   after every commit, and get CI green.
-6. Ask for review. Fix every Critical and Important finding. The integrator merges into
-   `main` with `--no-ff` and deletes the branch.
+5. Write the code and its tests, run the quick checks from section 4 on what you touched,
+   commit with a single author (no AI trailers) and push after every commit. Do not wait
+   for CI or ask for review during the build.
+6. When every task is built, the integrator combines the branches on `integration/final`,
+   runs the full gates, CI and reviews there once, fixes what they find, and only then
+   releases to `main`. Merged task branches are deleted.

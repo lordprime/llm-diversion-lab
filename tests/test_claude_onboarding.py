@@ -328,6 +328,20 @@ def test_results_spec_is_where_contributors_look() -> None:
     assert RESULTS_SPEC in manifest.description
 
 
+def test_workflow_is_build_first_and_test_once_on_integration_final() -> None:
+    # Since 16 Dec 2026 tasks build without full tests, CI or reviews; everything is
+    # tested once on integration/final and main is only the release branch.
+    for doc in (SKILLS / "lab-workflow" / "SKILL.md", SETUP_GUIDE):
+        text = doc.read_text(encoding="utf-8")
+        assert "integration/final" in text, doc.name
+        assert "gh run list --branch integration/final" in text, doc.name
+    workflow = (SKILLS / "lab-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "test once at the end" in workflow
+    assert "release branch" in workflow
+    manifest = SkillManifest.parse(workflow, "lab-workflow")
+    assert "integration/final" in manifest.description
+
+
 def test_contributors_are_told_to_use_authenticated_git() -> None:
     # CLAUDE.md requires pushes and pulls through an authenticated gh session, never a
     # token in a remote URL; a contributor who follows only the setup guide or the

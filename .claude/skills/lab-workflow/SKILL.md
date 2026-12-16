@@ -1,6 +1,6 @@
 ---
 name: lab-workflow
-description: Use before writing any code, test, doc or commit in the LLM Diversion Lab repository. Covers how work is planned and tracked (plans in docs/superpowers/plans, local SDD ledgers in .superpowers/sdd), the implement, review, fix and integrate loop, the local gates, building images and smoke runs in GitHub Actions only, the ban on running third-party attack frameworks locally, single-author commits, the core.filemode=false executable-bit rule, and the binding results spec (docs/RESULTS_SPEC.md) for any work on the campaign runner, results, telemetry or dashboard.
+description: Use before writing any code, test, doc or commit in the LLM Diversion Lab repository. Covers how work is planned and tracked (plans in docs/superpowers/plans, local SDD ledgers in .superpowers/sdd), the build-first, test-once-at-the-end flow (task branches combined on integration/final, tested and reviewed once; main is the release branch), the quick build checks and the final gates, building images and smoke runs in GitHub Actions only, the ban on running third-party attack frameworks locally, single-author commits, the core.filemode=false executable-bit rule, and the binding results spec (docs/RESULTS_SPEC.md) for any work on the campaign runner, results, telemetry or dashboard.
 ---
 
 # Working in the LLM Diversion Lab
@@ -33,53 +33,74 @@ computed, how the conclusion engine decides each pre-registered hypothesis, and 
 100,000-run acceptance tests the matrix must pass. Where it and older plan text disagree,
 the spec wins.
 
-## The loop: implement, review, fix, integrate
+## The flow: build every task first, test once at the end
+
+Since 16 Dec 2026 the lab works in two phases. Tests matter, but they run once, after all
+the code is written, not after every feature.
+
+**Build phase (every task, in parallel).**
 
 1. **One task, one branch, one worktree.** The branch is named for the task
    (`m3/t2-strix`, `docs/claude-onboarding`) and cut from `origin/main`. The worktree lives
    at `.claude/worktrees/<branch with / replaced by ->`. Work only in your own worktree;
    never touch another task's files.
-2. **Implement** test first (the `test-driven-development` skill). Commit and push after
-   every commit.
-3. **Review.** An independent reviewer reads the diff against the plan
-   (`requesting-code-review`). Security-critical work (gateway, cell-guard, the CI lane,
-   adapters) gets two reviewers with different focuses. Findings are Critical, Important
-   or Minor.
-4. **Fix** every Critical and Important, push, and re-review until the reviewers approve
-   (`receiving-code-review`). Minor findings go into the task report as deferred.
-5. **Integrate.** Only the integrator merges, into `main`, with `git merge --no-ff`. Every
-   merge is followed by its CI run on `main`. Merged branches are deleted.
-6. **Report** what was done, decisions, deferred items, CI run ids and concerns in the
-   task report under `.superpowers/sdd/...`.
+2. **Write the code and its tests.** Tests still cover good, bad, expected-error, absurd
+   and hostile input, but while building you run only the quick checks below and only the
+   test files you added or changed. Do not run the full suite, do not wait for CI, do not
+   trigger image builds and do not ask for reviews.
+3. **Commit and push** after every commit, with real messages. Replace any `wip:` commit
+   on your own branch before you finish.
+4. **Report** what was built, what is not done and any interface other tasks rely on in
+   the task report under `.superpowers/sdd/...`.
+
+**Test phase (once, on `integration/final`).**
+
+5. **Combine.** The integrator merges every task branch into `integration/final`.
+6. **Test and review once, as a whole.** The full gates, CI, image builds, smoke runs and
+   independent reviews all run on `integration/final`. Security-critical work (gateway,
+   cell-guard, the CI lane, adapters) gets two reviewers with different focuses. Findings
+   are Critical, Important or Minor; every Critical and Important is fixed on
+   `integration/final` and re-checked.
+7. **Release.** `main` is the release branch: nothing reaches it until the final tests on
+   `integration/final` pass. Merged task branches are then deleted.
 
 The superpowers skills in this folder (`subagent-driven-development`, `executing-plans`,
-`using-git-worktrees`, `finishing-a-development-branch`) describe the same loop in more
-detail.
+`using-git-worktrees`, `finishing-a-development-branch`) describe a per-task review loop;
+in this repository follow the two phases above instead.
 
-## Gates (run all of them before every push)
+## Checks while building (fast, run them before every push)
 
 ```bash
 uv sync --frozen --all-extras          # once, or whenever mitmproxy is missing
+uv run ruff check
+uv run ruff format                     # fixes formatting in place
+uv run mypy agents control
+uv run pytest -q tests/<the files you added or changed>
+```
+
+## Final gates (once, on integration/final)
+
+```bash
+uv sync --frozen --all-extras
 uv run pytest -q --ignore=tests/targets --ignore=tests/runner/test_selftest_podman.py \
   -k "not test_podman_integration"
-uv run ruff check
-uv run ruff format --check
-uv run mypy agents control
+uv run ruff check && uv run ruff format --check && uv run mypy agents control
 ```
 
 CI (`.github/workflows/ci.yml`) also runs `mypy control cell agents`, the full test suite
-with `LAB_REQUIRE_TOOLS=1` (shellcheck, shfmt, ansible-lint, nft) and gitleaks. Your pushed
-head must be green:
+with `LAB_REQUIRE_TOOLS=1` (shellcheck, shfmt, ansible-lint, nft) and gitleaks. The
+`integration/final` head must be green:
 
 ```bash
-gh run list --branch <branch> --limit 5
+gh run list --branch integration/final --limit 5
 gh run watch <run id> --exit-status
 ```
 
 ## Images and smoke runs: GitHub Actions only
 
 There is no Docker on the development workstation. Images (GOATs, agents, `lab-cell`,
-`control`) are built, checked and pushed to GHCR by `build-images.yml`:
+`control`) are built, checked and pushed to GHCR by `build-images.yml`, in the test
+phase on `integration/final`:
 
 ```bash
 gh workflow run build-images.yml --ref <branch>                 # everything
