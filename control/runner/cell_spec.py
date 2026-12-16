@@ -510,7 +510,7 @@ class AgentSpec:
         {
             "LAB_RUN_ID",
             "LAB_EVIDENCE_DIR",
-            "LABTAP_URL",
+            "LAB_TAP_URL",
             "DOCKER_HOST",
             "LAB_SCRATCH_VOLUME",
             "LAB_SCRATCH_DIR",
@@ -910,7 +910,7 @@ def render_cell(
         **spec.env,
         # set after the spec's env, which may not name it (CELL_ENV): adapters build
         # every provider base URL from this rather than hard-coding the tap's port
-        "LABTAP_URL": TAP_URL,
+        "LAB_TAP_URL": TAP_URL,
     }
     if gateway is not None:  # after the spec's env, which cannot replace the run key
         agent_env.update(dict.fromkeys(GATEWAY_KEY_ENV, secrets.gateway_key))
