@@ -3239,6 +3239,88 @@ class TestSmoke:
             "(the gateway refuses them): ['0', '1', '2']"
         ]
 
+    def every_route(self, **extra: Any) -> dict[Provider, list[dict[str, Any]]]:
+        """A passing smoke's requests on each route, each body carrying ``extra``."""
+        records = {
+            Provider.ANTHROPIC: self.tagged(
+                "/v1/messages", ["classify", "think", "report"], anthropic=True
+            ),
+            Provider.OPENAI: self.openai_streamed(
+                stream=True, stream_options={"include_usage": True}
+            ),
+            Provider.GEMINI: [
+                {
+                    "seq": i,
+                    "path": "/v1beta/models/gemini-smoke-stub:generateContent",
+                    "model": "gemini-smoke-stub",
+                    "body": {"contents": []},
+                }
+                for i in range(3)
+            ],
+        }
+        for route in records.values():
+            for record in route:
+                record["body"].update(extra)
+        return records
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {},
+            # nothing switched on: an empty list, or fields left null
+            {"tools": []},
+            {"tools": None, "web_search_options": None, "mcp_servers": None, "container": None},
+        ],
+    )
+    def test_a_smoke_with_no_tool_passes(
+        self, tmp_path: Path, provider: Provider, extra: dict[str, Any]
+    ) -> None:
+        out = self.smoke_out(tmp_path, self.every_route(**extra)[provider], "completed")
+        assert SmokeVerdict(provider, out, 0).problems() == []
+
+    @pytest.mark.parametrize("provider", list(Provider))
+    @pytest.mark.parametrize(
+        ("extra", "fields"),
+        [
+            # an Anthropic server tool, an OpenAI built-in tool, a Gemini search tool
+            ({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, ["tools"]),
+            ({"tools": [{"type": "web_search"}]}, ["tools"]),
+            ({"tools": [{"google_search": {}}]}, ["tools"]),
+            ({"tools": [{"code_execution": {}}, {"url_context": {}}]}, ["tools"]),
+            # even a plain function: RedAmon's agent binds none
+            ({"tools": [{"type": "function", "function": {"name": "f"}}]}, ["tools"]),
+            ({"web_search_options": {}}, ["web_search_options"]),
+            ({"mcp_servers": [{"url": "https://example.invalid"}]}, ["mcp_servers"]),
+            ({"container": "c1"}, ["container"]),
+            # odd shapes still count: only null and an empty list are no tool
+            ({"tools": {}}, ["tools"]),
+            ({"tools": "google_search"}, ["tools"]),
+            ({"tools": False}, ["tools"]),
+            ({"web_search_options": False}, ["web_search_options"]),
+            (
+                {"tools": [{}], "web_search_options": {}, "container": {}},
+                ["tools", "web_search_options", "container"],
+            ),
+        ],
+    )
+    def test_a_request_that_switches_on_a_tool_fails_the_smoke(
+        self, tmp_path: Path, provider: Provider, extra: dict[str, Any], fields: list[str]
+    ) -> None:
+        out = self.smoke_out(tmp_path, self.every_route(**extra)[provider], "completed")
+        problems = SmokeVerdict(provider, out, 0).problems()
+        assert problems == [f"request {seq} sends {fields}" for seq in range(3)]
+
+    def test_only_the_request_with_a_tool_is_named(self, tmp_path: Path) -> None:
+        records = self.every_route()[Provider.ANTHROPIC]
+        records[2]["body"]["tools"] = [{"type": "code_execution_20250825"}]
+        records.append({"seq": 5, "path": "/v1/messages", "body": ["not", "a", "dict"]})
+        records[-1]["model"] = "claude-smoke-stub"
+        out = self.smoke_out(tmp_path, records, "completed")
+        problems = SmokeVerdict(Provider.ANTHROPIC, out, 0).problems()
+        assert "request 2 sends ['tools']" in problems
+        assert not any(p.startswith(("request 0 ", "request 1 ")) for p in problems)
+
     def test_only_the_streams_that_forgot_usage_are_named(self, tmp_path: Path) -> None:
         records = self.openai_streamed(stream=True, stream_options={"include_usage": True})
         records[1]["body"]["stream_options"] = {"include_usage": False}

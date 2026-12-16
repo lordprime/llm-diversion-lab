@@ -150,6 +150,12 @@ class SmokeVerdict:
     #: streams with stream_usage=True (llm_setup.py 290-299), which langchain-openai
     #: 1.8.3 sends as stream_options.include_usage (base.py 1865-1882, 2199-2201).
     STREAM_USAGE_ROUTES: ClassVar[frozenset[Provider]] = frozenset({Provider.OPENAI})
+    #: request fields that switch on a tool the provider runs itself: OpenAI's
+    #: web_search_options, Anthropic's mcp_servers and container. "tools" is judged
+    #: apart: RedAmon's agent binds no tool at all (think_node.py 1079-1083), so any
+    #: tool list, a function, an Anthropic or OpenAI server tool or a Gemini
+    #: google_search, code_execution or url_context entry, is a change to look at.
+    SERVER_TOOL_KEYS: ClassVar[tuple[str, ...]] = ("web_search_options", "mcp_servers", "container")
 
     @classmethod
     def expect_args(cls, provider: Provider) -> list[str]:
@@ -247,6 +253,24 @@ class SmokeVerdict:
             found += self._tag_problems(chats)
         if self._provider in self.STREAM_USAGE_ROUTES:
             found += self._stream_usage_problems(chats)
+        found += self._server_tool_problems(chats)
+        return found
+
+    @classmethod
+    def _server_tool_problems(cls, chats: list[dict[str, Any]]) -> list[str]:
+        """Requests that hand the model a tool, or switch on one the provider runs.
+        A field counts once it is there with any value but null; an empty tool list
+        is no tool."""
+        found: list[str] = []
+        for record in chats:
+            body = record.get("body")
+            if not isinstance(body, dict):
+                continue
+            fields = [key for key in cls.SERVER_TOOL_KEYS if body.get(key) is not None]
+            if body.get("tools") not in (None, []):
+                fields.insert(0, "tools")
+            if fields:
+                found.append(f"request {record.get('seq')} sends {fields}")
         return found
 
     @staticmethod
