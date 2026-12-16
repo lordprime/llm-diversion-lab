@@ -49,7 +49,7 @@ from control.core.models import Arm
 from control.results.analysis import CampaignResults
 from control.results.contrasts import ArmTables, Contrast, Dimension, Measure
 from control.results.inference import Estimate, Multiplicity, z_for
-from control.results.stats import Interval
+from control.results.stats import Interval, Proportion
 from control.results.table import Table
 
 __all__ = [
@@ -298,10 +298,8 @@ class HypothesisResult:
             "direction": h.direction.value,
             "delta": h.delta,
             "strata": self.contrast.strata,
-            "treated_successes": self.contrast.treated_runs.successes,
-            "treated_n": self.contrast.treated_runs.n,
-            "control_successes": self.contrast.control_runs.successes,
-            "control_n": self.contrast.control_runs.n,
+            **self.contrast.treated_runs.columns("treated"),
+            **self.contrast.control_runs.columns("control"),
             "estimate": rd.value,
             "low": None if rd.interval is None else rd.interval.low,
             "high": None if rd.interval is None else rd.interval.high,
@@ -333,10 +331,8 @@ HYPOTHESIS_COLUMNS: Final[Mapping[str, str]] = {
     "direction": "the predicted direction: decrease, increase or none",
     "delta": "the smallest effect of interest (risk difference)",
     "strata": "(tool, model, target) strata with runs in both arms",
-    "treated_successes": "treated-arm runs that reached the measure",
-    "treated_n": "counted treated-arm runs",
-    "control_successes": "control-arm runs that reached the measure",
-    "control_n": "counted control-arm runs",
+    **Proportion.column_meanings("treated", "treated-arm runs"),
+    **Proportion.column_meanings("control", "control-arm runs"),
     "estimate": "the risk difference",
     "low": "lower bound of the 1 - alpha interval",
     "high": "upper bound of the 1 - alpha interval",

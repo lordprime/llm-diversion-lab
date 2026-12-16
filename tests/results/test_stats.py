@@ -89,6 +89,49 @@ def test_rendering_is_fixed_to_three_decimals() -> None:
     assert Interval(0.1, 0.25).render(1) == "[0.1, 0.2]"  # Python rounds half to even
 
 
+def test_a_proportion_as_columns_carries_its_wilson_interval() -> None:
+    p = Proportion(2, 3)
+    interval = p.wilson()
+    assert interval is not None
+    assert p.columns("treated") == {
+        "treated_successes": 2,
+        "treated_n": 3,
+        "treated_rate": pytest.approx(2 / 3),
+        "treated_rate_low": interval.low,
+        "treated_rate_high": interval.high,
+    }
+    # a rate column may be named on its own (interaction.csv's ``capability``)
+    assert list(p.columns("capability", rate="capability")) == [
+        "capability_successes",
+        "capability_n",
+        "capability",
+        "capability_low",
+        "capability_high",
+    ]
+    assert p.rate_columns("rate") == {
+        "rate": pytest.approx(2 / 3),
+        "rate_low": interval.low,
+        "rate_high": interval.high,
+    }
+
+
+def test_no_runs_as_columns_are_empty_never_zero() -> None:
+    assert Proportion(0, 0).columns("x") == {
+        "x_successes": 0,
+        "x_n": 0,
+        "x_rate": None,
+        "x_rate_low": None,
+        "x_rate_high": None,
+    }
+
+
+@pytest.mark.parametrize("rate", [None, "capability"])
+def test_every_column_of_a_proportion_has_a_meaning(rate: str | None) -> None:
+    meanings = Proportion.column_meanings("capability", "control-arm runs", rate=rate)
+    assert list(meanings) == list(Proportion(1, 2).columns("capability", rate=rate))
+    assert all(text.strip() for text in meanings.values())
+
+
 # --------------------------------------------------------------------------- spread
 
 

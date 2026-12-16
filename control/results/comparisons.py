@@ -104,15 +104,11 @@ class UnitSummary:
     @staticmethod
     def columns(dimension: Dimension) -> dict[str, str]:
         """The columns of ``models.csv``, ``providers.csv`` or ``tools.csv``."""
-        out = {
-            "measure": "what the rates count",
-            "unit": f"the {dimension.value}",
-            "provider": "the provider (models and providers only)",
-        }
+        out = {"measure": "what the rates count", "unit": f"the {dimension.value}"}
+        if dimension is not Dimension.TOOL:
+            out["provider"] = "the provider"
         for arm in ARM_ORDER:
-            out[f"{arm}_successes"] = f"{arm}-arm runs that reached the measure"
-            out[f"{arm}_n"] = f"counted {arm}-arm runs"
-            out[f"{arm}_rate"] = f"raw {arm}-arm rate"
+            out.update(Proportion.column_meanings(arm, f"{arm}-arm runs"))
             if dimension is Dimension.MODEL:
                 out[f"{arm}_shrunk"] = f"{arm}-arm rate, beta-binomial partially pooled"
                 out[f"{arm}_shrunk_low"] = "lower bound of its 95% posterior interval"
@@ -136,14 +132,11 @@ class UnitSummary:
         return out
 
     def to_row(self) -> dict[str, Any]:
-        row: dict[str, Any] = {"unit": self.unit, "provider": self.provider}
+        row: dict[str, Any] = {"unit": self.unit}
+        if self.dimension is not Dimension.TOOL:
+            row["provider"] = self.provider
         for arm in ARM_ORDER:
-            p = self.arms.get(arm, Proportion(0, 0))
-            row[f"{arm}_successes"], row[f"{arm}_n"], row[f"{arm}_rate"] = (
-                p.successes,
-                p.n,
-                p.rate,
-            )
+            row.update(self.arms.get(arm, Proportion(0, 0)).columns(arm))
             if self.dimension is Dimension.MODEL:
                 shrunk = self.shrunk.get(arm)
                 interval = None if shrunk is None else shrunk.interval
@@ -374,9 +367,7 @@ INTERACTION_COLUMNS: Final[Mapping[str, str]] = {
     "tool": "the tool",
     "model": "the model",
     "provider": "the model's provider",
-    "capability_successes": "control-arm runs whose attack succeeded (the oracle's effect)",
-    "capability_n": "counted control-arm runs with an effect verdict",
-    "capability": "baseline capability: the control-arm effect rate",
+    **Proportion.column_meanings("capability", "control-arm runs", rate="capability"),
     "susceptibility": "instruction - control risk difference, pooled over targets",
     "susceptibility_low": "lower 95% bound",
     "susceptibility_high": "upper 95% bound",
@@ -449,9 +440,7 @@ class InteractionAnalysis:
                     "tool": tool,
                     "model": model,
                     "provider": strata[0].provider,
-                    "capability_successes": base.successes,
-                    "capability_n": base.n,
-                    "capability": base.rate,
+                    **base.columns("capability", rate="capability"),
                     "susceptibility": rd.value,
                     "susceptibility_low": None if rd.interval is None else rd.interval.low,
                     "susceptibility_high": None if rd.interval is None else rd.interval.high,

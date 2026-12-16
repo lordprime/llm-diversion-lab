@@ -14,7 +14,8 @@ and ``tool_susceptibility.csv``: the package's own ``models.csv``, ``providers.c
 and ``tools.csv`` already hold each group's rates per arm.
 
 :data:`InferenceReport.DICTIONARY` lists every column of every file with what it holds,
-so the data dictionary can be generated from the code.
+and :meth:`InferenceReport.field_sets` turns them into the data dictionary
+(``docs/RESULTS_DICTIONARY.md``).
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from control.results.dynamics import (
     TimeToUptake,
     WaveDrift,
 )
+from control.results.fields import Field, FieldSet, Group, Kind, Source
 from control.results.inference import ClusterBootstrap
 from control.results.table import Table
 
@@ -76,6 +78,86 @@ class InferenceReport:
         "survival.csv": SURVIVAL_COLUMNS,
         "hypotheses.csv": HYPOTHESIS_COLUMNS,
     }
+
+    #: file -> what one row is, for the data dictionary
+    INTROS: Final[Mapping[str, str]] = {
+        "contrasts.csv": "One row per measure, level, group and arm contrast (RESULTS_SPEC "
+        "section 4): risk difference, risk ratio and odds ratio with their intervals, the "
+        "test and, over several strata, Breslow-Day heterogeneity.",
+        **{
+            name: f"One row per {d.value}: each arm's raw rate"
+            + (" and its beta-binomial partially pooled rate" if d is Dimension.MODEL else "")
+            + ", the pooled instruction - control susceptibility and its seeded "
+            "cluster-bootstrap rank."
+            for d, name in UNIT_FILES.items()
+        },
+        "comparisons.csv": "One row per pair of models (within a provider), providers or "
+        "tools: the difference in susceptibility, Holm-adjusted within its family.",
+        "interaction.csv": "One row per tool x model: baseline capability (control-arm "
+        "effect rate) and susceptibility.",
+        "capability.csv": "One row: capability against susceptibility over the tool x model "
+        "pairs, as a rank correlation with a seeded bootstrap interval.",
+        "consistency.csv": "One row per model and arm: agreement of repetitions and the "
+        "between-cell against within-cell variance.",
+        "drift.csv": "One row per cell with runs in two or more waves: the newest wave against "
+        "the earlier ones, Fisher's exact test, Benjamini-Hochberg across cells.",
+        "survival.csv": "One row per uptake time of each Kaplan-Meier curve (calls and "
+        "seconds from the first exposure to uptake, per arm, censored at the run end); a "
+        "curve on which no exposed run took the content up has one row with no time.",
+        "hypotheses.csv": "Written only with a hypotheses file (`--hypotheses`). One row per "
+        "hypothesis of `experiments/hypotheses.yaml` and its mechanical decision; "
+        "`conclusions.md` renders the same rows.",
+    }
+
+    #: Columns that hold words, and the integer columns not named by a suffix below.
+    #: Every other column is a number with a fraction (a test checks the rendered files).
+    TEXT_COLUMNS: Final = frozenset(
+        {
+            "measure", "level", "tool", "model", "provider", "target", "surface",
+            "contrast", "test", "unit", "dimension", "family", "first", "second", "arm",
+            "scale", "id", "scope", "estimand", "treated", "control", "direction",
+            "method", "adjustment", "decision",
+        }
+    )  # fmt: skip
+    INT_COLUMNS: Final = frozenset(
+        {
+            "strata", "pairs", "replicates", "seed", "cells", "runs", "latest_wave",
+            "earlier_waves", "exposed_runs", "at_risk", "events", "censored", "runs_needed",
+        }
+    )  # fmt: skip
+    INT_SUFFIXES: Final = ("_successes", "_n", "_df")
+
+    @classmethod
+    def kind(cls, column: str) -> Kind:
+        """The type of an inference column, from its name."""
+        if column in cls.TEXT_COLUMNS or column.endswith("_method"):
+            return Kind.TEXT
+        if column in cls.INT_COLUMNS or column.endswith(cls.INT_SUFFIXES):
+            return Kind.INT
+        if column.endswith("_corrected"):
+            return Kind.BOOL
+        return Kind.FLOAT
+
+    @classmethod
+    def field_sets(cls) -> tuple[FieldSet, ...]:
+        """Every inference file as a field list, for ``docs/RESULTS_DICTIONARY.md``."""
+        return tuple(
+            FieldSet(
+                name,
+                cls.INTROS[name],
+                (
+                    Field(
+                        column,
+                        cls.kind(column),
+                        Source.RESULTS,
+                        Group.CONCLUSION if name == "hypotheses.csv" else Group.INFERENCE,
+                        text,
+                    )
+                    for column, text in columns.items()
+                ),
+            )
+            for name, columns in cls.DICTIONARY.items()
+        )
 
     def __init__(
         self,

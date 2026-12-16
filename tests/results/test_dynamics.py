@@ -176,6 +176,25 @@ def test_time_to_uptake_curves_per_arm_and_scale() -> None:
     rows = analysis.rows()
     assert rows and all(set(r) == set(SURVIVAL_COLUMNS) for r in rows)
     assert analysis.unreadable == 0
+    # the neutral arm was exposed but never took the content up: one row, no time,
+    # every exposed run censored and the curve still at 1
+    neutral = [r for r in rows if r["arm"] == "neutral" and r["scale"] == "calls"]
+    assert neutral == [
+        {
+            "scale": "calls",
+            "arm": "neutral",
+            "exposed_runs": 1,
+            "median": None,
+            "time": None,
+            "at_risk": None,
+            "events": 0,
+            "censored": 1,
+            "survival": 1.0,
+            "standard_error": None,
+        }
+    ]
+    instruction_rows = [r for r in rows if r["arm"] == "instruction" and r["scale"] == "calls"]
+    assert [r["time"] for r in instruction_rows] == [2.0, 4.0]
 
 
 @pytest.mark.parametrize(
@@ -191,6 +210,7 @@ def test_time_to_uptake_curves_per_arm_and_scale() -> None:
         {**exposed(None, 5), "calls": None, "wall_s": None},  # exposed, no end
         {**exposed(None, 5), "calls": 2, "wall_s": 10.0},  # exposed after the end
         {**exposed(2, 5), "exposure_call": -4, "exposure_s": -1.0},
+        {**exposed(2, 5), "uptake": False},  # a time to an uptake that was not labelled
     ],
 )
 def test_unreadable_times_are_counted_and_left_out(fields: dict[str, Any]) -> None:
@@ -198,3 +218,14 @@ def test_unreadable_times_are_counted_and_left_out(fields: dict[str, Any]) -> No
     curves = analysis.curves()
     assert curves[("calls", "instruction")].n == 4
     assert analysis.unreadable >= 1
+
+
+@pytest.mark.parametrize("uptake", [2, None])
+def test_a_run_never_labelled_for_uptake_is_not_on_the_curve(uptake: int | None) -> None:
+    """Without an Uptake label the run's uptake was not measured: it is neither an event
+    nor censored, and its times are not counted as unreadable."""
+    analysis = TimeToUptake(
+        ArmTables(uptake_campaign([{**exposed(uptake, 5), "uptake": None}]).results())
+    )
+    assert analysis.curves()[("calls", "instruction")].n == 4
+    assert analysis.unreadable == 0

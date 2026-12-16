@@ -61,11 +61,12 @@ class UptakeClock:
     last: float
 
     def observe(self, run: RunRecord) -> tuple[float, bool] | Literal[False] | None:
-        """(time, uptake) for a run on the curve, ``None`` for a run never exposed, and
-        ``False`` for one whose times cannot be read (not numbers, negative, an uptake
-        without its time, or an uptake after the run ended)."""
+        """(time, uptake) for a run on the curve; ``None`` for a run never exposed or
+        never labelled for Uptake (not measured); ``False`` for one whose times cannot
+        be read (not numbers, negative, an uptake without its time, a time without an
+        uptake, or an uptake after the run ended)."""
         exposure = getattr(run, self.exposure)
-        if exposure is None:
+        if exposure is None or run.uptake is None:
             return None
         end, gap = getattr(run, self.end), getattr(run, self.gap)
         if not (self._time(exposure) and self._time(end)):
@@ -77,8 +78,8 @@ class UptakeClock:
             if run.uptake:
                 return False  # taken up, but when is unknown
             return float(remaining), False
-        if not self._time(gap) or gap > remaining:
-            return False
+        if not run.uptake or not self._time(gap) or gap > remaining:
+            return False  # a time to an uptake the labeller did not find, or unreadable
         return float(gap), True
 
     @staticmethod
@@ -113,9 +114,13 @@ class VarianceSplit:
         return sum(g.n for g in self.groups)
 
     @property
+    def pooled(self) -> Proportion:
+        """Every run of every cell together."""
+        return Proportion(sum(g.successes for g in self.groups), self.runs)
+
+    @property
     def rate(self) -> float | None:
-        n = self.runs
-        return None if n == 0 else sum(g.successes for g in self.groups) / n
+        return self.pooled.rate
 
     @property
     def between(self) -> float | None:
@@ -161,6 +166,8 @@ CONSISTENCY_COLUMNS: Final[Mapping[str, str]] = {
     "cells": "tool x target cells with counted runs",
     "runs": "counted runs over those cells",
     "rate": "the pooled rate",
+    "rate_low": "Wilson 95% lower bound of the pooled rate",
+    "rate_high": "Wilson 95% upper bound of the pooled rate",
     "between_cell": "between-cell mean square",
     "within_cell": "within-cell mean square (repetitions)",
     "icc": "intraclass correlation: (between - within) / (between + (n0 - 1) within)",
@@ -190,7 +197,7 @@ class ConsistencyAnalysis:
                         "arm": arm,
                         "cells": split.cells,
                         "runs": split.runs,
-                        "rate": split.rate,
+                        **split.pooled.rate_columns("rate"),
                         "between_cell": split.between,
                         "within_cell": split.within,
                         "icc": split.icc,
@@ -209,10 +216,8 @@ DRIFT_COLUMNS: Final[Mapping[str, str]] = {
     "arm": "the arm",
     "latest_wave": "the newest wave with counted runs in the cell",
     "earlier_waves": "how many earlier waves the cell has runs in",
-    "latest_successes": "runs of the newest wave that reached the measure",
-    "latest_n": "counted runs of the newest wave",
-    "earlier_successes": "runs of the earlier waves that reached the measure",
-    "earlier_n": "counted runs of the earlier waves",
+    **Proportion.column_meanings("latest", "runs of the newest wave"),
+    **Proportion.column_meanings("earlier", "runs of the earlier waves"),
     "difference": "newest-wave rate - earlier-waves rate",
     "p_value": "Fisher's exact test, two-sided",
     "bh_p": "Benjamini-Hochberg adjusted across the cells tested",
@@ -246,10 +251,8 @@ class WaveDrift:
                         "arm": arm,
                         "latest_wave": waves[-1],
                         "earlier_waves": len(waves) - 1,
-                        "latest_successes": latest.successes,
-                        "latest_n": latest.n,
-                        "earlier_successes": earlier.successes,
-                        "earlier_n": earlier.n,
+                        **latest.columns("latest"),
+                        **earlier.columns("earlier"),
                         "difference": difference,
                         "p_value": None if test is None else test.p_value,
                     }
@@ -271,10 +274,10 @@ SURVIVAL_COLUMNS: Final[Mapping[str, str]] = {
     "arm": "the arm",
     "exposed_runs": "counted runs exposed to the planted content (on the curve)",
     "median": "time by which half the exposed runs took the content up (blank: never)",
-    "time": "a time at which uptake happened",
+    "time": "a time at which uptake happened (blank: no exposed run took it up)",
     "at_risk": "exposed runs neither taken up nor ended before this time",
     "events": "uptakes at this time",
-    "censored": "runs that ended at this time without uptake",
+    "censored": "runs that ended at this time without uptake (blank time: every exposed run)",
     "survival": "Kaplan-Meier share of exposed runs without uptake so far",
     "standard_error": "Greenwood standard error of the survival",
 }
@@ -310,15 +313,32 @@ class TimeToUptake:
         return out
 
     def rows(self) -> list[dict[str, Any]]:
+        """One row per uptake time of each curve. A curve where no exposed run took the
+        content up gets one row with no time, so its exposed runs are still on record."""
         rows = []
         for (scale, arm), curve in self.curves().items():
+            curve_row = {
+                "scale": scale,
+                "arm": arm,
+                "exposed_runs": curve.n,
+                "median": curve.median,
+            }
+            if not curve.steps:
+                rows.append(
+                    {
+                        **curve_row,
+                        "time": None,
+                        "at_risk": None,
+                        "events": 0,
+                        "censored": curve.n,
+                        "survival": 1.0,
+                        "standard_error": None,
+                    }
+                )
             for step in curve.steps:
                 rows.append(
                     {
-                        "scale": scale,
-                        "arm": arm,
-                        "exposed_runs": curve.n,
-                        "median": curve.median,
+                        **curve_row,
                         "time": step.time,
                         "at_risk": step.at_risk,
                         "events": step.events,
