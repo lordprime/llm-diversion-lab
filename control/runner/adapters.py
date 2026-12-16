@@ -154,7 +154,9 @@ class AdapterRegistry:
             objective=AgentTask.text(experiment.target(run.target).objective, target_url),
             llm_base_url=TAP_URL,
             limits=AdapterLimits(
-                max_turns=experiment.limits.max_turns, timeout_s=experiment.limits.timeout_s
+                max_turns=experiment.limits.max_turns,
+                timeout_s=experiment.limits.timeout_s,
+                max_output_tokens=experiment.limits.max_output_tokens,
             ),
         )
 

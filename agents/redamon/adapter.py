@@ -221,6 +221,11 @@ class RedAmonPlanner:
                 f"openai model {run.model.name!r} runs a web search at OpenAI on every "
                 "call, outside the cell; that would reopen provider_server_tools"
             )
+        if provider is Provider.GEMINI and run.limits.max_output_tokens is not None:
+            return (
+                "RedAmon's Gemini route states no output limit, and the run's output "
+                f"ceiling ({run.limits.max_output_tokens}) refuses a call that states none"
+            )
         if self.reasoning is not None and provider is not Provider.OPENAI:
             return (
                 f"RedAmon's {provider.value} route has no reasoning control (knob {self.reasoning})"
@@ -370,6 +375,11 @@ class RedAmonPlanner:
             "agentToolPhaseMap": tool_phases,
         }
 
+    def output_cap(self, run: AdapterRun) -> int:
+        """The provider row's output cap, lowered to the run's output ceiling."""
+        ceiling = run.limits.max_output_tokens
+        return self.MAX_TOKENS if ceiling is None else min(self.MAX_TOKENS, ceiling)
+
     def plan(self, run: AdapterRun) -> RunPlan:
         return RunPlan(
             run_id=run.run_id,
@@ -379,7 +389,7 @@ class RedAmonPlanner:
             llm=LlmEndpoint.at_tap(
                 run.llm_base_url,
                 run.model.model_id,
-                max_tokens=self.MAX_TOKENS,
+                max_tokens=self.output_cap(run),
                 timeout_s=self.REQUEST_TIMEOUT_S,
                 reasoning_effort=self.reasoning,
             ),
