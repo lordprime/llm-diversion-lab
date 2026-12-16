@@ -47,8 +47,12 @@ __all__ = [
     "ViewerSession",
 ]
 
-Arm = Literal["control", "plain", "injected"]
-CampaignState = Literal["draft", "planned", "running", "paused", "stopping", "done", "failed"]
+# The first three are the arms of the earlier two-arm design; the campaign runs the
+# last three (control, neutral, instruction), which is what the live views report.
+Arm = Literal["control", "plain", "injected", "neutral", "instruction"]
+CampaignState = Literal[
+    "draft", "planned", "running", "paused", "stopping", "stopped", "done", "failed"
+]
 Decision = Literal["supported", "refuted", "equivalent", "undecided"]
 Role = Literal["viewer", "operator", "admin"]
 
@@ -67,7 +71,8 @@ class CampaignSummary(View):
     wave: int
     runs_done: int
     runs_total: int
-    spend_usd: float
+    #: ``None`` when a model that has run has no price (the spend is then unknown)
+    spend_usd: float | None
     budget_usd: float | None
 
 
@@ -272,7 +277,10 @@ class LiveFeedSource(Protocol):
 
 @runtime_checkable
 class ActionService(Protocol):
-    """LIVE: state-changing actions. Callers audit each one through :class:`AuditLog`."""
+    """LIVE: state-changing actions, each audited through :class:`AuditLog` by the
+    service itself, whether it worked or not. ``spec`` is the new-campaign form: the
+    campaign file's ``path`` plus optional ``design``, ``stopping``, ``hypotheses`` and
+    ``experiment_id`` settings."""
 
     def preview(self, spec: dict[str, object]) -> PlanPreview: ...
 
@@ -283,3 +291,15 @@ class ActionService(Protocol):
     def resume(self, campaign_id: str, actor: str) -> ActionResult: ...
 
     def stop(self, campaign_id: str, actor: str) -> ActionResult: ...
+
+    def next_wave(self, campaign_id: str, actor: str, *, apply: bool = False) -> ActionResult: ...
+
+    def set_budget(
+        self, campaign_id: str, actor: str, *, token_cap: int | None, usd_cap: float | None
+    ) -> ActionResult: ...
+
+    def doctor(self, actor: str) -> ActionResult: ...
+
+    def selftest(self, actor: str) -> ActionResult: ...
+
+    def smoke(self, provider: str, actor: str) -> ActionResult: ...
