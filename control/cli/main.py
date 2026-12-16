@@ -74,7 +74,7 @@ from sqlalchemy import Engine, pool
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from control.campaign.lab import LabCampaignHost
+from control.campaign.lab import FrozenResults, LabCampaignHost
 from control.campaign.plan import CampaignError
 from control.campaign.service import CampaignService
 from control.cli import doctor, queries
@@ -91,12 +91,11 @@ from control.core.selftest_status import (
 )
 from control.db.engine import create_db_engine
 from control.results.analysis import CampaignResults
-from control.results.conclusions import HypothesisError, HypothesisSet
+from control.results.conclusions import HypothesisError
 from control.results.fields import ResultsDictionary
 from control.results.loader import CampaignLoader, Source
-from control.results.materialise import ResultsMaterialiser
 from control.results.package import PackageError, ReleaseInfo, ResultsPackage
-from control.results.prices import PRICES_FILE, PriceError, PriceTable
+from control.results.prices import PriceTable
 from control.results.report import InferenceReport
 from control.results.traces import DerivedTelemetryFiles
 from control.runner import selftest
@@ -403,14 +402,26 @@ def _code_commit(settings: LabSettings) -> str:
 
 def _price_table(settings: LabSettings, path: Path | None) -> PriceTable:
     """``--prices``, else the installed release's table, else the checkout's."""
-    if path is None:
-        installed = settings.release_file.parent / PRICES_FILE
-        checkout = Path(__file__).resolve().parents[2] / PRICES_FILE
-        path = installed if installed.exists() else checkout
     try:
-        return PriceTable.load(path)
-    except PriceError as exc:
+        return _campaign_host(settings).price_table(path)
+    except CampaignError as exc:
         raise _Failure(str(exc)) from None
+
+
+def _frozen_results(settings: LabSettings, campaign_id: str) -> FrozenResults:
+    """The stopping rule and hypotheses the campaign froze (see :class:`FrozenResults`)."""
+    engine = _engine(settings)
+    try:
+        return _campaign_host(settings).frozen_results(engine).read(campaign_id)
+    except (CampaignError, StoreError) as exc:
+        raise _Failure(str(exc)) from None
+    except SQLAlchemyError as exc:
+        reason = getattr(exc, "orig", None) or exc
+        raise _Failure(
+            "database error: " + redact_text(f"{type(reason).__name__}: {reason}".splitlines()[0])
+        ) from None
+    finally:
+        engine.dispose()
 
 
 def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int:
@@ -426,9 +437,10 @@ def _cmd_results_package(args: argparse.Namespace, settings: LabSettings) -> int
     if campaign is None:
         raise _Failure(f"no such campaign: {args.campaign}")
     release = ReleaseInfo(commit=_code_commit(settings), tag=_release(settings))
+    frozen = _frozen_results(settings, args.campaign)
     try:
-        hypotheses = None if args.hypotheses is None else HypothesisSet.load(args.hypotheses)
-        results = CampaignResults(campaign)
+        hypotheses = frozen.hypotheses(args.hypotheses)
+        results = CampaignResults(campaign, frozen.rule)
         inference = InferenceReport(results, hypotheses)
         package = ResultsPackage(
             campaign, release, derived, prices=prices, results=results, extras=(inference,)
@@ -465,7 +477,7 @@ def _cmd_results_refresh(args: argparse.Namespace, settings: LabSettings) -> int
     prices = _price_table(settings, args.prices)
     engine = _engine(settings)
     try:
-        materialiser = ResultsMaterialiser(engine, DerivedTelemetryFiles(runs_dir), prices)
+        materialiser = _campaign_host(settings).materialiser(engine, runs_dir, prices)
         report = materialiser.refresh(args.campaign)
         differences = materialiser.check(args.campaign) if args.check else []
     except KeyError:

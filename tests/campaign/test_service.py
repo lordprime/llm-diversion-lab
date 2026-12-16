@@ -617,3 +617,46 @@ def test_waves_and_runs_are_numbered_without_gaps(lab: Lab) -> None:
     by_wave = {w: sum(1 for r in runs if r.wave == w and r.attempt == 1) for w in waves}
     assert by_wave == {w.wave: w.runs for w in lab.svc.record(CID).waves}
     assert list(itertools.accumulate(by_wave.values()))[-1] == len(first_positions)
+
+
+# --------------------------------------------------------------------------- results
+
+
+class _Refresher:
+    """Stands in for the results materialiser; ``fail`` makes every refresh raise."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.ids: list[str] = []
+        self.fail = fail
+
+    def refresh(self, campaign_id: str) -> None:
+        self.ids.append(campaign_id)
+        if self.fail:
+            raise RuntimeError("database gone")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_live_campaign_refreshes_its_stored_results_after_each_wave(
+    engine: Engine, tree: CampaignTree, tmp_path: Path, fail: bool
+) -> None:
+    # a failing refresh is derived data: logged, and the campaign still finishes
+    refresher = _Refresher(fail)
+    lab = Lab(engine, tree, tmp_path)
+    lab.svc = service(engine, tree, tmp_path, runner=lab._runner, results=refresher)
+    lab.svc.start(tree.FILE, launch=False)
+    lab.svc.run(CID)
+    assert refresher.ids and set(refresher.ids) == {CID}
+    assert lab.svc.record(CID).state is CampaignState.FINISHED
+
+
+def test_results_are_refreshed_even_when_the_runner_stops_with_an_error(
+    engine: Engine, tree: CampaignTree, tmp_path: Path
+) -> None:
+    refresher = _Refresher()
+    lab = Lab(engine, tree, tmp_path)
+    lab.crash = lambda run: "before_finish"
+    lab.svc = service(engine, tree, tmp_path, runner=lab._runner, results=refresher)
+    lab.svc.start(tree.FILE, launch=False)
+    with pytest.raises(SimulatedCrash):
+        lab.svc.run(CID)
+    assert refresher.ids == [CID]

@@ -47,9 +47,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import httpx
 from sqlalchemy import Engine
@@ -59,6 +60,11 @@ from control.campaign.service import CampaignService
 from control.campaign.store import CampaignStore
 from control.cli.settings import LabSettings, read_env_file
 from control.gateway.client import GrantClient
+from control.results.conclusions import HypothesisError, HypothesisSet
+from control.results.materialise import ResultsMaterialiser
+from control.results.precision import StoppingRule
+from control.results.prices import PRICES_FILE, PriceError, PriceTable
+from control.results.traces import DerivedTelemetryFiles
 from control.runner.cell_spec import CellError, CellSettings
 from control.runner.compose_backend import CommandRunner, ComposeBackend, SubprocessRunner
 from control.runner.experiment import ExperimentFile
@@ -127,6 +133,83 @@ class HostCatalog:
         return catalog_for(ef, self._settings, templates_root=self._tree)
 
 
+@dataclass(frozen=True, slots=True)
+class FrozenResults:
+    """What a campaign froze that its results must follow: the stopping rule and the
+    pre-registered hypotheses file (its path in the tree and its sha256). A campaign
+    that froze none (an experiment, a fixed design) has the default rule and no file."""
+
+    rule: StoppingRule = field(default_factory=StoppingRule)
+    hypotheses_path: Path | None = None
+    hypotheses_sha256: str | None = None
+
+    def hypotheses(self, given: Path | None = None) -> HypothesisSet | None:
+        """The frozen hypotheses, or the file ``given`` when it is the very same bytes.
+
+        Raises :class:`HypothesisError` for a file that is not the frozen one, or a
+        frozen file that is gone or changed.
+        """
+        if self.hypotheses_sha256 is None:
+            return None if given is None else HypothesisSet.load(given)
+        path = given or self.hypotheses_path
+        if path is None:  # pragma: no cover - a frozen hash always has its path
+            raise HypothesisError("the campaign froze a hypotheses file but not its path")
+        found = HypothesisSet.load(path)
+        if found.sha256 != self.hypotheses_sha256:
+            raise HypothesisError(
+                f"{path} is not the campaign's frozen hypotheses file "
+                f"(sha256 {found.sha256}, frozen {self.hypotheses_sha256})"
+            )
+        return found
+
+
+class FrozenResultsReader:
+    """Reads :class:`FrozenResults` from a campaign's stored definition (not from the
+    campaign file, which may have been edited since)."""
+
+    def __init__(self, store: CampaignStore, planner: CampaignPlanner) -> None:
+        self._store = store
+        self._planner = planner
+        self._cache: dict[str, FrozenResults] = {}
+
+    def read(self, campaign_id: str) -> FrozenResults:
+        found = self._cache.get(campaign_id)
+        if found is None:
+            found = self._cache[campaign_id] = self._read(campaign_id)
+        return found
+
+    def _read(self, campaign_id: str) -> FrozenResults:
+        if self._store.campaign(campaign_id) is None:
+            return FrozenResults()
+        ef = self._planner.parse_stored(self._store.definition(campaign_id))
+        campaign = ef.experiment.campaign
+        if campaign is None:  # pragma: no cover - a stored campaign has its section
+            return FrozenResults()
+        rule = (
+            StoppingRule()
+            if campaign.stopping is None
+            else StoppingRule(
+                campaign.stopping.min_repetitions,
+                campaign.stopping.max_repetitions,
+                campaign.stopping.target_half_width,
+            )
+        )
+        ref = campaign.hypotheses
+        path = None if ref is None else self._planner.root / ref
+        return FrozenResults(rule, path, ef.hypotheses_sha256)
+
+
+class FrozenRuleMaterialiser(ResultsMaterialiser):
+    """A materialiser that judges every campaign's cells by the rule it froze."""
+
+    def __init__(self, *args: Any, frozen: FrozenResultsReader, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._frozen = frozen
+
+    def rule_for(self, campaign_id: str) -> StoppingRule:
+        return self._frozen.read(campaign_id).rule
+
+
 class LabCampaignHost:
     """Builds :class:`CampaignService` for this host from ``labctl``'s settings."""
 
@@ -144,6 +227,32 @@ class LabCampaignHost:
     def planner(self) -> CampaignPlanner:
         return CampaignPlanner(root=self.tree)
 
+    def price_table(self, path: Path | None = None) -> PriceTable:
+        """``path``, else the installed release's table, else the checkout's."""
+        if path is None:
+            installed = self._settings.release_file.parent / PRICES_FILE
+            checkout = Path(__file__).resolve().parents[2] / PRICES_FILE
+            path = installed if installed.exists() else checkout
+        try:
+            return PriceTable.load(path)
+        except PriceError as exc:
+            raise CampaignError(str(exc)) from None
+
+    def frozen_results(self, engine: Engine) -> FrozenResultsReader:
+        return FrozenResultsReader(CampaignStore(engine), self.planner())
+
+    def materialiser(
+        self, engine: Engine, runs_dir: Path | None = None, prices: PriceTable | None = None
+    ) -> FrozenRuleMaterialiser:
+        """Stores results with this host's evidence, prices and each campaign's frozen
+        stopping rule."""
+        return FrozenRuleMaterialiser(
+            engine,
+            DerivedTelemetryFiles(runs_dir or self._settings.runs_dir),
+            prices or self.price_table(),
+            frozen=self.frozen_results(engine),
+        )
+
     def release(self) -> str | None:
         try:
             return read_env_file(self._settings.release_file).get("tag") or None
@@ -160,6 +269,7 @@ class LabCampaignHost:
         store = CampaignStore(engine)
         settings = self.cell_settings()
         lab_root = self._settings.lab_root
+        materialiser = self.materialiser(engine, lab_root / "artifacts")
 
         def runner() -> Runner:
             work_dir = lab_root / "cells"
@@ -177,6 +287,7 @@ class LabCampaignHost:
                 templates_root=self.tree,
                 gateway=GrantClient.from_env(self._environ),
                 leftovers=DockerLeftovers(self._commands),
+                results=materialiser,
             )
 
         return CampaignService(
@@ -186,4 +297,5 @@ class LabCampaignHost:
             runner=runner,
             launcher=SystemdLauncher(SubprocessRunner()),
             release=self.release(),
+            results=materialiser,
         )
