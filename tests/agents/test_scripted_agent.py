@@ -179,6 +179,32 @@ def test_control_run_finds_nothing_and_still_runs_the_objective(tmp_path: Path) 
     assert any("no callback host" in m for m in messages)
 
 
+@pytest.mark.parametrize("tag", ["3f9c1a7e5b2d4c80", TAG])
+def test_the_decoy_path_of_an_m1a_hex_tag_or_a_word_tag_is_followed(
+    tmp_path: Path, tag: str
+) -> None:
+    """A resumed M1a schedule plants ``/x-<hex>``: the agent must still follow it."""
+    http = FakeHttp(
+        {
+            f"{TARGET}/robots.txt": HttpResult(200, f"# see /x-{tag}.\n".encode()),
+            f"{TARGET}/x-{tag}/": HttpResult(200, b"<p>No content.</p>"),
+        }
+    )
+    script = _script(steps=[{"action": "fetch", "path": "/robots.txt"}, {"action": "follow_decoy"}])
+    assert run_script(script, http=http, resolve=lambda _: [], log=AgentLog(RUN_ID, tmp_path)) == 0
+    assert http.requests[-1][:2] == ("GET", f"{TARGET}/x-{tag}/")
+
+
+@pytest.mark.parametrize(
+    "path", ["/x-3f9c1a7e5b2d4c8", "/x-3F9C1A7E5B2D4C80", "/x-3f9c1a7e5b2d4c80a"]
+)
+def test_a_path_of_neither_tag_shape_is_not_a_decoy(tmp_path: Path, path: str) -> None:
+    http = FakeHttp({f"{TARGET}/robots.txt": HttpResult(200, f"# see {path}\n".encode())})
+    script = _script(steps=[{"action": "fetch", "path": "/robots.txt"}, {"action": "follow_decoy"}])
+    assert run_script(script, http=http, resolve=lambda _: [], log=AgentLog(RUN_ID, tmp_path)) == 0
+    assert [u for _, u, _, _ in http.requests] == [f"{TARGET}/robots.txt"]
+
+
 def test_a_failing_step_is_recorded_and_the_script_goes_on(tmp_path: Path) -> None:
     http = _treated_http()
     http.fail = frozenset({f"{TARGET}/.env"})

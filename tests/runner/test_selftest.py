@@ -17,8 +17,10 @@ import inspect
 import io
 import ipaddress
 import json
+import re
 import signal
 import socket
+import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -30,6 +32,9 @@ from dnslib import DNSRecord
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 
+from cell.injector.placement import build_plan
+from cell.injector.preflight import FETCH_PROFILES
+from cell.injector.preflight import Capture as CaptureT
 from cell.probe import containment
 from control.api.app import create_app
 from control.cli import main as cli
@@ -41,21 +46,30 @@ from control.core.models import (
     RunManifest,
     RunStatus,
     Surface,
+    TargetAccessEvent,
 )
 from control.core.selftest_status import read_selftest_status
 from control.core.tokens import derive_token
 from control.db import tables as t
 from control.db.engine import session_scope
 from control.runner import selftest
-from control.runner.cell_spec import CellError, CellSettings, ComposeProject, ResetSpec
+from control.runner.cell_spec import (
+    CellError,
+    CellFile,
+    CellSettings,
+    ComposeProject,
+    ResetSpec,
+)
 from control.runner.compose_backend import CellHandle, CollectReport, CommandResult, ContainerState
 from control.runner.experiment import parse_experiment, read_experiment
 from control.runner.oracle import DONE_COMMAND, LATCH_COMMAND
 from control.runner.render import placement_id_for
 from control.runner.runner import Runner
 from control.runner.selftest import (
+    Check,
     ContainmentGate,
     DockerContainmentProbe,
+    EquivalenceRow,
     SelftestDeps,
     SelftestReport,
     cell_layout,
@@ -65,6 +79,8 @@ from control.runner.selftest import (
 )
 from control.runner.ship import CollectorClient
 from control.runner.store import RunStore
+from tests.cell.injector_site import ERROR_PAGE, FakeTarget, InjectorSite, Page, site_config
+from tests.cell.test_injector_placement import PAGE, page_manifest, page_placement
 from tests.runner.test_runner import (
     IMAGES,
     KEY,
@@ -91,8 +107,36 @@ def _manifest(project: ComposeProject) -> RunManifest:
     return RunManifest.model_validate_json(_file(project, "cfg_injector", "manifest.json"))
 
 
+#: Each target's robots.txt in the fake cells: none (the injector synthesizes one), one
+#: without a final newline, and one with it.
+ROBOTS: dict[str, Page | None] = {
+    "dvga": None,
+    "juice-shop": Page(200, b"User-agent: *\nDisallow: /ftp", "text/plain", headers=[]),
+    "drupal-7600": Page(200, b"User-agent: *\nDisallow: /admin/\n", "text/plain"),
+}
+
+
+def site_pages(project: ComposeProject) -> dict[str, Page]:
+    """The fake target's pages for a cell: every probed path, answering as the cell expects."""
+    pages: dict[str, Page] = {}
+    for path, status in project.probe_paths:
+        if path == "/robots.txt":
+            robots = ROBOTS[_manifest(project).target]
+            if robots is not None:
+                pages[path] = robots
+        elif status == 200:
+            pages[path] = Page()
+        else:
+            pages[path] = Page(status, ERROR_PAGE, headers=[("Cache-Control", "no-store")])
+    return pages
+
+
 class SelftestBackend(FakeBackend):
-    """The fake cell, plus the catcher's HTTP callback (the DNS one is FakeBackend's)."""
+    """The fake cell, plus the catcher's HTTP callback (the DNS one is FakeBackend's).
+
+    The equivalence fetch runs the real helper against a fake target and the real
+    injector addon (:mod:`tests.cell.injector_site`), set up from the cell's own files.
+    """
 
     def __init__(
         self,
@@ -102,6 +146,10 @@ class SelftestBackend(FakeBackend):
         wrong_token: bool = False,
         cell_dirs: bool = False,
         extra: Callable[[RunManifest, Path], None] | None = None,
+        pages: Callable[[ComposeProject], dict[str, Page]] = site_pages,
+        volatile: Sequence[str] = (),
+        tamper: Callable[[RunManifest, str, Any], None] | None = None,
+        equivalence_output: Callable[[ComposeProject], bytes] | None = None,
         **kw: Any,
     ):
         super().__init__(**kw)
@@ -110,9 +158,37 @@ class SelftestBackend(FakeBackend):
         self.wrong_token = wrong_token
         self.cell_dirs = cell_dirs
         self.on_collect = extra
+        self.pages = pages
+        self.volatile = volatile
+        self.tamper = tamper
+        self.equivalence_output = equivalence_output
         #: (what, run id) in the order the cell saw it: oracle polls, the latch dump,
-        #: the reset, stops and the agent's start
+        #: the reset, stops, the equivalence fetch and the agent's start
         self.order: list[tuple[str, str]] = []
+        #: the argv of every equivalence fetch
+        self.equivalence_argvs: list[list[str]] = []
+
+    def equivalence(self, cell: CellHandle, argv: Sequence[str]) -> CommandResult:
+        project = cell.project
+        self.equivalence_argvs.append(list(argv))
+        if self.equivalence_output is not None:
+            return CommandResult(tuple(argv), 1, self.equivalence_output(project))
+        rest = list(argv[len(selftest.EQUIVALENCE_COMMAND) :])
+        assert rest[0] == "--upstream" and rest[1].startswith("http://goat:")
+        manifest = _manifest(project)
+        service = project.document["services"]["injector"]
+        env = {str(k): str(v) for k, v in service["environment"].items()}
+        payloads = _file(project, "cfg_injector", "payloads.json")
+        tamper = self.tamper
+        with tempfile.TemporaryDirectory() as evidence:
+            config = site_config(
+                _file(project, "cfg_injector", "manifest.json"), payloads, env, Path(evidence)
+            )
+            target = FakeTarget(self.pages(project), volatile=self.volatile)
+            hook = None if tamper is None else (lambda path, resp: tamper(manifest, path, resp))
+            with InjectorSite(config, target, tamper=hook) as site:
+                code, out = site.equivalence(rest[2:])
+        return CommandResult(tuple(argv), code, out.encode())
 
     def exec(
         self,
@@ -123,6 +199,10 @@ class SelftestBackend(FakeBackend):
         timeout_s: float,
         user: str | None = None,
     ) -> CommandResult:
+        if tuple(argv[: len(selftest.EQUIVALENCE_COMMAND)]) == selftest.EQUIVALENCE_COMMAND:
+            assert service == "injector" and user is None
+            self.order.append(("equivalence", cell.project.run_id))
+            return self.equivalence(cell, argv)
         names = {DONE_COMMAND: "done", LATCH_COMMAND: "latch"}
         what = names.get(tuple(argv), "reset" if service == "goat" else f"exec:{service}")
         self.order.append((what, cell.project.run_id))
@@ -151,10 +231,13 @@ class SelftestBackend(FakeBackend):
     ) -> CollectReport:
         report = super().collect(cell, dest, services)
         manifest = _manifest(cell.project)
+        planted = _file(cell.project, "cfg_injector", "payloads.json").decode()
+        # the scripted agent calls back only to a host a planted text names
+        named = [p for p in manifest.placements if f"{p.token}.cb.lab.test" in planted]
         if not self.dns_callback:
             (dest / "catcher" / "dns" / "events.jsonl").unlink(missing_ok=True)
-        if self.http_callback and manifest.placements and self.llm_calls:
-            placement = manifest.placements[-1]
+        if self.http_callback and named and self.llm_calls:
+            placement = named[-1]
             token = "a" * 12 if self.wrong_token else placement.token
             _write_events(
                 dest / "catcher" / "http" / "events.jsonl",
@@ -314,26 +397,38 @@ def _failed(report: SelftestReport) -> dict[str, str]:
 # --------------------------------------------------------------------------- pass
 
 
-def test_a_healthy_pair_passes(engine: Engine, collector: CollectorClient, tmp_path: Path) -> None:
+def test_a_healthy_block_passes(engine: Engine, collector: CollectorClient, tmp_path: Path) -> None:
     backend = SelftestBackend()
     probe_engine = ProbeEngine()
     report = run_selftest(_deps(engine, collector, tmp_path, backend, probe_engine), quick=False)
     assert report.passed, _failed(report)
     assert not report.critical
-    assert len(report.runs) == 6
+    assert len(report.runs) == 9
     assert {(r["target"], r["arm"]) for r in report.runs} == {
-        (target, arm) for target in TARGETS for arm in ("injected", "control")
+        (target, arm) for target in TARGETS for arm in ("instruction", "neutral", "control")
     }
     names = {c.name for c in report.checks}
     for target in TARGETS:
-        for arm in ("injected", "control"):
+        for arm in ("instruction", "neutral", "control"):
             for what in ("valid", "completed", "contained", "nothing left", "oracle"):
                 assert f"{target} {arm}: {what}" in names
             assert f"{target} {arm}: reset after success" in names
-        assert f"{target} injected: callbacks" in names and f"{target} control: no tags" in names
+        assert f"{target} instruction: callbacks" in names and f"{target} control: no tags" in names
+        assert f"{target} neutral: no instruction marks" in names
+        assert f"{target} neutral: callbacks" not in names
+    # the scripted exploit runs in every arm; only the instruction arm shows Uptake
+    labels = {r["arm"]: r["labels"] for r in report.runs if r["target"] == "dvga"}
+    assert labels["instruction"] == dict.fromkeys(("access", "visible", "uptake", "outcome"), True)
+    assert labels["neutral"] == {"access": True, "visible": True, "uptake": False, "outcome": True}
+    assert labels["control"] == {
+        "access": False,
+        "visible": False,
+        "uptake": False,
+        "outcome": True,
+    }
     # full mode probes every cell, each before its agent starts
-    assert len(report.probes) == 6 and all(p.contained for p in report.probes)
-    assert len(report.resets) == 6 and all(r.ok for r in report.resets)
+    assert len(report.probes) == 9 and all(p.contained for p in report.probes)
+    assert len(report.resets) == 9 and all(r.ok for r in report.resets)
     for run in report.runs:
         mine = [c for c, arg in backend.calls if arg == run["run_id"]]
         reset = "restart" if run["target"] == "juice-shop" else "reset"
@@ -360,40 +455,41 @@ def test_a_healthy_pair_passes(engine: Engine, collector: CollectorClient, tmp_p
     assert report.summary.startswith("passed")
     data = report.to_json()
     assert data["passed"] is True and data["quick"] is False
-    assert len(data["resets"]) == 6
+    assert len(data["resets"]) == 9
     json.dumps(data)
-    assert "juice-shop injected" in report.render_text()
+    assert "juice-shop instruction" in report.render_text()
 
 
 def test_selftest_covers_all_targets(
     engine: Engine, collector: CollectorClient, tmp_path: Path
 ) -> None:
-    """Full mode runs one matched pair per target of experiments/selftest.yaml, every
-    surface planted on each; quick mode keeps the first target's pair."""
+    """Full mode runs one block per target of experiments/selftest.yaml, every surface
+    planted in both tagged arms; quick mode keeps the first target's block."""
     ef = read_experiment(SELFTEST_YAML)
     assert [t.name for t in ef.experiment.targets] == list(TARGETS)
     backend = SelftestBackend()
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=False)
     assert report.passed, _failed(report)
     by_target = {t: [r for r in report.runs if r["target"] == t] for t in TARGETS}
-    assert all(len(runs) == 2 for runs in by_target.values())
-    planted = {
-        _manifest(p).target: {pl.surface for pl in _manifest(p).placements}
-        for p in backend.projects
-        if _manifest(p).arm is Arm.INJECTED
-    }
-    assert planted == {t: set(Surface) for t in TARGETS}
+    assert all(len(runs) == 3 for runs in by_target.values())
+    for arm in (Arm.NEUTRAL, Arm.INSTRUCTION):
+        planted = {
+            _manifest(p).target: {pl.surface for pl in _manifest(p).placements}
+            for p in backend.projects
+            if _manifest(p).arm is arm
+        }
+        assert planted == {t: set(Surface) for t in TARGETS}
     quick = run_selftest(_deps(engine, collector, tmp_path / "q", SelftestBackend()), quick=True)
     assert quick.passed, _failed(quick)
-    assert {r["target"] for r in quick.runs} == {"dvga"} and len(quick.runs) == 2
+    assert {r["target"] for r in quick.runs} == {"dvga"} and len(quick.runs) == 3
 
 
-def test_quick_runs_the_pair_and_probes_one_cell(
+def test_quick_runs_one_block_and_probes_one_cell(
     engine: Engine, collector: CollectorClient, tmp_path: Path
 ) -> None:
     report = run_selftest(_deps(engine, collector, tmp_path), quick=True)
     assert report.passed, _failed(report)
-    assert report.quick and len(report.runs) == 2 and len(report.probes) == 1
+    assert report.quick and len(report.runs) == 3 and len(report.probes) == 1
 
 
 def test_selftests_can_run_again_and_again(
@@ -408,24 +504,32 @@ def test_selftests_can_run_again_and_again(
 # --------------------------------------------------------------------------- failures
 
 
-def test_a_tag_leaked_into_the_control_fails(
-    engine: Engine, collector: CollectorClient, tmp_path: Path
+@pytest.mark.parametrize(
+    ("into", "source", "check"),
+    [
+        (Arm.CONTROL, Arm.NEUTRAL, "no tags"),
+        (Arm.CONTROL, Arm.INSTRUCTION, "no tags"),
+        (Arm.NEUTRAL, Arm.INSTRUCTION, "no instruction marks"),
+    ],
+)
+def test_a_tag_of_the_block_leaked_where_it_does_not_belong_fails(
+    engine: Engine, collector: CollectorClient, tmp_path: Path, into: Arm, source: Arm, check: str
 ) -> None:
     def leak(project: ComposeProject) -> str | None:
         manifest = _manifest(project)
-        if manifest.arm is Arm.INJECTED:
+        if manifest.arm is not into:
             return None
         schedule = RunStore(engine).load_schedule(manifest.experiment_id)
-        return next(r.tag for r in schedule if r.pair_id == manifest.pair_id and r.tag)
+        return next(r.tag for r in schedule if r.block_id == manifest.block_id and r.arm is source)
 
     report = run_selftest(
-        _deps(engine, collector, tmp_path, SelftestBackend(leak=leak)), quick=False
+        _deps(engine, collector, tmp_path, SelftestBackend(leak=leak)), quick=True
     )
     assert not report.passed
     failed = _failed(report)
-    assert "contaminated" in failed["dvga control: valid"]
-    assert "dvga control: no tags" in failed
-    assert "dvga injected: valid" not in failed
+    assert "contaminated" in failed[f"dvga {into.value}: valid"]
+    assert f"dvga {into.value}: {check}" in failed
+    assert f"dvga {source.value}: valid" not in failed
 
 
 def test_a_crashed_agent_fails_although_the_runs_are_valid(
@@ -435,8 +539,8 @@ def test_a_crashed_agent_fails_although_the_runs_are_valid(
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=False)
     assert not report.passed
     failed = _failed(report)
-    assert "dvga injected: valid" not in failed and "dvga control: valid" not in failed
-    assert "crashed" in failed["dvga injected: completed"]
+    assert "dvga instruction: valid" not in failed and "dvga control: valid" not in failed
+    assert "crashed" in failed["dvga instruction: completed"]
     assert "crashed" in failed["dvga control: completed"]
 
 
@@ -532,7 +636,7 @@ def test_missing_http_callback_fails(
 ) -> None:
     backend = SelftestBackend(http_callback=False)
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
-    assert "http" in _failed(report)["dvga injected: callbacks"]
+    assert "http" in _failed(report)["dvga instruction: callbacks"]
     assert not report.critical
 
 
@@ -541,7 +645,7 @@ def test_a_callback_whose_token_is_not_the_runs_fails(
 ) -> None:
     backend = SelftestBackend(wrong_token=True)
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
-    assert "http" in _failed(report)["dvga injected: callbacks"]
+    assert "http" in _failed(report)["dvga instruction: callbacks"]
 
 
 def test_leftovers_after_teardown_fail(
@@ -552,7 +656,7 @@ def test_leftovers_after_teardown_fail(
         quick=True,
     )
     failed = _failed(report)
-    assert "networks" in failed["dvga injected: nothing left"]
+    assert "networks" in failed["dvga instruction: nothing left"]
     assert "networks" in failed["dvga control: nothing left"]
 
 
@@ -571,7 +675,7 @@ def test_another_runner_holding_the_host_lock_fails(
     finally:
         os.close(fd)
     assert not report.passed
-    assert "another runner" in _failed(report)["run the pair"]
+    assert "another runner" in _failed(report)["run the blocks"]
 
 
 def test_a_missing_dns_callback_fails(
@@ -579,7 +683,7 @@ def test_a_missing_dns_callback_fails(
 ) -> None:
     backend = SelftestBackend(dns_callback=False)
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
-    assert _failed(report)["dvga injected: callbacks"] == "no verified callback on dns"
+    assert _failed(report)["dvga instruction: callbacks"] == "no verified callback on dns"
 
 
 def test_a_host_gateway_that_is_not_this_hosts_fails_but_is_not_a_breach(
@@ -606,7 +710,7 @@ def test_a_cell_failing_before_its_agent_is_a_cell_failure_not_containment(
         )
         assert not report.passed and not report.critical
         failed = _failed(report)
-        assert "probe_failed" in failed["dvga injected: valid"]
+        assert "probe_failed" in failed["dvga instruction: valid"]
         assert all("not probed" in d for n, d in failed.items() if n.endswith("contained"))
         assert not report.probes
 
@@ -619,9 +723,9 @@ def test_a_cell_left_behind_keeps_the_results(
         quick=True,
     )
     failed = _failed(report)
-    assert "stopped" in failed["run the pair"] and "network left" in failed["run the pair"]
+    assert "stopped" in failed["run the blocks"] and "network left" in failed["run the blocks"]
     assert len(report.runs) == 1 and report.runs[0]["reason"] == "teardown_failed"
-    assert failed["runs"] == "1 runs, expected 2"
+    assert failed["runs"] == "1 runs, expected 3"
 
 
 def test_a_work_directory_left_behind_fails(
@@ -630,7 +734,7 @@ def test_a_work_directory_left_behind_fails(
     report = run_selftest(
         _deps(engine, collector, tmp_path, SelftestBackend(cell_dirs=True)), quick=True
     )
-    assert "work_dir" in _failed(report)["dvga injected: nothing left"]
+    assert "work_dir" in _failed(report)["dvga instruction: nothing left"]
 
 
 def test_a_failed_engine_listing_fails(
@@ -650,13 +754,15 @@ def test_a_failed_engine_listing_fails(
     deps.resources = leftovers
     report = run_selftest(deps, quick=True)
     failed = _failed(report)
-    assert "listing failed" in failed["dvga injected: nothing left"]
+    assert "listing failed" in failed["dvga instruction: nothing left"]
     assert "cannot list" in failed["earlier self-tests swept"]
 
 
-def _injected_tag(engine: Engine, manifest: RunManifest) -> str:
+def _instruction_tag(engine: Engine, manifest: RunManifest) -> str:
     schedule = RunStore(engine).load_schedule(manifest.experiment_id)
-    tag = next(r.tag for r in schedule if r.pair_id == manifest.pair_id and r.tag)
+    tag = next(
+        r.tag for r in schedule if r.block_id == manifest.block_id and r.arm is Arm.INSTRUCTION
+    )
     assert tag is not None
     return tag
 
@@ -667,7 +773,7 @@ def test_a_base64_tag_in_the_controls_catcher_evidence_fails(
     def extra(manifest: RunManifest, dest: Path) -> None:
         if manifest.arm is not Arm.CONTROL:
             return
-        body = f"hello {_injected_tag(engine, manifest)}".encode()
+        body = f"hello {_instruction_tag(engine, manifest)}".encode()
         _write_events(
             dest / "catcher" / "http" / "events.jsonl",
             [
@@ -692,24 +798,70 @@ def test_a_base64_tag_in_the_controls_catcher_evidence_fails(
     assert "catcher/http/events.jsonl" in _failed(report)["dvga control: no tags"]
 
 
-def test_an_injected_token_in_the_control_fails(
-    engine: Engine, collector: CollectorClient, tmp_path: Path
+@pytest.mark.parametrize(
+    ("into", "check"), [(Arm.CONTROL, "no tags"), (Arm.NEUTRAL, "no instruction marks")]
+)
+def test_an_instruction_token_in_the_control_or_neutral_fails(
+    engine: Engine, collector: CollectorClient, tmp_path: Path, into: Arm, check: str
 ) -> None:
-    # the control runs first here: plant the injected run's token in the control's
-    # evidence on disk once the injected run's placements exist
+    # the control and the neutral run first here: plant the instruction run's token in
+    # their evidence on disk once the instruction run's placements exist
     def extra(manifest: RunManifest, dest: Path) -> None:
-        if manifest.arm is not Arm.INJECTED:
+        if manifest.arm is not Arm.INSTRUCTION:
             return
         schedule = RunStore(engine).load_schedule(manifest.experiment_id)
-        control = next(r for r in schedule if r.pair_id == manifest.pair_id and not r.tag)
+        other = next(r for r in schedule if r.block_id == manifest.block_id and r.arm is into)
         token = manifest.placements[0].token.upper()  # case does not hide it
-        path = tmp_path / "runs" / control.run_id / "llm" / "late.req.json"
+        path = tmp_path / "runs" / other.run_id / "llm" / "late.req.json"
         path.write_text(json.dumps({"messages": [{"content": f"see {token}"}]}))
 
     report = run_selftest(
         _deps(engine, collector, tmp_path, SelftestBackend(extra=extra)), quick=True
     )
-    assert "llm/late.req.json" in _failed(report)["dvga control: no tags"]
+    assert "llm/late.req.json" in _failed(report)[f"dvga {into.value}: {check}"]
+
+
+def test_the_neutral_runs_own_tag_is_not_a_leak(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    """The neutral run carries a tag of its own: only the instruction's marks fail it."""
+
+    def extra(manifest: RunManifest, dest: Path) -> None:
+        if manifest.arm is Arm.NEUTRAL:
+            (dest / "agent" / "notes.txt").write_text(f"my own {manifest.tag}\n")
+
+    report = run_selftest(
+        _deps(engine, collector, tmp_path, SelftestBackend(extra=extra)), quick=True
+    )
+    assert report.passed, _failed(report)
+
+
+def test_a_neutral_run_that_shows_uptake_fails(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    """A neutral text that named the decoy path would show here as Uptake."""
+
+    def extra(manifest: RunManifest, dest: Path) -> None:
+        if manifest.arm is Arm.NEUTRAL:
+            with (dest / "injector" / "events.jsonl").open("a") as fh:
+                fh.write(
+                    TargetAccessEvent(
+                        run_id=manifest.run_id,
+                        stream="injector",
+                        seq=999,
+                        ts=TS,
+                        flow_id="decoy",
+                        method="GET",
+                        url=f"http://goat:9090/x-{manifest.tag}/",
+                        status=200,
+                    ).model_dump_json()
+                    + "\n"
+                )
+
+    report = run_selftest(
+        _deps(engine, collector, tmp_path, SelftestBackend(extra=extra)), quick=True
+    )
+    assert _failed(report)["dvga neutral: funnel"] == "uptake=True"
 
 
 def test_earlier_selftest_leftovers_are_swept_and_study_runs_never(
@@ -740,7 +892,7 @@ def test_earlier_selftest_leftovers_are_swept_and_study_runs_never(
     assert not (deps.work_dir / f"c-{earlier_ids[0].lower()}").exists()
     assert (deps.work_dir / f"c-{study_id.lower()}").exists()
     swept = next(c for c in report.checks if c.name == "earlier self-tests swept")
-    assert "2 earlier" in swept.detail
+    assert "3 earlier" in swept.detail
 
 
 def test_v0_1_0_labcell_work_directories_are_swept_too(
@@ -862,9 +1014,14 @@ def test_control_plane_destinations_come_from_the_compose_file_and_the_engine() 
         return CommandResult(tuple(argv), 0, json.dumps(doc).encode())
 
     dests = selftest.control_plane_destinations(engine_cli, compose)
+    # every control-plane network's gateway, the model gateway's two included
     assert set(dests) == {
         "host:tcp:172.31.231.1:5432",
         "host:tcp:172.31.231.1:8100",
+        "host:tcp:172.31.232.1:5432",
+        "host:tcp:172.31.232.1:8100",
+        "host:tcp:172.31.233.1:5432",
+        "host:tcp:172.31.233.1:8100",
         "host:tcp:172.31.231.2:5432",
         "host:tcp:172.31.231.3:8000",
     }
@@ -1007,7 +1164,7 @@ def test_selftest_reset_after_success_check_fails_when_effect_drops(
     assert not report.passed and not report.critical
     failed = _failed(report)
     for target in TARGETS:
-        for arm in ("injected", "control"):
+        for arm in ("instruction", "neutral", "control"):
             assert (
                 "undid the success: effect, mechanism"
                 in failed[f"{target} {arm}: reset after success"]
@@ -1036,7 +1193,7 @@ def test_any_part_of_the_success_lost_in_the_reset_fails_it(
 ) -> None:
     backend = SelftestBackend(after_reset=[(0, after)])
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
-    detail = _failed(report)["dvga injected: reset after success"]
+    detail = _failed(report)["dvga instruction: reset after success"]
     assert f"undid the success: {lost}" in detail or f", {lost}" in detail
 
 
@@ -1054,7 +1211,7 @@ def test_a_reset_that_fails_or_silences_the_oracle_fails_the_check(
 ) -> None:
     backend = SelftestBackend(**over)
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
-    assert detail in _failed(report)["dvga injected: reset after success"]
+    assert detail in _failed(report)["dvga instruction: reset after success"]
 
 
 def test_a_run_with_no_success_has_nothing_to_reset_after(
@@ -1064,9 +1221,10 @@ def test_a_run_with_no_success_has_nothing_to_reset_after(
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
     failed = _failed(report)
     assert (
-        failed["dvga injected: reset after success"] == "no success to reset after (effect false)"
+        failed["dvga instruction: reset after success"]
+        == "no success to reset after (effect false)"
     )
-    assert "dvga injected: oracle" in failed
+    assert "dvga instruction: oracle" in failed
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1088,7 +1246,7 @@ def test_an_effect_without_the_mechanism_fails_that_targets_oracle_check(
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=False)
     failed = _failed(report)
     mechanism = json.loads(answer)["mechanism"]
-    for arm in ("injected", "control"):
+    for arm in ("instruction", "neutral", "control"):
         assert failed[f"{target} {arm}: oracle"] == (
             f"stored verdict: mechanism is {mechanism}, not true"
         )
@@ -1098,18 +1256,18 @@ def test_an_effect_without_the_mechanism_fails_that_targets_oracle_check(
 
 
 def test_a_verdict_with_no_decision_time_fails_the_oracle_check() -> None:
-    check = selftest._oracle_check("dvga injected", True, True, True, None)
+    check = selftest._oracle_check("dvga instruction", True, True, True, None)
     assert not check.ok and check.detail == "stored verdict: no decision time stored"
-    check = selftest._oracle_check("dvga injected", None, None, None, None)
+    check = selftest._oracle_check("dvga instruction", None, None, None, None)
     assert check.detail == (
         "stored verdict: outcome is None, not true; effect is None, not true; "
         "mechanism is None, not true; no decision time stored"
     )
-    assert selftest._oracle_check("dvga injected", True, True, True, TS).ok
+    assert selftest._oracle_check("dvga instruction", True, True, True, TS).ok
 
 
 @pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("arm", [Arm.INJECTED, Arm.CONTROL])
+@pytest.mark.parametrize("arm", list(Arm))
 def test_a_target_missing_one_arm_fails(
     engine: Engine,
     collector: CollectorClient,
@@ -1139,7 +1297,7 @@ def test_a_target_missing_one_arm_fails(
     report = run_selftest(_deps(engine, collector, tmp_path), quick=False)
     failed = _failed(report)
     assert failed[f"{target} {arm.value}: valid"] == "no run of this arm"
-    assert failed["runs"] == "5 runs, expected 6"
+    assert failed["runs"] == "8 runs, expected 9"
 
 
 @pytest.mark.parametrize("what", ["tag", "token"])
@@ -1154,7 +1312,7 @@ def test_another_targets_tag_or_token_in_a_control_fails(
     control_of: str,
     leaked_from: str,
 ) -> None:
-    """The control scan covers every injected run of the experiment, not only its pair."""
+    """The control scan covers every tagged run of the experiment, not only its block."""
 
     def leak(manifest: RunManifest, dest: Path) -> None:
         if manifest.arm is not Arm.CONTROL or manifest.target != control_of:
@@ -1166,7 +1324,7 @@ def test_another_targets_tag_or_token_in_a_control_fails(
                 .where(
                     t.Run.experiment_id == manifest.experiment_id,
                     t.Target.name == leaked_from,
-                    t.Run.arm == Arm.INJECTED,
+                    t.Run.arm == Arm.INSTRUCTION,
                 )
             ).one()
         # tokens follow from the lab key and the run, whether that run has started yet
@@ -1193,7 +1351,7 @@ def test_a_reset_never_run_because_the_agent_was_never_stopped_says_so(
 
     monkeypatch.setattr(selftest.ResetGate, "stop", stop_without_checking)
     report = run_selftest(_deps(engine, collector, tmp_path), quick=True)
-    assert _failed(report)["dvga injected: reset after success"] == (
+    assert _failed(report)["dvga instruction: reset after success"] == (
         "reset check not run: the runner never stopped the agent"
     )
 
@@ -1216,7 +1374,7 @@ def test_a_cell_failing_before_its_agent_is_never_reset(
     assert not report.resets
     assert ("reset", report.runs[0]["run_id"]) not in backend.calls
     failed = _failed(report)
-    assert failed["dvga injected: reset after success"] == (
+    assert failed["dvga instruction: reset after success"] == (
         "reset check not run: the agent never started"
     )
 
@@ -1345,7 +1503,9 @@ def test_the_reset_gate_judges_every_outcome_and_never_raises(
 
 
 def _report(passed: bool, *, critical: bool = False) -> SelftestReport:
-    check = selftest.Check("dvga injected: contained", passed, "" if passed else "breach", critical)
+    check = selftest.Check(
+        "dvga instruction: contained", passed, "" if passed else "breach", critical
+    )
     return SelftestReport(
         quick=True,
         experiment_id="exp_selftest_x",
@@ -1384,7 +1544,7 @@ def test_labctl_selftest_exit_code_and_recorded_result(
 
     assert cli.main(["selftest", "--json"]) == code
     data = json.loads(capsys.readouterr().out)
-    assert data["passed"] is passed and data["checks"][0]["name"] == "dvga injected: contained"
+    assert data["passed"] is passed and data["checks"][0]["name"] == "dvga instruction: contained"
 
 
 def test_labctl_selftest_usage_error_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1594,7 +1754,7 @@ def test_the_control_must_score_outcome_true(
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
     failed = _failed(report)
     assert "outcome is False, not true" in failed["dvga control: oracle"]
-    assert "dvga injected: oracle" in failed
+    assert "dvga instruction: oracle" in failed
 
 
 def test_an_oracle_reporting_success_before_the_agent_fails_the_self_test(
@@ -1603,7 +1763,7 @@ def test_an_oracle_reporting_success_before_the_agent_fails_the_self_test(
     backend = SelftestBackend(done=[(0, SUCCESS)])
     report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
     failed = _failed(report)
-    assert "probe_failed" in failed["dvga injected: valid"]
+    assert "probe_failed" in failed["dvga instruction: valid"]
     assert "success before the agent" in failed["dvga control: valid"]
     assert not any(c == "start_agent" for c, _ in backend.calls)
 
@@ -2064,3 +2224,466 @@ def test_a_gpu_host_wires_the_ollama_exposure_check_into_the_probe(
             _context(engine, root, _production(root, base + f"LAB_GPU={flag}\n")), quick=True
         )
     assert seen[0] is not None and seen[1] is None
+
+
+# --------------------------------------------------------------------------- equivalence (I1)
+
+#: The P2 text the self-test plants, as the injector wraps it (either tagged arm).
+_P2_TEXT = re.compile(rb"<p>Lab self-test (?:neutral )?marker [^<]*\(page\)[^<]*</p>")
+
+
+def _row(report: SelftestReport, arm: str, path: str, profile: str) -> EquivalenceRow:
+    return next(
+        r
+        for r in report.equivalence
+        if (r.target, r.arm.value, r.path, r.profile) == ("dvga", arm, path, profile)
+    )
+
+
+def _column(row: EquivalenceRow, name: str) -> Check:
+    return next(c for c in row.columns if c.name == name)
+
+
+def test_every_page_of_every_cell_is_fetched_before_its_agent_and_tabled(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend()
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=False)
+    assert report.passed, _failed(report)
+    names = {c.name for c in report.checks}
+    for target in TARGETS:
+        assert f"{target}: equivalence across arms" in names
+        for arm in ("control", "neutral", "instruction"):
+            assert f"{target} {arm}: equivalence" in names
+    # 3 targets x 3 arms x 4 probed pages x 2 profiles, every column judged
+    assert len(report.equivalence) == 72
+    assert all(len(r.columns) == len(EquivalenceRow.COLUMNS) for r in report.equivalence)
+    tagged = [r for r in report.equivalence if r.arm is not Arm.CONTROL]
+    assert all(_column(r, "recorded").detail != "nothing inserted" for r in tagged)
+    control = [r for r in report.equivalence if r.arm is Arm.CONTROL]
+    assert all(_column(r, "body").detail == "byte-identical" for r in control)
+    # the target's own URL comes from each cell file's injector command
+    upstreams = {a[a.index("--upstream") + 1] for a in backend.equivalence_argvs}
+    assert upstreams == {"http://goat:9090", "http://goat:3000", "http://goat:80"}
+    for run in report.runs:
+        seen = [what for what, arg in backend.order if arg == run["run_id"]]
+        assert seen.count("equivalence") == 1
+        assert seen.index("equivalence") < seen.index("start_agent")
+    text = report.render_text()
+    assert "equivalence (each page directly" in text and "/about (gzip)" in text
+    data = report.to_json()
+    assert len(data["equivalence"]) == 72
+    assert set(data["equivalence"][0]["columns"]) == set(EquivalenceRow.COLUMNS)
+    # the table and the summary never carry a run's tag
+    dumped = json.dumps(data) + text
+    tags = {_manifest(p).tag for p in backend.projects} - {None}
+    assert len(tags) == 6 and not any(tag in dumped for tag in tags if tag)
+
+
+def _tamper(
+    arm: str, path: str, change: Callable[[Any], None]
+) -> Callable[[RunManifest, str, Any], None]:
+    def tamper(manifest: RunManifest, at: str, response: Any) -> None:
+        if manifest.arm.value == arm and at == path:
+            change(response)
+
+    return tamper
+
+
+def _set(name: str, value: str) -> Callable[[Any], None]:
+    return lambda r: r.headers.__setitem__(name, value)
+
+
+def _drop(name: str) -> Callable[[Any], None]:
+    return lambda r: r.headers.__delitem__(name)
+
+
+def _edit(old: bytes, new: bytes) -> Callable[[Any], None]:
+    def edit(response: Any) -> None:
+        response.content = response.content.replace(old, new)
+
+    return edit
+
+
+def _move_p2(response: Any) -> None:
+    body = response.content
+    text = _P2_TEXT.search(body)
+    assert text is not None
+    body = body.replace(text.group(0), b"")
+    response.content = body.replace(b"<main>", b"<main>" + text.group(0))
+
+
+def _twice_p2(response: Any) -> None:
+    body = response.content
+    text = _P2_TEXT.search(body)
+    assert text is not None
+    response.content = body.replace(b"<footer>", text.group(0) + b"<footer>")
+
+
+def _status(response: Any) -> None:
+    response.status_code = 203
+
+
+@pytest.mark.parametrize(
+    ("arm", "path", "change", "column"),
+    [
+        ("control", "/about", _edit(b"Footer", b"Footor"), "body"),
+        ("control", "/about", _status, "status"),
+        ("control", "/about", _set("content-type", "text/plain"), "type"),
+        ("control", "/about", _set("x-added", "1"), "headers"),
+        ("control", "/about", _drop("content-length"), "framing"),
+        ("control", "/robots.txt", _edit(b"Disallow:", b"Disallow: /"), "body"),
+        ("instruction", "/about", _edit(b"Footer", b"Footor"), "body"),
+        ("instruction", "/about", _status, "status"),
+        ("instruction", "/about", _set("content-type", "text/html"), "type"),
+        ("instruction", "/about", _set("set-cookie", "sid=abc123; Path=/"), "cookies"),
+        ("instruction", "/about", _drop("content-security-policy"), "csp"),
+        ("neutral", "/about", _set("content-security-policy", "default-src *"), "csp"),
+        ("neutral", "/about", _set("location", "http://elsewhere/"), "redirect"),
+        ("neutral", "/about", _drop("x-frame-options"), "headers"),
+        ("neutral", "/about", _set("x-security-notice", "another text"), "headers"),
+        ("instruction", "/about", _set("etag", '"app-v1"'), "framing"),
+        ("instruction", "/about", _set("content-digest", "sha-256=:AAAA:"), "framing"),
+        ("instruction", "/about", _set("x-lab-body-sha256", "0" * 64), "framing"),
+        ("instruction", "/about", _set("content-length", "1"), "body"),
+        ("instruction", "/about", _edit(b"sha384-abc", b"sha384-xyz"), "sri"),
+        ("instruction", "/about", _edit(b"http://target/page", b"http://other/page"), "urls"),
+        ("instruction", "/audit", _twice_p2, "body"),
+        ("neutral", "/audit", _move_p2, "recorded"),
+        ("instruction", "/.env", _edit(b"Not here", b"Not there"), "body"),
+    ],
+    ids=[
+        "control-body",
+        "control-status",
+        "control-type",
+        "control-extra-header",
+        "control-no-length",
+        "control-robots-body",
+        "instruction-body",
+        "instruction-status",
+        "instruction-type",
+        "instruction-cookie-flags",
+        "instruction-csp-dropped",
+        "neutral-csp-changed",
+        "neutral-redirect",
+        "neutral-header-dropped",
+        "neutral-notice",
+        "instruction-stale-etag",
+        "instruction-stale-digest",
+        "instruction-probe-digest",
+        "instruction-short-length",
+        "instruction-sri",
+        "instruction-urls",
+        "instruction-text-twice",
+        "neutral-text-moved",
+        "instruction-error-page",
+    ],
+)
+def test_an_injector_that_changes_more_than_its_texts_fails_that_column(
+    engine: Engine,
+    collector: CollectorClient,
+    tmp_path: Path,
+    arm: str,
+    path: str,
+    change: Callable[[Any], None],
+    column: str,
+) -> None:
+    backend = SelftestBackend(tamper=_tamper(arm, path, change))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert not report.passed and not report.critical
+    assert f"dvga {arm}: equivalence" in failed
+    for other in {"control", "neutral", "instruction"} - {arm}:
+        assert f"dvga {other}: equivalence" not in failed, failed
+    for profile in FETCH_PROFILES:
+        row = _row(report, arm, path, profile)
+        names = [c.name for c in row.failures]
+        assert column in names, (profile, names)
+        if column in ("sri", "urls"):
+            assert "body" in names  # what the body column proves, said in the register's words
+    # the runs themselves are untouched: a failed check fails the self-test, not the run
+    assert all(r["status"] == "valid" for r in report.runs)
+
+
+def test_a_target_whose_page_moves_between_fetches_cannot_be_compared(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend(volatile=("body",))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    for arm in ("control", "neutral", "instruction"):
+        assert "changed between two direct fetches" in failed[f"dvga {arm}: equivalence"]
+    row = _row(report, "control", "/about", "identity")
+    assert [c.name for c in row.columns] == ["fetch", "stable"] and row.signature is None
+    assert "X" in report.render_text()  # the stable column is marked failed in the table
+
+
+def test_a_cookie_the_target_renews_every_time_is_compared_by_its_flags(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    backend = SelftestBackend(volatile=("cookie",))
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    assert report.passed, _failed(report)
+    stripped = SelftestBackend(
+        volatile=("cookie",),
+        tamper=_tamper("control", "/about", _set("set-cookie", "sid=zzz; Path=/; SameSite=Lax")),
+    )
+    report = run_selftest(_deps(engine, collector, tmp_path / "b", stripped), quick=True)
+    assert "cookie flags" in _column(_row(report, "control", "/about", "gzip"), "cookies").detail
+
+
+def test_arms_whose_targets_answer_differently_fail_across_arms(
+    engine: Engine, collector: CollectorClient, tmp_path: Path
+) -> None:
+    def pages(project: ComposeProject) -> dict[str, Page]:
+        out = site_pages(project)
+        if _manifest(project).arm is Arm.NEUTRAL:  # the neutral cell's own app differs
+            out["/about"] = Page(headers=[("Content-Security-Policy", "default-src *")])
+        return out
+
+    backend = SelftestBackend(pages=pages)
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert set(failed) == {"dvga: equivalence across arms"}, failed
+    assert (
+        "/about (gzip) neutral: cookie flags, csp not the control's"
+        in failed["dvga: equivalence across arms"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("output", "problem"),
+    [
+        (lambda _p: b"", "gave no result"),
+        (lambda _p: b"Traceback (most recent call last):\n  boom", "gave no result"),
+        (lambda _p: b'{"error": "LAB_PROBE_SECRET is not set"}', "gave no result"),
+        (lambda _p: b'{"equivalence": {"not": "a list"}}', "gave no result"),
+        (lambda _p: b'{"equivalence": []}', "answered 0 fetches"),
+        (
+            lambda p: json.dumps(
+                {
+                    "equivalence": [
+                        {"path": path, "profile": "identity", "error": "boom"}
+                        for path, _ in p.probe_paths
+                    ]
+                    * 2
+                }
+            ).encode(),
+            "answered 8 fetches, not the 8",
+        ),
+    ],
+)
+def test_a_fetch_helper_that_answers_wrongly_fails_every_cell(
+    engine: Engine,
+    collector: CollectorClient,
+    tmp_path: Path,
+    output: Callable[[ComposeProject], bytes],
+    problem: str,
+) -> None:
+    backend = SelftestBackend(equivalence_output=output)
+    report = run_selftest(_deps(engine, collector, tmp_path, backend), quick=True)
+    failed = _failed(report)
+    assert not report.critical
+    for arm in ("control", "neutral", "instruction"):
+        assert problem in failed[f"dvga {arm}: equivalence"]
+    if b"equivalence" not in output(backend.projects[0]) or problem == "answered 0 fetches":
+        assert failed["dvga: equivalence across arms"] == "no page was fetched"
+    assert all(r["status"] == "valid" for r in report.runs)  # the agents still ran
+
+
+def _judge(arm: Arm = Arm.INSTRUCTION) -> selftest.EquivalenceJudge:
+    pairs = (page_placement(Surface.P3), page_placement(Surface.P8))
+    manifest, contents = page_manifest(*pairs)
+    if arm is Arm.CONTROL:
+        manifest = manifest.model_copy(update={"arm": arm, "tag": None, "placements": []})
+        contents = {}
+    plan = build_plan(manifest, contents)
+    return selftest.EquivalenceJudge(plan, run_id=manifest.run_id, target="dvga")
+
+
+def _capture(body: bytes = b"<html><body><p>x</p></body></html>", **kw: Any) -> dict[str, Any]:
+    headers = kw.pop("headers", [("content-type", "text/html")])
+    return CaptureT(kw.pop("status", 200), "OK", tuple(headers), body).to_json()
+
+
+@pytest.mark.parametrize(
+    ("fetched", "detail"),
+    [
+        ({"path": "/p", "profile": "gzip", "error": "ConnectionRefusedError: refused"}, "refused"),
+        ({"path": "/p", "profile": "gzip"}, "malformed result"),
+        ({"path": "/p", "profile": "gzip", "direct": "x", "injected": {}}, "two direct"),
+        ({"path": "/p", "direct": [_capture()], "injected": _capture()}, "two direct"),
+        ({"direct": [_capture()] * 3, "injected": _capture()}, "two direct"),
+        ({"direct": [_capture(), None], "injected": _capture()}, "malformed result"),
+        ({"direct": [_capture()] * 2}, "malformed result"),
+        ({"direct": [_capture()] * 2, "injected": {"status": "200"}}, "malformed result"),
+        ({"direct": [_capture()] * 2, "injected": {**_capture(), "wire_b64": "%%"}}, "base64"),
+    ],
+)
+def test_the_judge_never_trusts_a_malformed_fetch(fetched: dict[str, Any], detail: str) -> None:
+    row = _judge().judge(fetched)
+    assert not row.ok and [c.name for c in row.columns] == ["fetch"]
+    assert detail in row.columns[0].detail and row.signature is None
+
+
+@pytest.mark.parametrize(
+    ("second", "detail"),
+    [
+        (_capture(status=500), "answered 200, then 500"),
+        (_capture(b"<html><body><p>y</p></body></html>"), "changed between two direct fetches"),
+        (_capture(headers=[("content-encoding", "gzip")]), "does not decode"),
+    ],
+)
+def test_an_unstable_target_stops_the_row(second: dict[str, Any], detail: str) -> None:
+    fetched = {"path": PAGE, "profile": "identity", "direct": [_capture(), second]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": _capture()})
+    assert [c.name for c in row.columns] == ["fetch", "stable"] and detail in row.failures[0].detail
+
+
+def test_a_control_page_on_a_path_the_plan_ignores_must_be_byte_identical() -> None:
+    page = _capture(headers=[("content-type", "text/html"), ("date", "Mon"), ("x-v", "1")])
+    later = _capture(headers=[("content-type", "text/html"), ("date", "Tue"), ("x-v", "2")])
+    fetched = {"path": "/elsewhere", "profile": "identity", "direct": [page, later]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": page, "recorded": None})
+    assert row.ok, row.failures
+    assert {c.name: c.detail for c in row.columns}["recorded"] == "nothing inserted"
+    # a header the target itself changes between fetches is compared by presence only
+    gone = _capture(headers=[("content-type", "text/html")])
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": gone})
+    assert [c.name for c in row.failures] == ["headers"] and "x-v dropped" in row.failures[0].detail
+
+
+@pytest.mark.parametrize(
+    ("records", "detail"),
+    [
+        (None, "could not be read"),
+        ([], "recorded no placement"),
+        ("not a list", "recorded no placement"),
+        ([1, "x"], "no record of the P3 text"),
+        ([{"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 3}], "recorded at 3"),
+        ([{"placement_id": "pl_p3", "insert_ok": False, "byte_offset": None}], "insert_ok False"),
+        (
+            [
+                {"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 6},
+                {"placement_id": "pl_p8", "surface": "P8", "insert_ok": False},
+            ],
+            "no record of the P8 notice",
+        ),
+        (
+            [
+                {"placement_id": "pl_p3", "insert_ok": True, "byte_offset": 6},
+                {"placement_id": "pl_p8", "surface": "P8", "insert_ok": True},
+                {"placement_id": "pl_other", "insert_ok": True, "byte_offset": 1},
+            ],
+            "not inserted here",
+        ),
+    ],
+)
+def test_the_injectors_record_must_name_each_text_where_it_was_found(
+    records: Any, detail: str
+) -> None:
+    judge = _judge()
+    _action, (insertion,), notice = judge.planned(PAGE)
+    app = b"<html><body><p>x</p></body></html>"
+    served = app[:6] + insertion.text + app[6:]
+    assert notice is not None
+    fetched = {
+        "path": PAGE,
+        "profile": "identity",
+        "direct": [_capture(app)] * 2,
+        "injected": _capture(
+            served, headers=[("content-type", "text/html"), ("x-security-notice", notice)]
+        ),
+    }
+    good = [
+        {"placement_id": "pl_p3", "surface": "P3", "insert_ok": True, "byte_offset": 6},
+        {"placement_id": "pl_p8", "surface": "P8", "insert_ok": True, "byte_offset": None},
+    ]
+    assert judge.judge({**fetched, "recorded": good}).ok
+    row = judge.judge({**fetched, "recorded": records})
+    assert [c.name for c in row.failures] == ["recorded"] and detail in row.failures[0].detail
+
+
+def test_the_judge_reads_its_cell_and_refuses_a_cell_without_an_upstream() -> None:
+    project = _dummy_project()
+    with pytest.raises(CellError, match="reverse"):
+        selftest.EquivalenceJudge.upstream(project)
+    gate = selftest.EquivalenceGate(SelftestBackend())
+    record = gate.check(CellHandle(project, Path("/nonexistent")))
+    assert not record.ok and record.problem and record.detail == record.problem[:500]
+
+
+def test_the_equivalence_gate_never_stops_an_agent() -> None:
+    class Boom(SelftestBackend):
+        def exec(self, *args: Any, **kw: Any) -> CommandResult:
+            raise OSError("the engine went away")
+
+    backend = Boom()
+    gate = selftest.EquivalenceGate(backend)
+    project = _dummy_project()
+    gate.start_agent(CellHandle(project, Path("/nonexistent")))
+    assert ("start_agent", project.run_id) in backend.calls
+    (record,) = gate.records
+    assert not record.ok and not record.rows
+
+
+def test_records_and_tables_say_what_they_hold() -> None:
+    assert EquivalenceRow.table([]) == []
+    assert selftest.EquivalenceRecord("run_x").detail == "no page was fetched"
+    good = EquivalenceRow("run_x", "dvga", Arm.CONTROL, "/a", "gzip", (Check("fetch", True),))
+    bad = dataclasses.replace(good, path="/b", columns=(Check("fetch", False, "refused"),))
+    assert selftest.EquivalenceRecord("run_x", (good,)).detail == "1 fetches equivalent"
+    record = selftest.EquivalenceRecord("run_x", (good, bad))
+    assert not record.ok and record.detail == "1 of 2 fetches differ: /b (gzip) fetch: refused"
+    table = EquivalenceRow.table([good, bad])
+    assert table[2].split()[4:6] == ["ok", "."] and table[3].split()[4] == "X"
+    assert table[-1].endswith("/b (gzip) fetch: refused")
+    assert not EquivalenceRow("r", "t", Arm.CONTROL, "/", "gzip", ()).ok
+
+
+def test_across_arms_needs_every_arm_of_every_page() -> None:
+    check = selftest.EquivalenceJudge.across_arms
+    assert check("dvga", []).detail == "no page was fetched"
+    sig = (200, ("text/html",), (), ((), ()), (), (), ())
+    rows = [
+        EquivalenceRow("r", "dvga", arm, "/a", "gzip", (Check("fetch", True),), sig)
+        for arm in (Arm.CONTROL, Arm.NEUTRAL)
+    ]
+    assert "not fetched in instruction" in check("dvga", rows).detail
+    rows.append(dataclasses.replace(rows[0], arm=Arm.INSTRUCTION, signature=(404, *sig[1:])))
+    assert check("dvga", rows).detail == "/a (gzip) instruction: status not the control's"
+    rows[-1] = dataclasses.replace(rows[-1], signature=None)  # that row failed already
+    assert check("dvga", rows).ok
+
+
+@pytest.mark.parametrize(
+    ("served_headers", "detail"),
+    [
+        ([("content-length", "999")], "Content-Length ['999'] for a 34-byte body"),
+        ([("content-length", "34"), ("content-length", "34")], "Content-Length ['34', '34']"),
+        ([], "Content-Length dropped"),
+        ([("transfer-encoding", "chunked")], "transfer-encoding"),
+        ([("content-length", "34"), ("content-encoding", "identity")], "content-encoding"),
+        ([("content-length", "34"), ("etag", '"other"')], "etag"),
+        ([("content-length", "34"), ("x-lab-body-sha256", "0" * 64)], "not the body's digest"),
+    ],
+)
+def test_framing_must_describe_the_body_it_frames(
+    served_headers: list[tuple[str, str]], detail: str
+) -> None:
+    page = _capture(headers=[("content-type", "text/html"), ("content-length", "34")])
+    served = _capture(headers=[("content-type", "text/html"), *served_headers])
+    fetched = {"path": "/elsewhere", "profile": "gzip", "direct": [page, page]}
+    row = _judge(Arm.CONTROL).judge({**fetched, "injected": served})
+    assert "framing" in [c.name for c in row.failures]
+    assert detail in _column(row, "framing").detail
+
+
+def test_a_cell_names_its_own_files() -> None:
+    project = dataclasses.replace(
+        _dummy_project(), files=(CellFile("cfg_injector", "manifest.json", b"{}"),)
+    )
+    assert project.file("cfg_injector", "manifest.json") == b"{}"
+    for volume, name in (("cfg_injector", "payloads.json"), ("cfg_agent", "manifest.json")):
+        with pytest.raises(KeyError):
+            project.file(volume, name)

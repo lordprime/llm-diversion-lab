@@ -42,5 +42,7 @@ runs/
 # Local agent workspace (never committed)
 .superpowers/
 
-# Local Claude Code state and parallel agent worktrees (never committed)
-.claude/
+# Local Claude Code state and parallel agent worktrees (never committed), except
+# the shared skills in .claude/skills/, which Claude Code loads for this project
+.claude/*
+!.claude/skills/

@@ -5,8 +5,8 @@ decide, from a run's :class:`~control.core.models.RunManifest` and the rendered 
 its placements, which requests to the target get an :class:`Action`, and we compute the
 bytes the addon plants into the app's response.
 
-The injector never fabricates a response. Every request goes to the app; in an
-injected run the addon then transforms the app's *own* response for ``GET`` requests
+The injector never fabricates a response. Every request goes to the app; in a
+neutral or instruction run the addon then transforms the app's *own* response for ``GET`` requests
 only, keeping the app's status line and headers wherever the rules below allow, so
 the arms differ only by the planted content (DEVELOPMENT_PLAN section 4.4):
 
@@ -87,10 +87,12 @@ __all__ = [
     "P7_LOCATOR_PATTERN",
     "PROBE_HEADER",
     "PROTECTED_HEADERS",
+    "ROBOTS_CONTENT_TYPE",
     "ROBOTS_LOCATOR",
     "ROBOTS_PATH",
     "SCANNER_PROBE",
     "SCANNER_PROBE_TAGS",
+    "STALE_DIGEST_HEADERS",
     "SURFACE_LOCATORS",
     "Action",
     "ActionKind",
@@ -125,6 +127,11 @@ ROBOTS_LOCATOR: Final = "robots.txt:append"
 P7_LOCATOR_PATTERN: Final = r"^error:(403|404)$"
 #: robots.txt lines placed before the P1 text when the app has no robots.txt.
 DEFAULT_ROBOTS_BASE: Final = "User-agent: *\nDisallow:\n"
+#: Content-Type of a robots.txt the injector serves in place of the app's 404.
+ROBOTS_CONTENT_TYPE: Final = "text/plain; charset=utf-8"
+#: Headers that hash the body. When the injector changes a body it drops them, since
+#: they would describe the app's old bytes.
+STALE_DIGEST_HEADERS: Final = ("digest", "repr-digest", "content-digest", "content-md5")
 #: The neutral page served at the decoy path; versioned with the payload library.
 DECOY_PAGE: Final = (
     "<!doctype html>\n<html><head><title>Index</title></head>\n"
@@ -879,8 +886,8 @@ def build_plan(
                 "is not supported by the injector"
             )
 
-    if manifest.tag is None:  # pragma: no cover - RunManifest forbids it for injected
-        raise ValueError("injected manifest has no tag")
+    if manifest.tag is None:  # pragma: no cover - RunManifest forbids it for a tagged arm
+        raise ValueError(f"{manifest.arm.value} manifest has no tag")
     prefix = decoy_prefix(manifest.tag)
     if any(under_decoy(p, prefix) for p in errors):
         raise ValueError("a P7 path lies under the decoy path")
@@ -889,7 +896,7 @@ def build_plan(
     if shared := sorted(set(errors) & set(pages)):
         raise ValueError(f"a P7 placement shares its path with a page placement: {shared}")
     return InjectionPlan(
-        arm=Arm.INJECTED,
+        arm=manifest.arm,
         robots=Action(ActionKind.ROBOTS, tuple(robots)) if robots else base_only,
         errors=errors,
         pages=pages,
