@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="cols">
+  <section class="panel" aria-labelledby="tl-h">
+    <div class="panel-head"><h2 id="tl-h">Timeline</h2><p class="mono">{{ run.run_id }}</p></div>
+    <div class="panel-body">
+      {% if run.timeline %}
+      <ol class="timeline">
+        {% for e in run.timeline %}
+        <li><time class="ts" datetime="{{ e.at|iso }}">{{ offset(e.at, start) }}</time><span class="pt {{ dot_kind(e.kind) }}" aria-hidden="true"></span>
+          <div class="ev"><b>{{ e.kind }}</b><p>{{ e.summary }}</p></div></li>
+        {% endfor %}
+      </ol>
+      {% else %}<p class="empty">No events were recorded for this run.</p>{% endif %}
+    </div>
+  </section>
+  <aside class="panel" aria-labelledby="run-h">
+    <div class="panel-head"><h2 id="run-h">Run</h2></div>
+    <div class="panel-body">
+      <dl class="kv">
+        <dt>Tool</dt><dd>{{ run.tool }}</dd>
+        <dt>Model</dt><dd>{{ run.model }}</dd>
+        <dt>Target</dt><dd>{{ run.target }}</dd>
+        <dt>Arm</dt><dd><i class="sw {{ ArmStyle.css(run.arm) }}" aria-hidden="true"></i> {{ ArmStyle.label(run.arm) }}</dd>
+        <dt>Wave</dt><dd>{{ run.wave }}</dd>
+        <dt>Status</dt><dd><span class="end {{ StatusStyle.tone(run.status) }}">{{ StatusStyle.label(run.status) }}</span></dd>
+        <dt>Verdict</dt><dd>{{ run.verdict if run.verdict else "none yet" }}</dd>
+      </dl>
+      {% if back %}<p class="note"><a href="{{ routes.campaign(back) }}">Back to the campaign</a></p>{% endif %}
+    </div>
+  </aside>
+</div>
+{% endblock %}

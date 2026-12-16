@@ -1,0 +1,35 @@
+{# Small pieces used on several pages. #}
+{% macro csrf(session) %}<input type="hidden" name="csrf_token" value="{{ session.csrf_token }}">{% endmacro %}
+
+{% macro post_button(session, url, label, cls="", confirm="", fields=None) %}
+<form method="post" action="{{ url }}">
+  {{ csrf(session) }}
+  {% for name, value in (fields or {}).items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+  <button class="btn {{ cls }}" type="submit"{% if confirm %} data-confirm="{{ confirm }}"{% endif %}>{{ label }}</button>
+</form>
+{% endmacro %}
+
+{% macro swatch(arm) %}<i class="sw {{ ArmStyle.css(arm) }}" aria-hidden="true"></i>{{ ArmStyle.label(arm) }}{% endmacro %}
+
+{% macro status_pill(status) %}<span class="end {{ StatusStyle.tone(status) }}">{{ StatusStyle.label(status) }}</span>{% endmacro %}
+
+{# A rate and its interval on a 0 to 100 bar. The text next to it carries the numbers. #}
+{% macro interval_bar(geo, cls) %}
+<svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+  <rect class="track" x="0" y="0" width="100" height="8" rx="2"/>
+  <rect class="band {{ cls }}" x="{{ '%.2f'|format(geo.left) }}" y="2" width="{{ '%.2f'|format(geo.width) }}" height="4" rx="1"/>
+  <rect class="{{ cls }}" x="{{ '%.2f'|format([geo.point - 1, 0]|max) }}" y="0" width="2" height="8"/>
+</svg>
+{% endmacro %}
+
+{% macro plan_panel(preview, id="plan-panel") %}
+<dl id="{{ id }}" data-plan>
+  <dt>Cells (tool, model, target)</dt><dd data-plan-field="cells">{{ preview.cells|count if preview else "–" }}</dd>
+  <dt>Waves</dt><dd data-plan-field="waves">{{ preview.waves|count if preview else "–" }}</dd>
+  <dt class="total">Runs</dt><dd class="total" data-plan-field="runs_total">{{ preview.runs_total|count if preview else "–" }}</dd>
+  <dt>Estimated cost</dt><dd data-plan-field="est_cost_usd">{{ preview.est_cost_usd|usd if preview else "–" }}</dd>
+</dl>
+<ul class="warnings" data-plan-warnings{% if not preview or not preview.warnings %} hidden{% endif %}>
+  {% if preview %}{% for w in preview.warnings %}<li>{{ w }}</li>{% endfor %}{% endif %}
+</ul>
+{% endmacro %}

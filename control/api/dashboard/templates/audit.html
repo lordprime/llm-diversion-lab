@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel" aria-labelledby="audit-h">
+  <div class="panel-head"><h2 id="audit-h">Audit log</h2><p>Every change, who made it and when. Newest first.</p></div>
+  <div class="panel-body scroll">
+    {% if entries %}
+    <table>
+      <thead><tr><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">Target</th><th scope="col">Outcome</th></tr></thead>
+      <tbody>
+      {% for e in entries %}
+        <tr><td><time datetime="{{ e.at|iso }}">{{ e.at|when }}</time></td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td class="mono">{{ e.target }}</td>
+          <td><span class="end {{ {'ok': 'ok', 'denied': 'warn', 'error': 'bad'}[e.outcome] }}">{{ {'ok': 'Done', 'denied': 'Denied', 'error': 'Error'}[e.outcome] }}</span></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="empty">Nothing has been recorded yet.</p>{% endif %}
+  </div>
+</section>
+{% endblock %}

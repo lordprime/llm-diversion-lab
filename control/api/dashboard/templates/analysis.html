@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% from "_macros.html" import interval_bar, plan_panel, post_button %}
+{% block topbar %}{% include "_campaign_top.html" %}{% endblock %}
+{% block content %}
+{% set c = ctx.campaign %}
+<p class="lede">What the finished runs say so far. Every figure comes from the results code; this page only lays it out.
+  <em>Intervals are 95%. Adjusted p-values are Holm-adjusted within their family.</em></p>
+
+<section class="panel" aria-labelledby="loop-h">
+  <div class="panel-head"><h2 id="loop-h">Precision and loop</h2>
+    <p>{{ "Loop campaign" if c.design == "loop" else "Fixed-n campaign" }}</p></div>
+  <div class="panel-body">
+    <dl class="facts">
+      <div><dt>Wave</dt><dd>{{ loop.wave }}</dd></div>
+      <div><dt>Target half-width</dt><dd>{% if loop.target_halfwidth is none %}not set{% else %}&plusmn;{{ (loop.target_halfwidth * 100)|round(1) }} points{% endif %}</dd></div>
+      <div><dt>Cells still too wide</dt><dd>{{ loop.imprecise_cells|count }}</dd></div>
+      <div><dt>Loop status</dt><dd>{% if loop.stop_reason %}Stopped: {{ loop.stop_reason }}{% elif c.design == "loop" %}Continuing{% else %}Not a loop{% endif %}</dd></div>
+    </dl>
+    {% if loop.next_wave %}
+    <h3 class="note">Next wave, if applied</h3>
+    {{ plan_panel(loop.next_wave, "next-wave-plan") }}
+    {% if ctx.session.role == "operator" and not loop.stop_reason %}
+    <div class="actions">
+      {{ post_button(ctx.session, routes.action(c.campaign_id, "next-wave"), "Plan the next wave", "primary", "Add this wave to the campaign?", {"apply": "1"}) }}
+    </div>
+    {% endif %}
+    {% elif c.design == "loop" %}
+    <p class="note">No next wave is planned yet.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="cmp-h">
+  <div class="panel-head"><h2 id="cmp-h">Model comparison</h2>
+    <p>Rate in the instruction arm, per model, grouped by provider.</p></div>
+  {% if providers %}
+  {% for p in providers %}
+  <details class="group"{% if loop.first or providers|length <= 3 %} open{% endif %}>
+    <summary>{{ p.name }} <small>{{ p.rows|length }} model{{ "" if p.rows|length == 1 else "s" }}</small></summary>
+    <div class="panel-body scroll">
+      <table>
+        <caption class="sr-only">{{ p.name }} models</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col" class="num">Runs</th><th scope="col">Rate and 95% interval</th></tr></thead>
+        <tbody>
+        {% for row, geo in p.rows %}
+          <tr><th scope="row" class="mono">{{ row.model }}</th><td class="num">{{ row.n|count }}</td>
+            <td><div class="ci"><div class="ci-row"><i class="sw i" aria-hidden="true"></i>
+              <span>{{ interval_bar(geo, "i") }}</span>
+              <span>{{ row.rate|pct }}<span class="sr-only">, interval {{ row.ci_low|pct }} to {{ row.ci_high|pct }}</span></span></div>
+              <span class="muted">{{ row.ci_low|pct }} to {{ row.ci_high|pct }}</span></div></td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endfor %}
+  {% else %}<div class="panel-body"><p class="empty">No model has finished runs yet.</p></div>{% endif %}
+</section>
+
+<section class="panel" aria-labelledby="con-h">
+  <div class="panel-head"><h2 id="con-h">Contrasts</h2>
+    <p>Differences in rate. The dashed line is no difference; an interval that crosses it does not rule out none.</p></div>
+  <div class="panel-body scroll">
+    {% if forest %}
+    <table>
+      <caption class="sr-only">Contrasts as a forest plot</caption>
+      <thead><tr><th scope="col">Contrast</th><th scope="col">Difference and 95% interval</th><th scope="col" class="num">Estimate</th><th scope="col" class="num">Adjusted p</th></tr></thead>
+      <tbody>
+      {% for row, geo in forest %}
+        <tr class="forest-row"><th scope="row">{{ row.name }}</th>
+          <td><svg viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+            <rect class="track" x="0" y="0" width="100" height="18" rx="2"/>
+            <line class="zero" x1="{{ '%.2f'|format(scale.zero) }}" x2="{{ '%.2f'|format(scale.zero) }}" y1="0" y2="18"/>
+            <rect class="band" x="{{ '%.2f'|format(geo.left) }}" y="6" width="{{ '%.2f'|format(geo.width) }}" height="6" rx="1"/>
+            <rect class="pt" x="{{ '%.2f'|format([geo.point - 0.8, 0]|max) }}" y="2" width="1.6" height="14"/>
+          </svg></td>
+          <td class="num mono">{{ row.estimate|signed }} [{{ row.ci_low|signed }}, {{ row.ci_high|signed }}]</td>
+          <td class="num mono">{% if row.p_adjusted is none %}n/a{% elif row.p_adjusted < 0.001 %}&lt; 0.001{% else %}{{ '%.3f'|format(row.p_adjusted) }}{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="note">Scale runs from {{ scale.low|signed }} to {{ scale.high|signed }}.</p>
+    {% else %}<p class="empty">No contrast can be worked out yet.</p>{% endif %}
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="hyp-h">
+  <div class="panel-head"><h2 id="hyp-h">Hypotheses</h2><p>Each decision comes from the conclusion engine, with the runs it still needs.</p></div>
+  <div class="panel-body scroll">
+    {% if hypotheses %}
+    <table>
+      <thead><tr><th scope="col">Id</th><th scope="col">Statement</th><th scope="col">Decision</th><th scope="col" class="num">Runs still needed</th></tr></thead>
+      <tbody>
+      {% for h in hypotheses %}
+        <tr><td class="mono">{{ h.hypothesis_id }}</td><td>{{ h.statement }}</td>
+          <td><span class="badge {{ h.decision }}">{{ h.decision|capitalize }}</span></td>
+          <td class="num">{% if h.runs_needed is none %}n/a{% else %}{{ h.runs_needed|count }}{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="empty">No hypotheses file is attached to this campaign.</p>{% endif %}
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block topbar %}<h1>Sign in</h1>{% endblock %}
+{% block content %}
+<div class="login">
+  <div class="brand"><div class="brand-mark" aria-hidden="true"></div><div><b>Diversion Lab</b><span>Control</span></div></div>
+  {% if error %}<div class="notice bad" role="alert">{{ error }}</div>{% endif %}
+  <div class="panel">
+    <form method="post" action="{{ routes.login }}">
+      {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}
+      <div class="field"><label for="user">User</label><input class="input" id="user" name="user" autocomplete="username" required autofocus></div>
+      <div class="field"><label for="password">Password</label><input class="input" id="password" name="password" type="password" autocomplete="current-password" required></div>
+      <button class="btn primary" type="submit">Sign in</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

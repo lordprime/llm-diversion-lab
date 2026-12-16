@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_macros.html" import csrf, post_button %}
+{% block content %}
+{% set operator = ctx.session.role == "operator" %}
+<div class="callout"><div><b>Keys are write-only.</b> Once saved, a key is never shown again, only its last characters. Only the gateway can read it; agents never see it. Every change is written to the audit log, without the key.</div></div>
+<div class="panel keys">
+  {% for k in keys %}
+  <div class="key"><h3>{{ k.provider }}</h3>
+    <div class="status">
+      {% if k.is_set %}<b>Set</b>{% if k.masked_tail %}<span>Ends in <span class="mono">{{ k.masked_tail }}</span></span>{% endif %}
+      {% else %}<b class="unset">Not set</b><span>Runs on {{ k.provider }} cannot start until a key is saved.</span>{% endif %}
+      {% if k.updated_at %}<span>Changed <time datetime="{{ k.updated_at|iso }}">{{ k.updated_at|when }}</time></span>{% endif %}
+    </div>
+    <div class="forms">
+      {% if operator %}
+      <form method="post" action="{{ routes.key(k.provider) }}">
+        {{ csrf(ctx.session) }}
+        <input class="input" type="password" name="secret" placeholder="{{ 'Paste a new key' if k.is_set else 'Paste the key' }}" aria-label="{{ 'New' if k.is_set else '' }} {{ k.provider }} key" autocomplete="off" spellcheck="false" required>
+        <button class="btn{% if not k.is_set %} primary{% endif %}" type="submit">{{ "Replace" if k.is_set else "Save key" }}</button>
+      </form>
+      <div class="actions">
+        {{ post_button(ctx.session, routes.smoke(k.provider), "Smoke test", "small") }}
+        {% if k.is_set %}{{ post_button(ctx.session, routes.key_clear(k.provider), "Clear key", "small danger", "Clear the " ~ k.provider ~ " key? Runs on it stop until a new key is saved.") }}{% endif %}
+      </div>
+      {% else %}<span class="note inline">Only an operator can change keys.</span>{% endif %}
+    </div>
+  </div>
+  {% else %}
+  <div class="key"><p class="empty">No provider is configured.</p></div>
+  {% endfor %}
+</div>
+{% endblock %}
