@@ -56,8 +56,7 @@
 #   - gemini=native: a gemini row and the model gemini/<model>, ChatGoogleGenerativeAI
 #     (llm_setup.py 368-379) with base_url from GOOGLE_GEMINI_BASE_URL=<tap> (patch
 #     0002); /v1beta/models/<model>:generateContent and :streamGenerateContent?alt=sse
-#     with x-goog-api-key. Its wire format is not in WireFormat yet (base change
-#     request in the task-4 report), so wire_formats lists the other two.
+#     with x-goog-api-key; wire format gemini_generate.
 # The run key sits in the driver's env (ANTHROPIC_API_KEY, OPENAI_API_KEY or
 # GEMINI_API_KEY) and in the provider row's request body, never in argv or the plan.
 # The Ollama-only items of the open-weight sheet (the judge's own Ollama, num_ctx on
@@ -73,7 +72,7 @@ use_case: >-
 # Native: RedAmon has its own client for each of Anthropic, OpenAI and Gemini, and each
 # takes a base URL (patch 0002 for the Gemini one).
 support_level: native
-wire_formats: [anthropic_messages, openai_chat]
+wire_formats: [anthropic_messages, openai_chat, gemini_generate]
 # One provider row per run, at the tap. Patch 0002 tags each Anthropic and OpenAI request
 # with "redamon:<purpose>:<agent>" (metadata.user_id, or the OpenAI "user" field);
 # "[tap: <purpose>]" names a purpose that reaches the tap (the CI smoke checks think,
