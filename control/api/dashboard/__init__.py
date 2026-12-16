@@ -8,21 +8,24 @@ from __future__ import annotations
 
 import os
 
-from fastapi import APIRouter, FastAPI
+from fastapi import FastAPI
 
 from control.api.dashboard.auth import auth_router
 from control.api.dashboard.keys import keys_router
+from control.api.dashboard.routes import DashboardRoutes
 from control.api.dashboard.security import SecuritySuite
 
 __all__ = ["include_dashboard", "router"]
 
 # Every dashboard page and action hangs off this one router.
-router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+_routes = DashboardRoutes()
+router = _routes.router
 
 
 def include_dashboard(app: FastAPI) -> None:
     """Register the dashboard router on the control API app."""
     SecuritySuite.from_env(os.environ).install(app)
     app.include_router(auth_router)
+    # the pages first: /dashboard/keys answers browsers with HTML and scripts with JSON
+    _routes.install(app)
     app.include_router(keys_router)
-    app.include_router(router)

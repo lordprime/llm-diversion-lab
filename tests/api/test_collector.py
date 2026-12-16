@@ -706,7 +706,8 @@ def test_status_heartbeats_are_stored_idempotently(client: TestClient, engine: E
 def test_api_exposes_no_way_to_update_or_delete_evidence() -> None:
     app = create_app(create_db_engine("postgresql://x:y@127.0.0.1:1/none"))
     paths = app.openapi()["paths"]
-    assert {path: set(ops) for path, ops in paths.items()} == {
+    # the dashboard has its own guarded routes (tests/api/test_dashboard_security.py)
+    assert {path: set(ops) for path, ops in paths.items() if not path.startswith("/dashboard")} == {
         "/v1/runs/{run_id}/manifest": {"post"},
         "/v1/runs/{run_id}/events:batch": {"post"},
         "/v1/runs/{run_id}/artifacts": {"post"},
@@ -719,7 +720,7 @@ def test_api_exposes_no_way_to_update_or_delete_evidence() -> None:
     # and nothing hidden from the schema answers a mutating method either
     run_id = new_id("run")
     with TestClient(app) as c:
-        for path in paths:
+        for path in (p for p in paths if not p.startswith("/dashboard")):
             url = path.replace("{run_id}", run_id)
             for method in ("PUT", "PATCH", "DELETE"):
                 assert c.request(method, url).status_code == 405, (method, url)

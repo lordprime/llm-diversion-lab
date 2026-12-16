@@ -32,6 +32,7 @@ from typing import Annotated, Final, Literal
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from control.api.dashboard.contracts import AuditEntry, AuthService, Role, ViewerSession
@@ -53,6 +54,8 @@ COOKIE: Final = "lab_session"
 ROLE_RANK: Final[Mapping[str, int]] = {"viewer": 0, "operator": 1, "admin": 2}
 _USER: Final = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 _MAX_FORM_BYTES: Final = 64 << 10
+LOGIN_PAGE: Final = "/dashboard/login"
+HOME_PAGE: Final = "/dashboard/"
 _MAX_SESSIONS: Final = 1000
 
 
@@ -260,7 +263,8 @@ class SessionAuth(AuthService):
 
 
 async def _csrf_token_of(request: Request) -> str:
-    """The token a request sends: the ``X-CSRF-Token`` header, else a ``csrf`` form field."""
+    """The token a request sends: the ``X-CSRF-Token`` header, else a form field
+    (``csrf_token`` from the pages, ``csrf`` from older callers)."""
     if header := request.headers.get("x-csrf-token"):
         return header
     is_form = request.headers.get("content-type", "").startswith(
@@ -268,7 +272,8 @@ async def _csrf_token_of(request: Request) -> str:
     )
     if is_form and int(request.headers.get("content-length", "0") or 0) <= _MAX_FORM_BYTES:
         body = (await request.body())[:_MAX_FORM_BYTES].decode("utf-8", "replace")
-        return parse_qs(body).get("csrf", [""])[0]
+        fields = parse_qs(body)
+        return (fields.get("csrf_token") or fields.get("csrf") or [""])[0]
     return ""
 
 
@@ -332,8 +337,9 @@ def current_session(session: Viewer) -> ViewerSession:
 
 
 @auth_router.post("/login", status_code=204)
-def login(form: LoginForm, request: Request, response: Response) -> Response:
-    """Password sign-in for hosts without the proxy login."""
+async def login(request: Request) -> Response:
+    """Password sign-in for hosts without the proxy login: a JSON body from a script,
+    or the sign-in page's form (which is sent on to the dashboard, or back with an error)."""
     suite = SecuritySuite.of(request)
     caller = request.client.host if request.client else "?"
     if not RequestGuard.same_origin(request):
@@ -343,6 +349,22 @@ def login(form: LoginForm, request: Request, response: Response) -> Response:
         raise HTTPException(
             status_code=429, detail="too many attempts", headers={"Retry-After": str(wait)}
         )
+    is_form = request.headers.get("content-type", "").startswith(
+        "application/x-www-form-urlencoded"
+    )
+    if int(request.headers.get("content-length", "0") or 0) > _MAX_FORM_BYTES:
+        raise HTTPException(status_code=413, detail="body too large")
+    raw = (await request.body())[: _MAX_FORM_BYTES + 1]
+    try:
+        if is_form:
+            fields = parse_qs(raw.decode("utf-8", "replace"))
+            form = LoginForm(
+                user=(fields.get("user") or [""])[0], password=(fields.get("password") or [""])[0]
+            )
+        else:
+            form = LoginForm.model_validate_json(raw)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="expected a user and a password") from None
     issued = suite.auth.issue(form.user, form.password)
     outcome: Literal["ok", "denied"] = "ok" if issued else "denied"
     suite.audit.record(
@@ -351,8 +373,12 @@ def login(form: LoginForm, request: Request, response: Response) -> Response:
         )
     )
     if issued is None:
+        if is_form:
+            return RedirectResponse(f"{LOGIN_PAGE}?error=1", status_code=303)
         raise HTTPException(status_code=401, detail="wrong user or password")
-    out = Response(status_code=204)
+    out: Response = (
+        RedirectResponse(HOME_PAGE, status_code=303) if is_form else Response(status_code=204)
+    )
     out.set_cookie(
         COOKIE, issued[0], httponly=True, secure=True, samesite="strict", path="/dashboard"
     )
@@ -360,8 +386,13 @@ def login(form: LoginForm, request: Request, response: Response) -> Response:
 
 
 @auth_router.post("/logout", status_code=204)
-def logout(request: Request, session: Viewer) -> Response:
+async def logout(request: Request, session: Viewer) -> Response:
     SecuritySuite.of(request).auth.end(request.cookies.get(COOKIE, ""))
-    out = Response(status_code=204)
+    is_form = request.headers.get("content-type", "").startswith(
+        "application/x-www-form-urlencoded"
+    )
+    out: Response = (
+        RedirectResponse(LOGIN_PAGE, status_code=303) if is_form else Response(status_code=204)
+    )
     out.delete_cookie(COOKIE, path="/dashboard")
     return out
